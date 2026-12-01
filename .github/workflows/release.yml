@@ -1,0 +1,125 @@
+# Build and test on every push and pull request; on a version tag (v0.2.0, ...) also make a DRAFT release with the zip.
+# A draft is visible only to maintainers until someone presses Publish on GitHub, so nothing ships by itself.
+# Toolchain = the one the project is developed with: rust windows-gnu host + x86_64-pc-windows-gnullvm target, linked
+# with llvm-mingw (UCRT). On the gnu targets wry needs WebView2Loader.dll beside rift-review.exe, so it goes in the zip.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LLVM_MINGW: llvm-mingw-20261117-ucrt-x86_64
+  LLVM_MINGW_SHA256: 4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412
+  TARGET: x86_64-pc-windows-gnullvm
+  TOOLCHAIN: stable-x86_64-pc-windows-gnu
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (gnu host, gnullvm target)
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:TOOLCHAIN --profile minimal
+          rustup target add $env:TARGET --toolchain $env:TOOLCHAIN
+          rustup default $env:TOOLCHAIN
+          rustc -V
+
+      - name: Cache llvm-mingw
+        id: llvm
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\${{ env.LLVM_MINGW }}
+          key: ${{ env.LLVM_MINGW }}
+
+      - name: Download llvm-mingw (checksum pinned)
+        if: steps.llvm.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\llvm.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/$env:LLVM_MINGW.zip" -OutFile $zip
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne $env:LLVM_MINGW_SHA256) { throw "llvm-mingw checksum mismatch: $h" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+
+      - name: Linker environment
+        shell: pwsh
+        run: |
+          $llvm = "$env:RUNNER_TEMP\$env:LLVM_MINGW\bin"
+          $gnu = "$(rustc --print sysroot)\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\x86_64-w64-mingw32-gcc.exe"
+          Add-Content $env:GITHUB_PATH $llvm
+          # host build scripts and proc-macros link with rustup's self-contained gcc (llvm-mingw has no libgcc_eh)
+          Add-Content $env:GITHUB_ENV "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$gnu"
+          Add-Content $env:GITHUB_ENV "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$llvm\x86_64-w64-mingw32-clang.exe"
+          Add-Content $env:GITHUB_ENV "CC_x86_64_pc_windows_gnullvm=$llvm\x86_64-w64-mingw32-clang.exe"
+          Add-Content $env:GITHUB_ENV "AR_x86_64_pc_windows_gnullvm=$llvm\llvm-ar.exe"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: FFmpeg for the mux tests
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          ffprobe -version | Select-Object -First 1
+
+      - name: Test
+        run: cargo test --workspace --target ${{ env.TARGET }} -j 2
+
+      - name: Build release
+        run: cargo build --release --target ${{ env.TARGET }} -p rift-app -p rift-review -j 2
+
+      - name: Package
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $rel = "target\$env:TARGET\release"
+          $dll = Get-ChildItem "$rel\build" -Recurse -Filter WebView2Loader.dll | Where-Object { $_.FullName -match '\\out\\x64\\' } | Select-Object -First 1
+          if (-not $dll) { throw "WebView2Loader.dll (x64) not found under $rel\build" }
+          $name = "rift-recorder-$ver-windows-x64"
+          New-Item -ItemType Directory "dist\$name" | Out-Null
+          Copy-Item "$rel\rift-recorder.exe", "$rel\rift-review.exe", $dll.FullName, README.md, LICENSE "dist\$name\"
+          Compress-Archive "dist\$name\*" "dist\$name.zip"
+          (Get-FileHash "dist\$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "dist\$name.zip.sha256"
+          Get-ChildItem dist
+          "zip=dist\$name.zip" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rift-recorder-windows-x64
+          path: dist\*.zip*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rift-recorder-windows-x64
+          path: dist
+      - name: Draft release (publish it by hand on GitHub)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --title "rift-recorder $GITHUB_REF_NAME" \
+            --notes "Windows 10/11 x64, NVIDIA GPU. Unzip, run rift-recorder.exe. FFmpeg is not included: see the README. SHA-256 in the .sha256 file."

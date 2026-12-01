@@ -1,0 +1,1 @@
+LeagueClient:4242:50123:TEST-ONLY-PASSWORD:https

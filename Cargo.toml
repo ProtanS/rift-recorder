@@ -1,0 +1,21 @@
+# rift-recorder: League of Legends recorder (tray app) and review window for Windows. See README.md.
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/league", "crates/mux", "crates/capture", "crates/encode", "crates/audio", "crates/app", "crates/review"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62.2" }
+
+[profile.release]
+opt-level = 2
+debug = false
+strip = true
+panic = "unwind"

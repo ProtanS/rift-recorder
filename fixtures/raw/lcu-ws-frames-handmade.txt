@@ -1,0 +1,3 @@
+[8,"OnJsonApiEvent_lol-gameflow_v1_gameflow-phase",{"data":"InProgress","eventType":"Update","uri":"/lol-gameflow/v1/gameflow-phase"}]
+[8,"OnJsonApiEvent_lol-gameflow_v1_session",{"data":{"phase":"ChampSelect","gameData":{"gameId":0,"queue":{"id":420}}},"eventType":"Update","uri":"/lol-gameflow/v1/session"}]
+[5,"OnJsonApiEvent_lol-gameflow_v1_session"]

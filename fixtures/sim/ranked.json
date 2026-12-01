@@ -1,0 +1,5 @@
+[
+ {"name": "ranked solo, Rengar (queue 420 as in recorder.log game 4000001310); the clock must read 20 s before 0:00 is known, so the game is ~45 s long", "game_id": 4000001310, "queue": 420,
+  "champion": "Rengar", "window_at": 2, "session_at": 3, "clock_zero_at": 10, "champion_at": 36,
+  "marks_at": [33, 38], "game_end_at": 48, "window_close_at": 55}
+]

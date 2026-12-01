@@ -1,0 +1,5 @@
+[
+ {"name": "a ranked game that never ends by itself (for quit / hard-kill tests)", "game_id": 4000001317, "queue": 420,
+  "champion": "Nidalee", "window_at": 2, "session_at": 3, "clock_zero_at": 8, "champion_at": 29,
+  "marks_at": [34], "window_close_at": 600}
+]

@@ -1,0 +1,186 @@
+# rift-recorder
+
+A small Windows tray app that records every League of Legends game by itself, and a review window to watch them
+back with the game's own timeline: kills, deaths, objectives, your marks and your notes.
+
+- **Records without touching the game.** The picture comes from Windows.Graphics.Capture of the League window (no
+  hook, no injection, nothing loaded into League). It is encoded on your NVIDIA GPU (NVENC H.264) and written as a
+  crash-safe fragmented MP4: if the PC crashes mid-game, everything up to the last second is still playable.
+- **One audio track per program.** Track 1 *Mix* (game + Spotify + Discord + your mic), 2 *Game*, 3 *Spotify*,
+  4 *Discord*, each captured from that program alone (WASAPI process loopback). In review you can play the game
+  without your music or your call.
+- **Starts and stops by itself.** It watches the League client: a game starts recording when it starts and is
+  finished, trimmed past the loading screen and filed under its champion when it ends. Replays and spectated games
+  are never recorded. Which game modes to record is a setting.
+- **Mark key.** Press F3 in game (any F-key, in settings) to flag a moment; it shows as a gold marker in review.
+- **Disk caps.** Ranked games are kept up to a size you choose (200 GB by default, oldest deleted first); only the
+  newest few unranked games are kept. Anything you star (move into `Kept`) is never deleted.
+- **Review window** (`rift-review.exe`): a library of your games by champion with results and stats, a player with a
+  scrub bar showing kills, deaths and objectives from the League client's match history, jump to the next death with
+  `D`, notes stamped at the moment, audio track switching, frame stepping, and a settings page for everything above.
+
+It was written for one player's setup and is shared as-is for friends; it has been used daily on one PC
+(Windows 11, NVIDIA RTX GPU) since November 2026. See [Limits](#limits) before you install.
+
+## Requirements
+
+| What | Why |
+|---|---|
+| Windows 11 (tested). Windows 10 2004 or newer should work but is untested: Windows 10 may draw a yellow border around the captured window and capture less smoothly. | Windows.Graphics.Capture borderless capture, process-loopback audio |
+| An **NVIDIA GPU** with a current driver | Video is encoded with NVENC only. AMD and Intel GPUs can't record yet ([Limits](#limits)). |
+| [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | The review window. Already installed on Windows 11 and on most up-to-date Windows 10 PCs. |
+| [FFmpeg](https://ffmpeg.org/) (`ffmpeg.exe` and `ffprobe.exe` on `PATH`) | Recommended: the review window uses it to switch audio tracks, and the recorder to check finished files. Recording itself does not need it. |
+| League of Legends, installed anywhere | The recorder reads the client's `lockfile` (found by itself; a setting if not). |
+
+### Installing FFmpeg
+
+FFmpeg is not included. Install it yourself, for example:
+
+```
+winget install Gyan.FFmpeg
+```
+
+then sign out and back in (or restart) so the recorder sees the new `PATH`. FFmpeg is a separate program under its own
+licence (LGPL 2.1 or later; the common Windows builds, such as the one above, are GPL because they include GPL parts).
+rift-recorder only runs it as a separate program and does not link to it or ship it.
+
+## Install
+
+1. Download `rift-recorder-<version>-windows-x64.zip` from the [Releases](../../releases) page.
+2. Unzip it to a folder of your own, for example `C:\Users\<you>\rift-recorder`. Keep the three files together:
+   `rift-recorder.exe`, `rift-review.exe`, `WebView2Loader.dll`.
+3. Double-click `rift-recorder.exe`. A diamond icon appears in the tray (click the `^` arrow if it's hidden). That's it:
+   your next game is recorded.
+4. To start it with Windows: press `Win+R`, type `shell:startup`, and put a shortcut to `rift-recorder.exe` in the folder
+   that opens.
+
+The binaries are not code-signed, so Windows SmartScreen may warn the first time ("More info" → "Run anyway"). If
+you'd rather not trust a download, [build it yourself](#building-from-source); it takes a few minutes.
+
+### Where things go
+
+| What | Where |
+|---|---|
+| Recordings | `%USERPROFILE%\Videos\Rift Recorder\<Champion>\`, `Unranked\`, `Kept\` (setting *Recordings folder*) |
+| Settings | `%USERPROFILE%\.rift-recorder\settings.json` (edit it in the review window: gear icon or `Ctrl+,`) |
+| Recorder log, queue, crash info | `%USERPROFILE%\.league-recorder\` (tray menu → *Open log*) |
+| Review window's notes and cache | `%USERPROFILE%\.rift-recorder\review\` |
+
+Nothing is stored in AppData, nothing is sent anywhere, and there is no telemetry. The only network traffic is to the
+League client on your own PC (127.0.0.1) and, in the review window, champion icons from Riot's public Data Dragon CDN.
+
+## Using it
+
+- **Tray icon:** lavender = waiting, red = recording, amber = finishing a file, grey = off. Right-click for the menu:
+  open the recordings folder, the log, the review window, or quit. Double-click opens the review window.
+- **In game:** press the mark key (F3) when something happens you want to look at later.
+- **After the game:** open the review window. Pick a game; the bar under the video shows kills, deaths, objectives and
+  your marks. `Space` play/pause, `←`/`→` 5 s, `,`/`.` one frame, `D`/`Shift+D` next/previous death, `N` write a note at
+  this moment, `F` full screen, `T` the big timeline, `[`/`]` speed, `M` mute, `Backspace` back to before the last
+  jump. The audio track is picked in the player.
+
+## Settings
+
+All in one file, `%USERPROFILE%\.rift-recorder\settings.json`, edited in the review window. The recorder reads it when
+it starts and at the start of each game. Every key and its range: [`ui/SETTINGS.md`](ui/SETTINGS.md).
+
+Optional connections, **all off by default**:
+
+- *Command to run when something fails* (`integrations.alertCommand`): any program, run with one line of JSON on its
+  input (`{"event":"set","key":"rift-recorder:record-failed","text":"..."}`, later `{"event":"clear",...}`). For example
+  a small PowerShell script that posts `text` to a Discord webhook. Test it with `rift-recorder.exe alert-test`.
+- *Send marks over UDP* (`integrations.streamConsolePing`): each mark press also sends `clip` to `127.0.0.1:47811`.
+- *Hand games to an FPS logger* (`integrations.fpsLog`): for an external frame-time logger; leave it off.
+
+## How it works
+
+```
+League window ──WGC──▶ D3D11 texture ──NVENC H.264──┐
+League / Spotify / Discord ──process loopback──┐    ├──▶ fragmented MP4 (.part, 1 s fragments) ──▶ MP4 (faststart)
+your mic ──WASAPI──────────────────────────────┴─AAC┘                     crash ─▶ `recover`
+League client (lockfile, 127.0.0.1) ──▶ game start/stop, queue, champion, match id ──▶ file name and folder
+Live Client API (127.0.0.1:2999) ──▶ game clock (trim the loading screen), events
+```
+
+| Crate | What |
+|---|---|
+| `crates/app` | `rift-recorder.exe`: tray, supervisor (one tick per second, unit-tested without Windows), recording session, finaliser |
+| `crates/capture` | Windows.Graphics.Capture of one window to a D3D11 texture |
+| `crates/encode` | NVENC through a thin FFI of our own (`nvEncodeAPI64.dll`, API 13.1 headers) |
+| `crates/audio` | process-loopback capture per program, mic, timeline with gap fill and drift correction, AAC via Media Foundation |
+| `crates/mux` | our own fragmented-MP4 writer, finalise to a normal MP4, crash recovery |
+| `crates/league` | League client lockfile, LCU gameflow, Live Client API, the start/stop detector |
+| `crates/core` | settings, folders and file names, disk caps, the post-game queue |
+| `crates/review` | `rift-review.exe`: WebView2 window + a token-guarded HTTP API on 127.0.0.1 (`ui/API.md`); the UI is `ui/review` |
+
+Measured on the development PC (12 logical cores, 1440p 60 fps, 4 audio tracks): about 11% of one CPU core and
+170 MB of RAM while recording (the GPU does the encoding), 0.3% of one core and 20 MB between games.
+
+## Building from source
+
+On Windows, with [Rust](https://rustup.rs/) (stable):
+
+```
+rustup toolchain install stable-x86_64-pc-windows-gnu
+rustup target add x86_64-pc-windows-gnullvm --toolchain stable-x86_64-pc-windows-gnu
+```
+
+and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) (the `ucrt-x86_64` zip) unzipped somewhere, then in
+PowerShell from the repository folder:
+
+```
+$LLVM = "C:\path\to\llvm-mingw-<version>-ucrt-x86_64\bin"
+$env:PATH = "$LLVM;" + $env:PATH
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = "$LLVM\x86_64-w64-mingw32-clang.exe"
+$env:CC_x86_64_pc_windows_gnullvm = "$LLVM\x86_64-w64-mingw32-clang.exe"
+$env:AR_x86_64_pc_windows_gnullvm = "$LLVM\llvm-ar.exe"
+cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnullvm -p rift-app -p rift-review
+```
+
+The exes land in `target\x86_64-pc-windows-gnullvm\release\`. Copy `WebView2Loader.dll` next to `rift-review.exe`
+(cargo puts it under `target\x86_64-pc-windows-gnullvm\release\build\webview2-com-sys-*\out\x64\`). The `windows`
+crate needs about 1.5 GB of RAM per compiler process; lower `-j` if your PC runs short. The GitHub workflow in
+`.github/workflows/release.yml` does exactly this.
+
+This toolchain (gnu + gnullvm + llvm-mingw) is the one the project is developed and tested with. The usual MSVC
+toolchain probably works too (and links WebView2 statically, so no DLL), but nobody has tried it yet.
+
+Tests: `cargo test --workspace` on Windows. The pure crates (`core`, `league`, `mux`, `review`, most of `app`) also
+test on Linux. Video tests need `ffmpeg`/`ffprobe` on `PATH`.
+
+## Limits
+
+- **NVIDIA only.** The encoder is NVENC. AMD (AMF) and Intel (Quick Sync) GPUs can't record yet. The encoder sits
+  behind a small `Encoder` trait in `crates/encode`, so another backend means: a D3D11 texture in, H.264 access units
+  with timestamps out, the same rate control knobs (constant quality, a bitrate cap, keyframe interval). The likely
+  routes are AMD's AMF SDK through a similar thin FFI, Intel's oneVPL, or Media Foundation's hardware H.264 encoder
+  (one API that drives all three vendors, with less control over rate control). Contributions welcome; it needs
+  someone with that hardware to test it.
+- **One monitor, the League window only.** It records the game window, not the desktop or the client.
+- **Match ids are written as `NA1_<gameId>`** in file names whatever your region; files and review work the same, the
+  prefix is just wrong outside North America (a fix is to read the platform from the client).
+- **English only**, no installer, no auto-update, not code-signed.
+- Recordings are big: about 2.3 GB for a 30-minute game at 1440p 60 fps on the default quality.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+MIT licence: see [LICENSE](LICENSE). Contributions are accepted under the same licence.
+
+Third-party parts: `crates/encode/abi/nvEncodeAPI.h` is NVIDIA's NVENC API header (MIT-style licence in the file).
+The review window's fonts are IBM Plex (SIL Open Font License, `ui/review/fonts/OFL.txt`). Rust dependencies keep
+their own licences (`cargo tree` lists them).
+
+## Legal
+
+rift-recorder isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone
+officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are
+trademarks or registered trademarks of Riot Games, Inc.
+
+It reads game data only from the League client and the Live Client Data API on your own PC (both run by League on
+127.0.0.1), the way many League companion apps do, and does not read or change the game's memory or files.
+Champion icons are loaded at run time from Riot's public Data Dragon CDN and are not included in this repository.
+Use it in line with Riot's [Terms of Service](https://www.riotgames.com/en/terms-of-service).

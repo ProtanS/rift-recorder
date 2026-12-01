@@ -1,0 +1,6 @@
+[
+ {"name": "short game 1 (crash repro: two sessions in one process)", "game_id": 4000001373, "queue": 450, "champion": "Talon", "window_at": 2, "session_at": 3,
+  "clock_zero_at": 4, "champion_at": 7, "marks_at": [], "game_end_at": 12, "window_close_at": 16},
+ {"name": "short game 2", "game_id": 4000001380, "queue": 450, "champion": "Talon", "window_at": 22, "session_at": 23,
+  "clock_zero_at": 24, "champion_at": 27, "marks_at": [], "game_end_at": 32, "window_close_at": 36}
+]

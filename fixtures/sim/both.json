@@ -1,0 +1,6 @@
+[
+ {"name": "ARAM first", "game_id": 4000001373, "queue": 450, "champion": "Talon", "window_at": 2, "session_at": 3,
+  "clock_zero_at": 8, "champion_at": 29, "marks_at": [], "game_end_at": 40, "window_close_at": 46},
+ {"name": "ranked second", "game_id": 4000001310, "queue": 420, "champion": "Rengar", "window_at": 70, "session_at": 71,
+  "clock_zero_at": 78, "champion_at": 99, "marks_at": [103], "game_end_at": 116, "window_close_at": 122}
+]

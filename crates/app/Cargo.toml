@@ -1,0 +1,41 @@
+[package]
+name = "rift-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rift-recorder"
+path = "src/main.rs"
+
+[dependencies]
+rift-mux = { path = "../mux" }
+rift-capture = { path = "../capture" }
+rift-encode = { path = "../encode" }
+rift-audio = { path = "../audio" }
+rift-core = { path = "../core" }
+rift-league = { path = "../league" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28.0"
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct3D11",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Networking_WinHttp",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_Security",
+] }

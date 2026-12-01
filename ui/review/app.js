@@ -1,0 +1,1952 @@
+/* rift-recorder review window (round 3). Vanilla JS, no build step.
+   Real mode (served by rift-review.exe at /<token>/review/, or ?api=1): reads the HTTP API in ui/API.md and builds the
+   view model in model.js from the raw League-client JSON. Demo mode (?state=..., ../demo/data/demo.js): the named
+   design states for screenshots. */
+(function () {
+  "use strict";
+  const params = new URLSearchParams(location.search);
+  const REAL = !params.has("state") && (/\/[0-9a-f]{32}\/review\//i.test(location.pathname) || params.get("api") === "1");
+  const P = "../";                          // demo paths are relative to ui/
+  const asset = p => !p ? "" : /^(https?:|data:|blob:|\.\.\/|\/)/.test(p) ? p : P + p;
+  const $ = (s, r) => (r || document).querySelector(s);
+  const h = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const enc = encodeURIComponent;
+  // B23: rows are reachable by keyboard: Tab to them, Enter / Space does what a click does
+  const kbRow = (el, fn) => { el.tabIndex = 0; el.setAttribute("role", "button"); el.addEventListener("keydown", ev => { if (ev.target === el && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); ev.stopPropagation(); (fn || (() => el.click()))(); } }); return el; };
+  // B22: no browser context menu on the chrome (fields keep theirs for copy / paste)
+  document.addEventListener("contextmenu", e => { if (!e.target.closest("input, textarea")) e.preventDefault(); });
+  const IMG = (src, attrs) => `<img src="${esc(asset(src))}" alt="" ${attrs || ""} onerror="this.style.visibility='hidden'">`;
+
+  /* ---------- the API (real mode; all paths relative to /<token>/review/) ---------- */
+  const API = {
+    async call(method, path, body) {
+      const r = await fetch("../api/" + path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+      let j = null; try { j = await r.json(); } catch (e) { /* empty body */ }
+      if (!r.ok) { const err = new Error((j && j.error) || "HTTP " + r.status); err.status = r.status; if (j && j.field) err.field = j.field; throw err; }
+      return j;
+    },
+    get(path) { return this.call("GET", path); },
+  };
+
+  /* ---------- named demo states (?state=...) ---------- */
+  const STATES = {
+    "library": { view: "library" },
+    "library-kept": { view: "library", sel: 0, keep: true },
+    "review": {},
+    "review-fighting": { tab: "fight" },
+    "review-economy": { tab: "econ" },
+    "review-scoreboard": { tab: "board" },
+    "review-audio": { audio: ["Game", "Discord"] },
+    "empty": { view: "library", empty: true },
+    "recording": { view: "library", recording: true },
+    "review-rail": { rail: true },
+    "review-fullscreen": { fs: true },
+    "review-fullscreen-timeline": { fs: true, fsTl: true },
+    "settings": { view: "settings" },
+    "settings-review": { view: "settings", section: "review" },
+    "settings-video": { view: "settings", section: "video", adv: true },
+  };
+  // UI preferences that survive a reload (localStorage is per origin: the exe's port changes per run, so not across restarts)
+  const PREF = (() => { try { return JSON.parse(localStorage.getItem("rr.ui") || "{}"); } catch (e) { return {}; } })();
+  const pref = (k, v) => { PREF[k] = v; try { localStorage.setItem("rr.ui", JSON.stringify(PREF)); } catch (e) { /* storage off */ } };
+  // the mark key as saved in Settings (A3): every user-visible "F3" says this instead; CSS class names stay "f3"
+  const MK = () => (typeof SET !== "undefined" && SET.saved && SET.saved.recording && SET.saved.recording.markKey) || "F3";
+  const ST = REAL ? {} : (STATES[params.get("state")] || STATES.review);
+  const S = {
+    view: REAL ? "library" : ST.view || "review",
+    t: 0,                                   // video seconds
+    tab: ST.tab || "glance",
+    audio: new Set(ST.audio || ["Mix"]),
+    speed: 1, playing: false, hoverGs: null,
+    selId: null, openId: null, fChamp: "", fMarked: false, fKept: false,
+    recording: !!ST.recording, recorder: "idle", version: "",
+    notes: [], marks: [], editing: null,
+    vol: 0.8, muted: false, max: false,
+    libLoading: REAL, libError: null,
+    // fix wave 2: library rail collapsed to icons by default (more width for the video), full screen, its timeline toggle
+    railMin: REAL ? PREF.railMin !== false : !ST.rail, fs: false, fsTl: REAL ? !!PREF.fsTl : !!ST.fsTl, resume: false,
+  };
+
+  /* ---------- formatting ---------- */
+  const mmss = s => { s = Math.max(0, Math.floor(s)); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
+  const m_ss = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+  const gsOf = t => t - OFF;
+  const signed = (v, d = 0) => (v > 0 ? "+" : v < 0 ? "−" : "±") + Math.abs(v).toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: d });
+  const k1 = v => Math.abs(v) >= 1000 ? (v / 1000).toFixed(1) + "k" : String(v);
+  const sk = v => (v > 0 ? "+" : v < 0 ? "−" : "±") + k1(Math.abs(v));
+  const cls = v => v > 0 ? "good" : v < 0 ? "bad" : "neu";
+  const pct = gs => (Math.max(0, Math.min(DUR, gs)) / DUR * 100) + "%";
+  const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  // dates come from sidecars and file names: parse defensively and return HTML-escaped text (code review, wave 1)
+  const ymdOf = d => { const m = String(d || "").match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\S+))?/); return m && MON[+m[2] - 1] ? m : null; };
+  const dateShort = d => { const m = ymdOf(d); return esc(m ? MON[+m[2] - 1] + " " + (+m[3]) + (m[4] ? " · " + m[4] : "") : d || "?"); };
+  const dayKey = d => { const m = ymdOf(d); return esc(m ? MON[+m[2] - 1] + " " + (+m[3]) : d || "?"); };
+  const weekday = d => { const m = ymdOf(d); return m ? ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(`${m[1]}-${m[2]}-${m[3]}T12:00:00`).getDay()] : ""; };
+  const timeOf = d => { const m = ymdOf(d); return esc(m && m[4] ? m[4] : ""); };
+  const lenTxt = s => s ? mmss(s) : "--:--";
+
+  /* ---------- glyphs. Event icons follow b-hextech (crossed swords, skull, assist ring, monster shapes) ---------- */
+  const EG = {
+    kill: c => `<path d="M3 3l10 10M13 3 3 13" stroke="${c}" stroke-width="2.2" stroke-linecap="square"/><path d="M2 10.5 5.5 14M14 10.5 10.5 14" stroke="${c}" stroke-width="1.6"/>`,
+    death: c => `<path d="M8 1.8a5.6 5.6 0 0 0-5.6 5.6c0 2 1 3.3 2.3 4V14.2h6.6v-2.8c1.3-.7 2.3-2 2.3-4A5.6 5.6 0 0 0 8 1.8z" fill="${c}"/><circle cx="5.8" cy="7.6" r="1.4" fill="#0D0B13"/><circle cx="10.2" cy="7.6" r="1.4" fill="#0D0B13"/><path d="M7 14.2v-2M9 14.2v-2" stroke="#0D0B13" stroke-width="1"/>`,
+    assist: c => `<circle cx="8" cy="8" r="4.6" fill="none" stroke="${c}" stroke-width="1.8"/><path d="M8 5.6v4.8M5.6 8h4.8" stroke="${c}" stroke-width="1.6"/>`,
+    DRAGON: c => `<path d="M8 1.5 10.3 6l4.4-1-2.6 4.2L13 14l-5-2.6L3 14l.9-4.8L1.3 5l4.4 1z" fill="${c}"/>`,
+    HORDE: c => `<circle cx="4.2" cy="10" r="2.6" fill="${c}"/><circle cx="11.8" cy="10" r="2.6" fill="${c}"/><circle cx="8" cy="5" r="2.6" fill="${c}"/>`,
+    RIFTHERALD: c => `<path d="M1.5 8Q8 1.5 14.5 8 8 14.5 1.5 8z" fill="${c}"/><circle cx="8" cy="8" r="2.2" fill="#0D0B13"/>`,
+    BARON_NASHOR: c => `<path d="M8 1.2 14.2 4.8v6.4L8 14.8l-6.2-3.6V4.8z" fill="${c}"/><path d="M5 6l3 5 3-5" fill="none" stroke="#0D0B13" stroke-width="1.6"/>`,
+    ATAKHAN: c => `<path d="M8 1.5 14.5 8 8 14.5 1.5 8z" fill="${c}"/><path d="M5.5 8h5" stroke="#0D0B13" stroke-width="1.6"/>`,
+    building: c => `<path d="M5 14.5V6.5H3.8V2.5h2.1v1.6h1.1V2.5h2v1.6h1.1V2.5h2.1v4H11v8z" fill="${c}"/>`,
+    inhib: c => `<circle cx="8" cy="8" r="5.4" fill="none" stroke="${c}" stroke-width="2.2"/><circle cx="8" cy="8" r="1.8" fill="${c}"/>`,
+    note: c => `<path d="M8 1.8 14.2 8 8 14.2 1.8 8z" fill="${c}"/>`,
+    mark: c => `<path d="M8 2.6 13.4 8 8 13.4 2.6 8z" fill="#0D0B13" stroke="${c}" stroke-width="1.8"/>`,
+    check: c => `<path d="M3 8.5 6.5 12 13 4.5" fill="none" stroke="${c}" stroke-width="2.2"/>`,
+    star: c => `<path d="M8 1.6l1.9 4.1 4.5.5-3.4 3 1 4.4L8 11.3l-4 2.3 1-4.4-3.4-3 4.5-.5z" fill="${c}"/>`,
+    speaker: c => `<path d="M2 6h2.6L8 3v10L4.6 10H2z" fill="${c}"/><path d="M10.4 5.4a3.6 3.6 0 0 1 0 5.2M12.3 3.6a6 6 0 0 1 0 8.8" fill="none" stroke="${c}" stroke-width="1.3"/>`,
+    edit: c => `<path d="M3 13l.6-2.8L10.8 3l2.2 2.2-7.2 7.2z" fill="none" stroke="${c}" stroke-width="1.4"/>`,
+    del: c => `<path d="M4 4l8 8M12 4l-8 8" stroke="${c}" stroke-width="1.6"/>`,
+  };
+  const ic = (kind, c, size = 16) => `<svg viewBox="0 0 16 16" width="${size}" height="${size}">${(EG[kind] || EG.note)(c)}</svg>`;
+  const COL = { good: "#4CC38A", bad: "#E8566C", neu: "#8D879B", ours: "#7393E6", theirs: "#D7677A", mark: "#D9A84E", note: "#C2B6EC", p: "#9584CC" };
+  const evKind = e => e.kind === "objective" ? e.monster : e.kind === "building" ? (/inhib/i.test(e.label) ? "inhib" : "building") : e.kind;
+  const objSide = e => e.ours == null ? "unk" : (e.ours ? "ours" : "theirs");
+  const evColor = e => e.kind === "kill" ? COL.good : e.kind === "death" ? COL.bad : e.kind === "assist" ? COL.neu : COL[objSide(e) === "unk" ? "neu" : objSide(e)];
+  const evText = e => {
+    if ((e.kind === "objective" || e.kind === "building") && e.ours == null) return `${esc(e.label)} <span class="tag">· taker unclear</span>`;
+    if (e.kind === "objective") return e.ours ? `${esc(e.label)} <span class="tag">· ${e.mine ? "you took part" : "without you"}</span>` : `${esc(e.label)} <span class="tag">· enemy took it</span>`;
+    if (e.kind === "building") return e.ours ? `Took ${esc(e.label.toLowerCase())}` : `Lost ${esc(e.label.toLowerCase())}`;
+    return esc(e.label);
+  };
+  const evChamp = e => { const m = e.label.match(/(?:Killed by|Killed|Assist on)\s+(.+)$/); return m ? m[1] : null; };
+  const UI = {
+    play: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.5 2.8v10.4L13 8z" fill="currentColor"/></svg>',
+    pause: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 3h3v10H4zM9 3h3v10H9z" fill="currentColor"/></svg>',
+    back: '<svg viewBox="0 0 22 16" width="22" height="16"><path d="M8.5 3.5A5 5 0 1 1 4 8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8.6 1.2v4.6L5 3.5z" fill="currentColor"/><text x="15.5" y="15" font-size="7.5" font-family="Plex Mono, monospace" font-weight="600" fill="currentColor">5</text></svg>',
+    fwd: '<svg viewBox="0 0 22 16" width="22" height="16"><path d="M7.5 3.5A5 5 0 1 0 12 8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7.4 1.2v4.6L11 3.5z" fill="currentColor"/><text x="15.5" y="15" font-size="7.5" font-family="Plex Mono, monospace" font-weight="600" fill="currentColor">5</text></svg>',
+    fback: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 3h1.6v10H3.5zM13 3v10L6.5 8z" fill="currentColor"/></svg>',
+    ffwd: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M10.9 3h1.6v10h-1.6zM3 3v10l6.5-5z" fill="currentColor"/></svg>',
+    vol: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 6h2.6L8 3v10L4.6 10H2z" fill="currentColor"/><path d="M10.4 5.4a3.6 3.6 0 0 1 0 5.2M12.3 3.6a6 6 0 0 1 0 8.8" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
+    mute: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 6h2.6L8 3v10L4.6 10H2z" fill="currentColor"/><path d="M10.5 6l4 4M14.5 6l-4 4" stroke="currentColor" stroke-width="1.3"/></svg>',
+    full: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+    restore: '<svg viewBox="0 0 12 12" width="12" height="12"><rect x="2.2" y="3.8" width="6" height="6" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4 3.8V2.2h5.8V8H8.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
+    maximize: '<svg viewBox="0 0 12 12" width="12" height="12"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
+  };
+
+  /* ---------- data: library rows, the bound game and its derived numbers ---------- */
+  let D = null, DDL = null, lib = [], G = null;
+  let DUR = 1800, OFF = 0, ME = null, OPP = null, ICON = {}, ser = [], deaths = [], kills = [];
+  let after14 = 0, after14Rate = 0, deathsOwnHalf = 0, deathsAfterKill = 0, myTeam = [], theirTeam = [], goldRank = 0, dmgRank = 0;
+  const VM = {};                              // id -> Promise<view model> (real mode)
+  const at = (m, k) => (ser[Math.min(m, ser.length - 1)] || {})[k];
+  const frameAt = m => G.frames[Math.max(0, Math.min(G.frames.length - 1, m))];
+  const fp = (m, id) => frameAt(m).players.find(p => p.id === id);
+  const ownHalf = e => G.side === "Blue" ? (e.x + e.y < 14870) : (e.x + e.y > 14870);
+  const teamOf = id => G.players.filter(p => p.team === id);
+  const sum = (arr, k) => arr.reduce((a, p) => a + p[k], 0);
+  const ord = n => n + (n === 1 ? "st" : n === 2 ? "nd" : n === 3 ? "rd" : "th");
+  const wins = rows => rows.filter(g => g.result === "Victory").length;
+  const cursorMin = () => Math.max(0, Math.min(Math.max(0, G.frames.length - 1), Math.floor(gsOf(S.t) / 60)));  // frame at or before the cursor
+  const selRow = () => lib.find(g => g.id === S.selId) || lib[0];
+  const VID = () => $("#video");
+  const clipStart = () => (G && G.video && G.video.clipStartS) || 0;
+
+  function bindGame(g) {
+    const same = G && G.id === g.id;
+    G = g;
+    if (!g._bound) { g.notes = g.notes.map((n, i) => ({ id: n.id != null ? n.id : "demo-" + i, t: +n.t, text: n.text })); g._bound = true; }
+    OFF = g.offset != null ? g.offset : (g.events.length ? +(g.events[0].t - g.events[0].game_s).toFixed(2) : 0);
+    // length: the video's real duration (known once it loaded) first, then the sidecar's (g.durationS, from the library row), then the match's
+    DUR = REAL && g._videoDur ? Math.max(1, g._videoDur - OFF) : g.durationS || g._videoDur || 1800;
+    ME = g.players.find(p => p.me) || null;
+    OPP = g.players.find(p => p.oppJungler) || null;
+    ICON = {}; g.players.forEach(p => { ICON[p.champion] = asset(p.championIcon); });
+    ser = g.series || [];
+    deaths = g.events.filter(e => e.kind === "death");
+    kills = g.events.filter(e => e.kind === "kill");
+    if (!g.statless) {
+      after14 = g.glance.deaths.total - g.glance.deaths.before14;
+      after14Rate = DUR > 840 ? after14 / ((DUR - 840) / 600) : 0;
+      deathsOwnHalf = deaths.filter(ownHalf).length;
+      deathsAfterKill = deaths.filter(d => kills.some(k => k.t < d.t && d.t - k.t <= 90)).length;
+      myTeam = teamOf(ME.team); theirTeam = teamOf(ME.team === 100 ? 200 : 100);
+      goldRank = myTeam.slice().sort((a, b) => b.gold - a.gold).indexOf(ME) + 1;
+      dmgRank = myTeam.slice().sort((a, b) => b.damage - a.damage).indexOf(ME) + 1;
+    }
+    S.notes = g.notes;
+    S.marks = g.marks.map(m => ({ t: m.t }));
+    if (!same) { S.editing = null; S.hoverGs = null; if (REAL) S.audio = new Set(["Mix"]); }
+  }
+  // an F3 mark counts as filled once a note sits on it
+  const openMarks = () => S.marks.filter(m => !S.notes.some(n => Math.abs(n.t - m.t) < 1.5));
+
+  function getVM(id) {
+    if (!REAL) return Promise.resolve(id === D.game.matchId ? D.game : null);
+    return VM[id] || (VM[id] = (async () => {
+      const r = await API.get("game/" + enc(id));
+      const d = await RiftModel.dd(r.game && r.game.gameVersion);
+      const g = RiftModel.buildGame(r, d);
+      const row = lib.find(x => x.id === id);
+      if (row) { RiftModel.rowFromGame(row, g); row.notes = g.notes.length; }
+      if (g.statless) setTimeout(() => { if (VM[id] && S.view === "library") delete VM[id]; }, 0); // ask again next time: the client may be open by then
+      return g;
+    })().catch(e => { delete VM[id]; throw e; }));
+  }
+  async function getTracks(id) {
+    try { const t = await API.get("tracks/" + enc(id)); return t && t.length ? t.map(x => ({ id: x.n, name: x.name })) : [{ id: 1, name: "Mix" }]; }
+    catch (e) { return [{ id: 1, name: "Mix" }]; }
+  }
+
+  /* ---------- toast ---------- */
+  let toastTimer = null;
+  function toast(msg, bad) {
+    let t = $("#toast"); if (!t) { t = h("div", "toast"); t.id = "toast"; }
+    const host = document.fullscreenElement || document.body; if (t.parentNode !== host) host.appendChild(t);   // visible in full screen too
+    t.className = "toast show" + (bad ? " bad" : ""); t.textContent = msg;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = "toast"; }, 5000);
+  }
+
+  /* ================= TITLE BAR ================= */
+  function titlebar() {
+    const crumb = !G ? "" : G.statless ? esc(G.champion) : `${esc(G.champion)} vs ${esc(G.opponent)}`;
+    $("#tbSet").classList.toggle("on", S.view === "settings");
+    const LIB = `<button class="crumb-lnk" type="button" title="Back to the library">Library</button>`;
+    $("#tbCrumb").innerHTML = S.view === "settings" ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Settings` : S.view === "review" && G
+      ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Review<span class="sep">/</span>${crumb}${G.matchId && !G.statless ? `<span class="sep">/</span><span class="mono" style="font-size:12px">${esc(G.matchId)}</span>` : ""}`
+      : `<span class="sep">/</span>Library`;
+    let st;
+    if (S.recording) st = `<span class="rec-pill"><i class="recdot"></i>Recording · <span class="mono">14:32</span></span><span>${esc(MK())} marks a moment</span>`;
+    else if (S.recorder === "recording") st = `<span class="rec-pill"><i class="recdot"></i>Recording a game</span><span>${esc(MK())} marks a moment</span>`;
+    else if (S.recorder === "idle") st = `<span><i class="sdot ok"></i>Recorder idle · records the next game by itself</span>`;
+    else st = S.version ? `<span class="tb-ver">rift-review ${esc(S.version)}</span>` : "";
+    $("#tbStatus").innerHTML = st;
+    document.body.classList.toggle("maxed", S.max);
+    $("#tbMax").innerHTML = S.max ? UI.restore : UI.maximize;
+    $("#tbMax").title = S.max ? "Restore" : "Maximise";
+  }
+  function windowAction(a) { if (REAL) API.call("POST", "window/" + a).catch(() => {}); }
+  function titlebarInit() {
+    $("#tbSet").onclick = () => toggleSettings();
+    $("#tbMin").onclick = () => windowAction("minimize");
+    // the icon follows the real window size (resize event), not a local guess: double-click on the caption, Win+Up and snapping change it too (A8)
+    $("#tbMax").onclick = () => { windowAction(S.max ? "restore" : "maximize"); if (!REAL) { S.max = !S.max; titlebar(); } };
+    $("#tbCrumb").addEventListener("click", ev => { if (ev.target.closest(".crumb-lnk")) setView("library"); });
+    $("#tbClose").onclick = () => windowAction("close");
+    const bar = $(".titlebar");
+    // CSS app-region handles the drag where WebView2 supports it; otherwise the page asks the exe to start one
+    // (only once the mouse moves 3 px, so a double-click still reaches maximise/restore)
+    let down = null;
+    bar.addEventListener("mousedown", ev => { down = ev.button === 0 && !ev.target.closest(".tb-win, .crumb-lnk") ? [ev.clientX, ev.clientY] : null; });
+    addEventListener("mousemove", ev => {
+      if (!down) return;
+      if (!(ev.buttons & 1)) { down = null; return; }
+      if (Math.abs(ev.clientX - down[0]) + Math.abs(ev.clientY - down[1]) >= 3) { down = null; windowAction("drag"); }
+    });
+    addEventListener("mouseup", () => { down = null; });
+    bar.addEventListener("dblclick", ev => { if (!ev.target.closest(".tb-win, .crumb-lnk")) $("#tbMax").onclick(); });
+    // frameless window: invisible 5 px edges and 10 px corners start a native resize (POST /api/window/resize/<dir>)
+    ["n", "s", "e", "w", "ne", "nw", "se", "sw"].forEach(dir => {
+      const z = h("div", "rz rz-" + dir); z.setAttribute("aria-hidden", "true");
+      z.addEventListener("mousedown", ev => { if (ev.button !== 0 || S.max) return; ev.preventDefault(); windowAction("resize/" + dir); });
+      document.body.appendChild(z);
+    });
+  }
+
+  /* ================= LIBRARY RAIL ================= */
+  // only Summoner's Rift ranked/normal games go into averages, W–L and charts: a Practice Tool "Victory 0/0/0" or an ARAM
+  // 38/13/12 at 3.9 CS/min made the numbers lie (real library, 2026-12-01). Demo rows have no queueId: judge by the short name.
+  const statRow = g => !!(g && g.kda) && (g.queueId == null ? /^(Ranked|Flex|Normal|Quickplay|Swiftplay)$/.test(g.queue || "") : RiftModel.RIFT_QUEUES.has(g.queueId));
+  function kdaHTML(k) { return `${k[0]}<span class="s">/</span><span class="d">${k[1]}</span><span class="s">/</span>${k[2]}`; }
+  function counts(g) {
+    const n = g.notes;
+    return `<span class="cnt"><span class="${g.marks ? "has" : "zero"}">${ic("mark", g.marks ? COL.mark : "#5a546b", 12)}${g.marks}</span>${n == null ? "" : `<span class="${n ? "hasn" : "zero"}">${ic("note", n ? COL.note : "#5a546b", 12)}${n}</span>`}</span>`;
+  }
+  const keptTag = g => g.kept ? `<span class="kept-tag" title="Kept: never deleted automatically">${ic("star", COL.mark, 12)}Kept</span>` : "";
+  const rowTint = g => !g.kda ? "nost" : g.result === "Victory" ? "win" : "loss";
+  // The rail collapses to a 64 px column of champion icons (fix wave 2: at 1920x1080 the video is limited by width, so
+  // the rail's 188 px go to the video); « / » toggles it and the choice is remembered.
+  function rail() {
+    const r = $("#rail"); r.innerHTML = "";
+    const min = S.railMin;
+    $("#app").classList.toggle("rail-min", min);
+    const st = lib.filter(statRow), w = wins(st);
+    const head = h("div", "rail-head");
+    head.innerHTML = min ? `<button class="rtog" title="Show the game list">»</button>`
+      : `<div class="row"><span class="lbl-caps">Library</span><span class="rec">${lib.length} games${st.length ? ` · ${w}W ${st.length - w}L` : ""}</span><button class="rtog" title="Collapse the list: more room for the video">«</button></div>
+      <div class="form">${st.slice(0, 11).reverse().map(g => `<i class="${g.result === "Victory" ? "w" : ""}" title="${esc(g.champion)} ${g.result}"></i>`).join("")}</div>`;
+    head.querySelector(".rtog").onclick = () => { S.railMin = !S.railMin; if (REAL) pref("railMin", S.railMin); rail(); afterLayout(); };
+    r.appendChild(head);
+    const list = h("div", "rail-list");
+    let day = null;
+    lib.forEach(g => {
+      const dk = dayKey(g.date);
+      if (dk !== day) {
+        day = dk;
+        const same = lib.filter(x => dayKey(x.date) === dk && statRow(x)), w2 = wins(same);
+        list.appendChild(min ? h("div", "day", dk) : h("div", "day", `<span>${weekday(g.date)} ${dk}</span><span${same.length > 1 ? ` title="${plural(w2, "win")}, ${plural(same.length - w2, "loss", "losses")}"` : ""}>${same.length > 1 ? `${w2}W ${same.length - w2}L` : ""}</span>`));
+      }
+      const row = h("div", "gr " + rowTint(g) + (G && g.id === G.id && S.view === "review" ? " sel" : ""));
+      if (min) {
+        row.innerHTML = `<div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon ? IMG(g.opponentIcon, 'class="o"') : ""}${g.kept ? `<span class="mstar">${ic("star", COL.mark, 12)}</span>` : ""}</div>`;
+        row.title = `${g.champion}${g.kda ? ` ${g.kda.join(" / ")} vs ${g.opponent || "?"}` : " · no stats yet"} · ${lenTxt(g.durationS)}${g.kept ? " · kept" : ""}`;
+        row.onclick = () => openGame(g.id); kbRow(row);
+        list.appendChild(row);
+        return;
+      }
+      const star = g.kept ? `<span class="star" title="Kept">${ic("star", COL.mark, 12)}</span>` : "";
+      row.innerHTML = `<div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon ? IMG(g.opponentIcon, `class="o" title="vs ${esc(g.opponent)}"`) : ""}</div>
+        ${g.kda ? `<div><div class="kda">${kdaHTML(g.kda)}${star}</div><div class="sub">${g.csPerMin.toFixed(1)} CS/m · vs ${esc(g.opponent || "?")}</div></div>`
+          : `<div><div class="kda nm">${esc(g.champion)}${star}</div><div class="sub">No stats yet</div></div>`}
+        <div class="meta"><span class="len">${lenTxt(g.durationS)}</span>${counts(g)}</div>`;
+      row.onclick = () => openGame(g.id); kbRow(row);
+      list.appendChild(row);
+    });
+    r.appendChild(list);
+    const foot = h("div", "rail-foot");
+    foot.innerHTML = min ? `<button class="rtog" id="toLib" title="All games (the library)">≡</button>`
+      : `<button class="btn ghost sm" id="toLib">All games</button><span>${ic("star", COL.mark, 12)} kept games are never auto-deleted</span>`;
+    r.appendChild(foot);
+    $("#toLib").onclick = () => setView("library");
+  }
+
+  /* ================= TRANSPORT ================= */
+  // keep keyboard focus across a re-render (A7): remember the focused button's index, put it back after; only after a key press, so a mouse click doesn't leave a button that eats Space
+  let viaKey = false;
+  addEventListener("keydown", () => { viaKey = true; }, true);
+  addEventListener("pointerdown", () => { viaKey = false; }, true);
+  function focusIdx(box) { const a = document.activeElement; return viaKey && a && box.contains(a) ? [...box.querySelectorAll("button")].indexOf(a) : -1; }
+  function focusBack(box, i) { if (i >= 0) { const b = box.querySelectorAll("button")[i]; if (b) b.focus({ preventScroll: true }); } }
+  function transport() {
+    const tr = $("#transport"), fi = focusIdx(tr); tr.innerHTML = "";
+    $("#app").classList.toggle("playing", S.playing);
+    const b = (cl, html, title, fn) => { const x = h("button", "tbtn " + cl, html); x.title = title; x.onclick = fn; tr.appendChild(x); return x; };
+    b("play", S.playing ? UI.pause : UI.play, "Play / pause (Space)", togglePlay);
+    b("b5", UI.back, "Back 5 s (←)", () => seek(S.t - 5));
+    b("b5", UI.fwd, "Forward 5 s (→)", () => seek(S.t + 5));
+    b("fr", UI.fback, "Previous frame (,)", () => seek(S.t - 1 / 60));
+    b("fr", UI.ffwd, "Next frame (.)", () => seek(S.t + 1 / 60));
+    tr.appendChild(h("div", "ttime", `<span id="tNow">${timeTxt()}</span> <span class="tot">/ ${mmss(DUR)}</span>`));
+    b("speed ctl", S.speed.toFixed(2).replace(/0$/, "") + "×", "Playback speed (click to change)", () => {
+      const sp = [0.25, 0.5, 1, 1.5, 2]; S.speed = sp[(sp.indexOf(S.speed) + 1) % sp.length];
+      VID().playbackRate = S.speed; Object.values(AUD).forEach(a => { a.playbackRate = S.speed; }); transport();
+    });
+    tr.appendChild(h("div", "tgrow"));
+    const custom = !S.audio.has("Mix");
+    const au = h("div", "audio" + (custom ? " custom" : "")); au.appendChild(h("span", "lbl-caps", "Audio"));
+    const seg = h("div", "seg");
+    (G.audioTracks || [{ id: 1, name: "Mix" }]).forEach(a => {
+      const on = S.audio.has(a.name), mix = a.name === "Mix";
+      const c = h("button", "segb" + (on ? " on" : "") + (mix ? " mix" : " trk"), (on && !mix ? `<span class="spk">${ic("speaker", "#fff", 12)}</span>` : `<i class="box"></i>`) + esc(a.name));
+      c.title = mix ? "Everything, as recorded (the video's own sound)" : (on ? "Stop" : "Play") + " the " + a.name + " track, in sync with the video";
+      c.onclick = () => {
+        if (mix) S.audio = new Set(["Mix"]);
+        else { S.audio.delete("Mix"); S.audio.has(a.name) ? S.audio.delete(a.name) : S.audio.add(a.name); if (!S.audio.size) S.audio.add("Mix"); }
+        applyAudio(); transport();
+      };
+      seg.appendChild(c);
+    });
+    au.appendChild(seg);
+    if (custom) { const ro = h("span", "aread"); ro.id = "aread"; au.appendChild(ro); }
+    tr.appendChild(au);
+    const vol = h("div", "vol", `<button class="vbtn" title="Mute">${S.muted ? UI.mute : UI.vol}</button><div class="bar" title="Volume"><i style="width:${S.vol * 100}%"></i><b style="left:${S.vol * 100}%"></b></div>`);
+    vol.querySelector(".vbtn").onclick = () => { S.muted = !S.muted; applyVolume(); transport(); };
+    const bar = vol.querySelector(".bar");
+    const setVol = ev => { const r = bar.getBoundingClientRect(); S.vol = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)); S.muted = false; applyVolume();
+      bar.querySelector("i").style.width = S.vol * 100 + "%"; bar.querySelector("b").style.left = S.vol * 100 + "%"; };
+    bar.onmousedown = ev => { setVol(ev); const mv = e => setVol(e), up = () => { removeEventListener("mousemove", mv); removeEventListener("mouseup", up); }; addEventListener("mousemove", mv); addEventListener("mouseup", up); };
+    tr.appendChild(vol);
+    tr.appendChild(h("div", "tsep"));
+    const tl = h("button", "tl-btn", `<span class="ar">▲</span>Timeline<kbd>T</kbd>`);
+    tl.title = "Show / hide the analysis timeline (T)"; tl.onclick = toggleTimeline; tr.appendChild(tl);
+    b("", UI.full, S.fs ? "Leave full screen (F or Esc)" : "Full screen (F)", fullscreen);
+    audioReadout(); focusBack(tr, fi);
+  }
+  // the clock under the video: tenths while paused, so a frame step (, .) shows a change (Regimen did the same)
+  const timeTxt = () => { const gs = gsOf(S.t); return S.playing ? mmss(gs) : mmss(gs) + "." + Math.floor((Math.max(0, gs) % 1) * 10); };
+  // Full screen = the player: video + seek bar + one control row on the left, the right panel (game head, tabs, notes)
+  // on the right, like Regimen's player (fix wave 2; Jason: "it should keep the right panel up like it does in Regimen").
+  // The big analysis timeline sits behind ▲ Timeline (T) there. Where element full screen is refused (headless tests),
+  // the same layout fills the window instead (.pseudo). Toggles; Esc leaves.
+  const PL = () => $("#player");
+  function fullscreen() {
+    const p = PL();
+    if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+    if (p.classList.contains("pseudo")) { setFs(false); return; }
+    if (p.requestFullscreen) p.requestFullscreen().catch(() => setFs(true, true)); else setFs(true, true);
+  }
+  function setFs(on, pseudo) {
+    const p = PL(), was = S.fs;
+    S.fs = !!on;
+    p.classList.toggle("fs", S.fs); p.classList.toggle("pseudo", !!(S.fs && pseudo)); p.classList.toggle("tl-open", S.fs && S.fsTl);
+    if (was !== S.fs && G && S.view === "review") transport();
+    afterLayout();
+  }
+  document.addEventListener("fullscreenchange", () => {
+    const on = document.fullscreenElement === PL(), was = S.fs;
+    setFs(on, false);
+    // the OS window covers the whole monitor too (no caption bar or taskbar), so the picture can use the full height
+    if (REAL && on !== was) API.call("POST", "window/" + (on ? "fullscreen" : "unfullscreen")).catch(() => {});
+  });
+  const timelineShown = () => !S.fs || S.fsTl;
+  function toggleTimeline() {
+    if (!S.fs) return;                       // windowed: the timeline is always there
+    S.fsTl = !S.fsTl; if (REAL) pref("fsTl", S.fsTl);
+    PL().classList.toggle("tl-open", S.fsTl); afterLayout();
+  }
+  // widths changed (full screen, timeline toggle, rail toggle): measure again and redraw what depends on them
+  function afterLayout() {
+    curW = 0; SK.w = 0;
+    requestAnimationFrame(() => { if (S.view !== "review" || !G) return; if (timelineShown()) { try { timeline(); } catch (e) { /* no game */ } } seekPaint(true); });
+  }
+
+  /* ================= TIMELINE ================= */
+  const CURVE = { pad: 10 };
+  function timeline() {
+    const tl = $("#timeline"); tl.innerHTML = "";
+    const NS = !!G.statless;                  // A6: no stats = nothing for the You / Objectives lanes or the gold curve: ruler + Notes only
+    tl.classList.toggle("nost", NS);
+    const inDur = e => e.game_s <= DUR + 1;   // A15: markers past the video's real length would pile up at the right edge
+    const add = (el, row) => { el.style.gridRow = row; tl.appendChild(el); return el; };
+    const mk = (cl, inner, gs, title, t) => {
+      const m = h("button", "mk " + cl, inner); m.style.left = pct(gs); m.title = title;
+      m.onclick = ev => { ev.stopPropagation(); jump(t, leadOf(cl)); }; return m;
+    };
+
+    // ruler
+    add(h("div", "ln-label", ""), 1);
+    const ruler = add(h("div", "lane ruler"), 1);
+    const hasClock = !NS && (!REAL || G.role === "Jungle"), nearClock = 40 / Math.max(300, tl.clientWidth - 104) * DUR;   // A14: the 3:00 label wins over a tick label within 40 px
+    for (let m = 0; m * 60 <= DUR; m++) {
+      const t = h("i", "tick" + (m % 5 === 0 ? " five" : "")); t.style.left = pct(m * 60); ruler.appendChild(t);
+      if (m % 5 === 0 && m > 0 && !(hasClock && Math.abs(m * 60 - 180) < nearClock)) { const l = h("span", "tlab", mmss(m * 60)); l.style.left = pct(m * 60); ruler.appendChild(l); }
+    }
+    if (hasClock) { const c3 = h("span", "clock", "3:00 CLEAR"); c3.style.left = pct(180); ruler.appendChild(c3); }
+
+    // YOU lane: kills, deaths, assists
+    let you = null, obj = null;
+    if (!NS) {
+    add(h("div", "ln-label", "You"), 2);
+    you = add(h("div", "lane"), 2);
+    let last = [-1e9, -1e9];
+    G.events.filter(e => ["kill", "death", "assist"].includes(e.kind) && inDur(e)).forEach(e => {
+      let row = 0; if (e.game_s - last[0] < 26) row = (e.game_s - last[1] < 26) ? 0 : 1;
+      last[row] = e.game_s;
+      const m = mk("em " + e.kind, ic(e.kind, evColor(e), e.kind === "assist" ? 12 : 15), e.game_s, `${m_ss(e.game_s)}  ${e.label}`, e.t - 2);
+      m.style.top = row ? "var(--r2, 15px)" : "2px"; you.appendChild(m);
+    });
+
+    // OBJ lane: ours above, theirs below, taker unclear in the middle
+    add(h("div", "ln-label", `Objectives`), 3);
+    obj = add(h("div", "lane"), 3);
+    obj.appendChild(h("div", "midline"));
+    const groups = [];
+    G.events.filter(e => (e.kind === "objective" || e.kind === "building") && inDur(e)).forEach(e => {
+      const g = groups[groups.length - 1];
+      if (g && evKind(g.e) === evKind(e) && objSide(g.e) === objSide(e) && e.game_s - g.last < 30) { g.n++; g.last = e.game_s; }
+      else groups.push({ e, n: 1, last: e.game_s });
+    });
+    const lastObj = { ours: -1e9, theirs: -1e9, unk: -1e9 };
+    groups.forEach(g => {
+      const e = g.e, side = objSide(e);
+      const m = mk("obj " + side, ic(evKind(e), evColor(e), 14) + (g.n > 1 ? `<span class="n">×${g.n}</span>` : ""), e.game_s,
+        `${m_ss(e.game_s)}  ${e.label}${g.n > 1 ? " ×" + g.n : ""} · ${side === "unk" ? "taker unclear in the game data" : side === "ours" ? "our team" : "their team"}${e.mine ? " · you took part" : ""}`, e.t - 3);
+      if (e.game_s - lastObj[side] < 20) m.style.marginLeft = "12px"; lastObj[side] = e.game_s;
+      m.style.top = side === "theirs" ? "14px" : side === "unk" ? "7px" : "0px";
+      obj.appendChild(m);
+    });
+    }
+
+    // MARKS + NOTES lane
+    add(h("div", "ln-label", `Notes`), NS ? 2 : 4);
+    const nl = add(h("div", "lane"), NS ? 2 : 4);
+    nl.id = "notesLane";
+    notesLane(nl, mk);
+
+    // CURVE
+    if (!NS) {
+      add(h("div", "curve-label", `
+        <div class="lbl-caps">Gold diff</div>
+        <div class="k"><i class="sw area"></i>Team</div>
+        <div class="k" title="You v ${esc(G.opponent)}"><i class="sw line"></i>You v opp</div>`), 5);
+      const cv = add(h("div", "curve"), 5);
+      cv.id = "curve";
+      requestAnimationFrame(() => drawCurve(cv));
+    }
+
+    (NS ? [ruler, nl] : [ruler, you, obj, nl]).forEach(lane => {
+      for (let m = 5; m * 60 <= DUR; m += 5) { const v = h("i", "vgrid"); v.style.left = pct(m * 60); lane.appendChild(v); }
+      laneScrub(lane);
+    });
+    const wrap = h("div"); wrap.style.cssText = "grid-column:2;grid-row:1/-1;position:relative;pointer-events:none;z-index:8";
+    const line = h("div", "cursor", `<span class="chip" id="curChip"></span>`); line.id = "cursor";
+    wrap.appendChild(line);
+    wrap.appendChild(h("div", "hv", `<span class="chip"></span>`)).id = "hv";
+    tl.appendChild(wrap);
+    updateCursor(true);
+  }
+  // press on a lane (not on a marker) and drag = scrub, like the seek bar; hovering any lane shows its time in the readout
+  function laneScrub(el) {
+    const gsAt = x => { const r = el.getBoundingClientRect(); return (x - r.left) / r.width * DUR; };
+    el.addEventListener("pointerdown", ev => {
+      if (ev.button !== 0) return;
+      // a press on a marker: no move = the marker's own click (jump); a move of more than 3 px = scrub from there
+      if (ev.target.closest(".mk, .cdot")) { pressMarker(ev, el, x => gsAt(x) + OFF, null, null); return; }
+      S.hoverGs = null; startScrub(ev, el, x => gsAt(x) + OFF);
+    });
+    el.addEventListener("pointermove", ev => { if (SCR) return; S.hoverGs = Math.max(0, Math.min(DUR, gsAt(ev.clientX))); readout(); });
+    el.addEventListener("pointerleave", () => { if (S.hoverGs != null) { S.hoverGs = null; readout(); } });
+  }
+  function notesLane(nl, mk) {
+    nl.querySelectorAll(".mk").forEach(x => x.remove());
+    openMarks().filter(x => gsOf(x.t) <= DUR + 1).forEach(x => nl.appendChild(mk("nt f3", ic("mark", COL.mark, 13), gsOf(x.t), `${m_ss(gsOf(x.t))}  ${MK()} mark, no note yet`, x.t)));
+    S.notes.filter(x => gsOf(x.t) <= DUR + 1).forEach(x => nl.appendChild(mk("nt", ic("note", COL.note, 13), gsOf(x.t), `${m_ss(gsOf(x.t))}  ${x.text}`, x.t)));
+  }
+
+  function drawCurve(cv) {
+    if (!ser.length) return;
+    const W = cv.clientWidth, H = cv.clientHeight, pad = CURVE.pad;
+    const mid = H / 2, amp = H / 2 - pad;
+    const teamMax = Math.max(1, ...ser.map(s => Math.abs(s.teamGoldDiff)));
+    const youMax = Math.max(1, ...ser.map(s => Math.abs(s.goldDiffVsOpp)));
+    const TS = Math.ceil(teamMax / 2000) * 2000, YS = Math.ceil(youMax / 1000) * 1000;
+    Object.assign(CURVE, { W, H, mid, amp, TS, YS });
+    const x = m => Math.min(W, m * 60 / DUR * W);
+    const yT = v => mid - v / TS * amp, yY = v => mid - v / YS * amp;
+    const pts = ser.map(s => [x(s.min), s]);
+    pts.push([W, ser[ser.length - 1]]);
+    const area = `M0 ${mid} ` + pts.map(([px, s]) => `L${px.toFixed(1)} ${yT(s.teamGoldDiff).toFixed(1)}`).join(" ") + ` L${W} ${mid} Z`;
+    const line = pts.map(([px, s], i) => `${i ? "L" : "M"}${px.toFixed(1)} ${yY(s.goldDiffVsOpp).toFixed(1)}`).join(" ");
+    let grid = "";
+    for (let m = 5; m * 60 <= DUR; m += 5) grid += `<line x1="${x(m)}" x2="${x(m)}" y1="0" y2="${H}" stroke="#211D2B" stroke-width="1"/>`;
+    cv.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <defs><clipPath id="cAbove"><rect x="0" y="0" width="${W}" height="${mid}"/></clipPath><clipPath id="cBelow"><rect x="0" y="${mid}" width="${W}" height="${H - mid}"/></clipPath></defs>
+      ${grid}
+      <path d="${area}" fill="rgba(76,195,138,.20)" clip-path="url(#cAbove)"/>
+      <path d="${area}" fill="rgba(232,86,108,.16)" clip-path="url(#cBelow)"/>
+      <path d="${area}" fill="none" stroke="rgba(232,86,108,.45)" stroke-width="1" clip-path="url(#cBelow)"/>
+      <path d="${area}" fill="none" stroke="rgba(76,195,138,.6)" stroke-width="1" clip-path="url(#cAbove)"/>
+      <line x1="0" x2="${W}" y1="${mid}" y2="${mid}" stroke="#4a4360" stroke-width="1"/>
+      <path d="${line}" fill="none" stroke="#C2B6EC" stroke-width="2" stroke-linejoin="round"/>
+    </svg>
+    <span class="axis" style="left:4px;top:1px;color:#6f9f86">team +${k1(TS)}</span>
+    <span class="axis" style="left:4px;bottom:1px;color:#b07280">team −${k1(TS)}</span>
+    <span class="axis" style="right:4px;top:1px;color:var(--p-lt)">you +${k1(YS)}</span>
+    <span class="axis" style="right:4px;bottom:1px;color:var(--p-lt)">you −${k1(YS)}</span>
+    <span class="axis honest">per-minute frames · not a win probability</span>
+    <div class="readout" id="readout"></div>
+    <div class="hoverline" id="hoverline"></div>`;
+    G.events.filter(e => (e.kind === "kill" || e.kind === "death") && e.game_s <= DUR + 1).forEach(e => {
+      const d = h("button", "cdot " + e.kind); d.style.left = (e.game_s / DUR * W) + "px"; d.style.top = yY(interp(e.game_s, "goldDiffVsOpp")) + "px";
+      d.title = `${m_ss(e.game_s)}  ${e.label}`; d.onclick = ev => { ev.stopPropagation(); jump(e.t, leadOf(e.kind)); };
+      cv.appendChild(d);
+    });
+    if (!cv._scrub) { cv._scrub = true; laneScrub(cv); }
+    readout();
+  }
+  function interp(gs, k) { const m = Math.max(0, gs / 60), a = Math.min(ser.length - 1, Math.floor(m)), b = Math.min(ser.length - 1, a + 1), f = m - a; const va = at(a, k), vb = at(b, k); return va + (vb - va) * Math.min(1, f); }
+  function hoverTime() {                    // the time under the pointer over any lane: a line through all of them + a chip
+    const hv = $("#hv"); if (!hv) return;
+    if (S.hoverGs == null) { if (hv.style.display !== "none") hv.style.display = "none"; return; }
+    if (!curW) curW = hv.parentElement.clientWidth;
+    hv.style.display = "block"; hv.style.transform = `translateX(${Math.round(Math.max(0, Math.min(DUR, S.hoverGs)) / DUR * curW)}px)`;
+    const c = hv.firstChild, t = mmss(S.hoverGs); if (c.textContent !== t) c.textContent = t;
+  }
+  function readout() {
+    hoverTime();
+    const ro = $("#readout"); if (!ro || G.statless) return;
+    const gs = S.hoverGs != null ? S.hoverGs : gsOf(S.t);
+    const T = Math.round(interp(gs, "teamGoldDiff")), Y = Math.round(interp(gs, "goldDiffVsOpp"));
+    const html = `<b>${mmss(gs)}</b><span>Team <b class="${cls(T)}">${signed(T)}</b></span><span>You v ${esc(G.opponent)} <b class="${cls(Y)}">${signed(Y)}</b></span>`;
+    if (ro._html !== html) { ro._html = html; ro.innerHTML = html; }
+    const hl = $("#hoverline");
+    if (hl) { if (S.hoverGs != null) { hl.style.display = "block"; hl.style.left = (S.hoverGs / DUR * CURVE.W) + "px"; } else hl.style.display = "none"; }
+  }
+  // Perf (audit wave 1, measured on Jason's PC): moving the playhead with `left` every frame at 165 Hz forced layout +
+  // a repaint of the whole timeline (WebView2 GPU process ~125% of a core). Now: a compositor-only transform, written
+  // only when the pixel or the text actually changes (about once a second at 1x).
+  let curPx = -1, curTxt = "", curW = 0, curBand = null;
+  function updateCursor(force) {
+    if (!timelineShown()) return;            // full screen with the timeline folded away: nothing to move
+    const c = $("#cursor"); if (!c) return;
+    if (force || !curW) curW = c.parentElement.clientWidth;
+    const gs = gsOf(S.t), px = Math.round(Math.max(0, Math.min(DUR, gs)) / DUR * curW), txt = mmss(gs);
+    if (px !== curPx || force) {
+      curPx = px; c.style.transform = `translateX(${px}px)`;
+      const band = px < 26 ? "chip l" : px > curW - 26 ? "chip r" : "chip";   // at 0:00 the chip covered the label column
+      if (band !== curBand || force) { curBand = band; $("#curChip").className = band; }
+    }
+    if (txt !== curTxt || force) { curTxt = txt; $("#curChip").textContent = txt; readout(); }
+  }
+  // A8: maximised = the window covers the work area (a few px of slack for the invisible borders)
+  function syncMax() {
+    if (!REAL) return;
+    const m = outerWidth >= screen.availWidth - 12 && outerHeight >= screen.availHeight - 12;
+    if (m !== S.max) { S.max = m; titlebar(); }
+  }
+  addEventListener("resize", () => { syncMax(); curW = 0; SK.w = 0; updateCursor(true); seekPaint(true); });
+
+  /* ================= SEEK BAR (fix wave 2) ================= */
+  // Regimen's seek bar (games.py .seek, the player Jason used for months): a 6 px track right under the video with the
+  // buffered and played parts, drag to scrub with live seeking, the time under the pointer, notes and F3 marks on the bar,
+  // his kills/deaths and the objectives in a slim lane under it; a mark = jump with its lead-in. Compositor-cheap: the
+  // played part and the knob move by transform, written only when their pixel changes. Spans the whole video.
+  const SK = { w: 0, px: -1, sec: -1, played: null, knob: null };
+  function span() {
+    const v = VID(), lo = REAL ? 0 : OFF;
+    const hi = REAL && v.duration && isFinite(v.duration) ? clipStart() + v.duration : DUR + OFF;
+    return [lo, Math.max(lo + 1, hi)];
+  }
+  const spanPct = t => { const [lo, hi] = span(); return ((Math.max(lo, Math.min(hi, t)) - lo) / (hi - lo) * 100).toFixed(3) + "%"; };
+  function seekbar() {
+    const sk = $("#seek");
+    sk.innerHTML = `<div class="sk-track"><i class="sk-buf"></i><i class="sk-played"></i></div><i class="sk-knob"></i><div class="sk-tip"></div>`;
+    SK.played = $(".sk-played", sk); SK.knob = $(".sk-knob", sk); SK.w = 0;
+    seekMarks(); seekBuffered(); seekPaint(true);
+  }
+  function seekMarks() {
+    const sk = $("#seek"); if (!sk || !G) return;
+    sk.querySelectorAll(".sk-m, .sk-e").forEach(x => x.remove());
+    const [lo, hi] = span(), inSpan = t => t >= lo && t <= hi;
+    let html = "";
+    // objectives first (drawn under kills and deaths), then his kills and deaths
+    G.events.filter(e => e.kind === "objective" && inSpan(e.t)).forEach(e => {
+      const side = objSide(e), lab = `${m_ss(e.game_s)}  ${e.label} · ${side === "unk" ? "taker unclear" : side === "ours" ? "our team" : "their team"}`;
+      html += `<b class="sk-e obj" data-t="${e.t}" data-k="objective" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(e.t)}">${ic(evKind(e), evColor(e), 10)}</b>`;
+    });
+    G.events.filter(e => (e.kind === "kill" || e.kind === "death") && inSpan(e.t)).forEach(e => {
+      const lab = `${m_ss(e.game_s)}  ${e.label}`;
+      html += `<b class="sk-e ${e.kind}" data-t="${e.t}" data-k="${e.kind}" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(e.t)}">${ic(e.kind, evColor(e), 12)}</b>`;
+    });
+    openMarks().filter(x => inSpan(x.t)).forEach(x => {
+      const lab = `${m_ss(gsOf(x.t))}  ${esc(MK())} mark: no note yet`;
+      html += `<b class="sk-m f3" data-t="${x.t}" data-k="f3" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(x.t)}"></b>`;
+    });
+    S.notes.filter(x => inSpan(x.t)).forEach(x => {
+      const lab = `${m_ss(gsOf(x.t))}  ${x.text}`;
+      html += `<b class="sk-m" data-t="${x.t}" data-k="note" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(x.t)}"></b>`;
+    });
+    sk.insertAdjacentHTML("beforeend", html);
+  }
+  function seekPaint(force) {
+    const sk = $("#seek"); if (!SK.played || !G) return;
+    if (!SK.w || force) SK.w = sk.clientWidth;
+    const [lo, hi] = span(), f = Math.max(0, Math.min(1, (S.t - lo) / (hi - lo))), px = Math.round(f * SK.w);
+    if (px !== SK.px || force) { SK.px = px; SK.played.style.transform = `scaleX(${f.toFixed(5)})`; SK.knob.style.transform = `translateX(${px}px)`; }
+    const sec = Math.floor(S.t);
+    if (sec !== SK.sec || force) { SK.sec = sec; sk.setAttribute("aria-valuemax", String(Math.round(hi))); sk.setAttribute("aria-valuenow", String(sec)); sk.setAttribute("aria-valuetext", mmss(gsOf(S.t))); }
+  }
+  function seekBuffered() {
+    const b = $("#seek .sk-buf"), v = VID(); if (!b) return;
+    if (!REAL || !v.buffered || !v.buffered.length) { b.style.width = "0"; return; }
+    const [lo, hi] = span(), t = v.currentTime;
+    for (let i = 0; i < v.buffered.length; i++) {
+      const a = v.buffered.start(i), z = v.buffered.end(i);
+      if (a <= t + 0.5 && t <= z) { b.style.left = ((clipStart() + a - lo) / (hi - lo) * 100) + "%"; b.style.width = ((z - a) / (hi - lo) * 100) + "%"; return; }
+    }
+    b.style.width = "0";
+  }
+  function seekTip(ev, tOf) {
+    const sk = $("#seek"), tip = $(".sk-tip", sk); if (!tip) return;
+    const m = !SCR && ev.target.closest && ev.target.closest("[data-l]");
+    const txt = m ? m.dataset.l : mmss(gsOf(SCR ? S.t : tOf(ev.clientX)));
+    if (tip.textContent !== txt) { tip.textContent = txt; tip.classList.toggle("lbl", !!m); }
+    sk.classList.add("tip-on");
+    const r = sk.getBoundingClientRect(), half = tip.offsetWidth / 2;
+    tip.style.transform = `translateX(${Math.max(half, Math.min(r.width - half, ev.clientX - r.left)) - half}px)`;
+  }
+  function seekInit() {
+    const sk = $("#seek");
+    const tOf = x => { const r = sk.getBoundingClientRect(), [lo, hi] = span(); return lo + Math.max(0, Math.min(1, (x - r.left) / r.width)) * (hi - lo); };
+    sk.addEventListener("pointerdown", ev => {
+      if (ev.button !== 0 || !G) return;
+      const m = ev.target.closest("[data-t]");
+      if (m) { ev.preventDefault(); pressMarker(ev, sk, tOf, e => seekTip(e, tOf), () => jump(+m.dataset.t, leadOf(m.dataset.k))); return; }
+      startScrub(ev, sk, tOf, e => seekTip(e, tOf));
+    });
+    sk.addEventListener("pointermove", ev => { if (!SCR && G) seekTip(ev, tOf); });
+    sk.addEventListener("pointerleave", () => { if (!SCR) sk.classList.remove("tip-on"); });
+    sk.addEventListener("keydown", ev => {
+      const [lo, hi] = span(), k = ev.key;
+      if (k === "Home") seek(lo); else if (k === "End") seek(hi - 0.5);
+      else if (k === "PageUp") seek(S.t + 30); else if (k === "PageDown") seek(S.t - 30);
+      else return;
+      ev.preventDefault(); ev.stopPropagation();
+    });
+  }
+
+  // Scrubbing (seek bar and timeline lanes): the video pauses while the pointer is down and plays on after if it was
+  // playing (Regimen). The playhead, clock and bar follow the pointer at once; video.currentTime is written at most
+  // once per finished seek and then on the next frame, always to the newest position, so a fast drag never queues seeks.
+  let SCR = null, vsPend = null, vsBusy = 0;
+  function pressMarker(ev, el, tOf, onMove, click) {
+    const x0 = ev.clientX, y0 = ev.clientY, id = ev.pointerId;
+    const off = () => { removeEventListener("pointermove", mv, true); removeEventListener("pointerup", up, true); removeEventListener("pointercancel", up, true); };
+    const mv = e => {
+      if (e.pointerId !== id || Math.hypot(e.clientX - x0, e.clientY - y0) <= 3) return;
+      off(); S.hoverGs = null; startScrub(e, el, tOf, onMove);
+      // the button under the pointer must not also "click" when the drag ends on it
+      const stop = c => { c.stopPropagation(); }; el.addEventListener("click", stop, { capture: true, once: true }); setTimeout(() => el.removeEventListener("click", stop, true), 400);
+    };
+    const up = () => { off(); if (click) click(); };
+    addEventListener("pointermove", mv, true); addEventListener("pointerup", up, true); addEventListener("pointercancel", up, true);
+  }
+  function startScrub(ev, el, tOf, onMove) {
+    ev.preventDefault();
+    if (el.id === "seek") el.focus({ preventScroll: true });   // preventDefault stops the click focusing it; Home / End / PageUp need the focus
+    try { el.setPointerCapture(ev.pointerId); } catch (e) { /* synthetic event */ }
+    const was = S.playing; if (was) togglePlay();
+    SCR = { el, was };
+    el.classList.add("dragging"); if (el.closest(".timeline")) $("#timeline").classList.add("dragging");
+    const move = e => { scrubTo(tOf(e.clientX)); if (onMove) onMove(e); };
+    const end = () => {
+      el.removeEventListener("pointermove", move); el.removeEventListener("pointerup", end); el.removeEventListener("pointercancel", end);
+      el.classList.remove("dragging"); $("#timeline").classList.remove("dragging");
+      if (el.id === "seek" && !el.matches(":hover")) el.classList.remove("tip-on");
+      SCR = null; vsPend = null;
+      if (was) togglePlay(); else seek(S.t);
+      savePos();
+    };
+    el.addEventListener("pointermove", move); el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
+    move(ev);
+  }
+  function scrubTo(t) {
+    const [lo, hi] = span(); S.t = Math.max(lo, Math.min(hi, t)); S.jumpT = null;
+    setPoster(); tick();
+    vsPend = S.t;
+    if (!vsBusy || performance.now() - vsBusy > 700) flushSeek();   // 700 ms: a seek that never reports back
+  }
+  function flushSeek() {
+    const v = VID();
+    if (vsPend == null) { vsBusy = 0; return; }
+    if (v.readyState < 1) { vsBusy = 0; if (v.networkState === 3 || v.error) videoFailed(); return; }
+    const off = vsPend - clipStart(); vsPend = null;
+    if (off < 0 || !(off <= v.duration)) { vsBusy = 0; return; }
+    vsBusy = performance.now();
+    v.currentTime = off;
+  }
+
+  /* ================= RIGHT COLUMN ================= */
+  function statlessLine() {
+    const why = G.reason;
+    if (why === "client-closed") return "Open the League client to load the stats for this game.";
+    if (why === "not-found") return "The League client has no match data for this game.";
+    if (why === "no-match-id") return "This recording has no match id, so there are no stats to load.";
+    if (why === "no-me") return "Couldn't tell which player you were in this game's data.";
+    if (why === "no-opponent") return "This game has no opposing team (Practice Tool or custom).";
+    return "No stats for this game yet.";
+  }
+  function gameHead() {
+    if (G.statless) {
+      $("#gameHead").innerHTML = `
+        <div class="eyebrow">${G.queue ? `<span>${esc(G.queue)}</span>` : ""}<span class="eb-date">${dateShort(G.date)}</span>${keepHTML()}</div>
+        <div class="gh-main"><div class="gh-ch">${IMG(G.championIcon, 'class="c"')}</div><div class="gh-names"><div class="n">${esc(G.champion)}</div><div class="gh-sub">${m_ss(DUR)} recording</div></div></div>`;
+      keepWire();
+      return;
+    }
+    const res = G.result === "Victory" ? "good" : "bad", k = G.glance.kda;
+    $("#gameHead").innerHTML = `
+      <div class="eyebrow"><span class="res ${res}">${G.result}</span><span class="sep">·</span><span>${esc(G.queue)}</span><span class="eb-date">${dateShort(G.date)}</span>${keepHTML()}</div>
+      <div class="gh-main">
+        <div class="gh-ch">${IMG(ME.championIcon, 'class="c"')}<span class="lvl">${ME.level}</span></div>
+        <div class="gh-names"><div class="n">${esc(G.champion)}</div>
+          <div class="vs">vs ${IMG(OPP.championIcon)} ${esc(G.opponent)}</div>
+          <div class="gh-sub">${G.side} side${G.role ? " " + G.role.toLowerCase() : ""} · patch ${esc(G.patch)}</div></div>
+        <div class="gh-nums">
+          <div><div class="v">${k[0]}<span class="s">/</span><span class="bad">${k[1]}</span><span class="s">/</span>${k[2]}</div><div class="l">K / D / A</div></div>
+          <div><div class="v">${G.glance.csPerMin.toFixed(2)}</div><div class="l">CS / min</div></div>
+        </div>
+      </div>`;
+    keepWire();
+  }
+  // Keep in the review header acts on the OPEN game (break-it #6: the library's hidden button acted on its selected row)
+  const openRow = () => lib.find(x => x.id === S.openId) || null;
+  function keepHTML() {
+    const row = openRow(); if (!row) return "";
+    return `<button class="btn sm gh-keep ${row.kept ? "on" : "ghost"}" id="ghKeep" title="${row.kept ? "Kept: never deleted automatically. Click to un-keep." : "Keep this game: never deleted automatically"}">${ic("star", row.kept ? COL.mark : "#A8A1B8", 12)}${row.kept ? "Kept" : "Keep"}</button>`;
+  }
+  function keepWire() { const b = $("#ghKeep"); if (b) b.onclick = () => toggleKeep(openRow(), b); }
+
+  const TABS = [["glance", "Glance"], ["fight", "Fighting"], ["econ", "Economy"], ["vision", "Vision"], ["obj", "Objectives"], ["board", "Scoreboard"]];
+  function tabs() {
+    const n = $("#tabs"), fi = focusIdx(n); n.innerHTML = "";
+    n.style.display = G.statless ? "none" : "";
+    if (G.statless) return;
+    TABS.forEach(([id, label]) => { const b = h("button", "tab" + (S.tab === id ? " on" : ""), label); b.onclick = () => { S.tab = id; tabs(); tabBody(); }; n.appendChild(b); });
+    focusBack(n, fi);
+  }
+  function tabBody() {
+    const b = $("#tabBody"); b.innerHTML = ""; b.scrollTop = 0;
+    if (G.statless) return statlessPanel(b);
+    ({ glance, fight, econ, vision, obj: objectives, board })[S.tab](b);
+    b.querySelectorAll("[data-t]").forEach(el => el.onclick = () => jump(+el.dataset.t, 6));
+  }
+  function statlessPanel(b) {
+    const s = h("section", "sec nostat");
+    s.innerHTML = `<h4>Stats</h4><p>${statlessLine()}</p>
+      <p class="na">The video, your ${esc(MK())} marks and your notes work without stats.${G.reason === "client-closed" ? " Stats come from the League client's own match history, saved once it has them." : ""}</p>
+      ${REAL && G.reason === "client-closed" ? `<button class="btn ghost sm" id="retryStats">Try again</button>` : ""}`;
+    b.appendChild(s);
+    const r = $("#retryStats", s);
+    if (r) r.onclick = async () => {
+      delete VM[G.id]; r.disabled = true; r.textContent = "Asking the League client…";
+      await openGame(G.id, S.t);
+      if (G && G.statless && S.view === "review") toast("Still no stats: " + statlessLine(), true);   // A6: say that it asked and failed
+    };
+  }
+
+  function objBlock() {
+    const o = G.glance.objectives;
+    const heraldEv = G.events.find(e => e.monster === "RIFTHERALD");
+    const rows = [["HORDE", "Voidgrubs", o.grubs], ["DRAGON", "Dragons", o.dragons], ["BARON_NASHOR", "Baron", o.baron], ["building", "Towers", o.towers], ["RIFTHERALD", "Herald", o.herald]];
+    return `<div class="obl">${rows.map(([gk, name, d]) => {
+      const v = gk === "RIFTHERALD" ? "neu" : cls(d.ours - d.theirs);
+      let mine;
+      if (gk === "RIFTHERALD") mine = heraldEv && heraldEv.ours == null ? `<span class="neu">one at ${m_ss(heraldEv.game_s)}, taker unclear</span>` : d.ours + d.theirs ? `you in <b class="${d.mine ? "neu" : "bad"}">${d.mine} of ${d.ours + d.theirs}</b>` : "—";
+      else if (d.mine == null) mine = `<span class="neu">team stat</span>`;
+      else if (!d.ours && !d.theirs) mine = "—";
+      else mine = `you in <b class="${d.mine === d.ours + d.theirs ? "good" : d.mine ? "neu" : "bad"}">${d.mine} of ${d.ours + d.theirs}</b>`;
+      return `<div class="ob">${ic(gk, v === "good" ? COL.ours : v === "bad" ? COL.theirs : COL.neu, 16)}<span class="nm">${name}</span><span class="sc ${v}">${d.ours}<span class="x">–</span>${d.theirs}</span><span class="me">${mine}</span></div>`;
+    }).join("")}</div>`;
+  }
+
+  /* the three Glance blocks: the Glance tab and the library's "at a glance" use the same ones */
+  // A17: each time label sits under its own skull; labels that would touch stack onto a second / third row (assumes the strip is ~320 px wide)
+  function deathLabels() {
+    const W = 320, cw = 38, ends = [];
+    const out = deaths.map(d => {
+      const x = Math.max(cw / 2, Math.min(W - cw / 2, Math.min(DUR, d.game_s) / DUR * W));
+      let r = ends.findIndex(e => x - cw / 2 >= e); if (r < 0) { r = ends.length; ends.push(0); }
+      ends[r] = x + cw / 2 + 2;
+      return `<button class="tchip dl" style="left:${(x / W * 100).toFixed(2)}%;top:${r * 24}px" data-t="${d.t - 2}" title="${esc(d.label)}">${m_ss(d.game_s)}</button>`;
+    }).join("");
+    return `<div class="dlab" style="height:${Math.max(1, ends.length) * 24}px">${out}</div>`;
+  }
+  function deathsSec() {
+    const gl = G.glance, s1 = h("section", "sec");
+    s1.innerHTML = `<h4>Deaths <span>click a time to jump</span></h4>
+      <div class="dz"><span class="big bad">${gl.deaths.total}</span><div class="dz-r">
+        <div class="dz-split"><b>${gl.deaths.before14}</b> before 14:00 <span class="sep">·</span> <b>${after14}</b> after <span class="sep">·</span> ${after14Rate.toFixed(1)} per 10 min after</div>
+        <div class="strip"><span class="half" style="left:${pct(840)}"></span>${deaths.map(d => `<span class="sk" style="left:${pct(d.game_s)}" data-t="${d.t - 2}" title="${m_ss(d.game_s)} ${esc(d.label)}">${ic("death", COL.bad, 13)}</span>`).join("")}</div>
+        ${deathLabels()}
+      </div></div>`;
+    return s1;
+  }
+  function leadSec() {
+    const v = G.glance.vsOpp, f10m = fp(10, ME.id), f10o = fp(10, OPP.id);
+    const cell = (d, raw) => `<td><span class="dv ${cls(d)}">${signed(d)}</span><span class="raw">${raw}</span></td>`;
+    const s2 = h("section", "sec");
+    s2.innerHTML = `<h4>Lead vs ${esc(G.opponent)} <span>${esc(G.oppRole || "opposing jungler")}</span></h4>
+      <table class="lead"><tr><th></th><th>at 10:00</th><th>at 15:00</th></tr>
+        <tr><td class="k">CS</td>${cell(at(10, "csDiffVsOpp"), `${v.cs10[0]} v ${v.cs10[1]}`)}${cell(v.cs15[0] - v.cs15[1], `${v.cs15[0]} v ${v.cs15[1]}`)}</tr>
+        <tr><td class="k">Gold</td>${cell(f10m.gold - f10o.gold, `${k1(f10m.gold)} v ${k1(f10o.gold)}`)}${cell(v.gold15[0] - v.gold15[1], `${k1(v.gold15[0])} v ${k1(v.gold15[1])}`)}</tr>
+        <tr><td class="k">XP</td>${cell(at(10, "xpDiffVsOpp"), `lvl ${f10m.level} v ${f10o.level}`)}${cell(v.xp15[0] - v.xp15[1], `${k1(v.xp15[0])} v ${k1(v.xp15[1])}`)}</tr></table>`;
+    return s2;
+  }
+  function objSec() { return h("section", "sec", `<h4>Objectives <span>ours – theirs · were you there</span></h4>` + objBlock()); }
+  function glance(b) { b.appendChild(deathsSec()); b.appendChild(leadSec()); b.appendChild(objSec()); }
+
+  function cmpBlock(rows, names) {
+    const [la, lb] = names || ["You", G.opponent];
+    let s = `<div class="cmp-head"><span class="me">${IMG(ME.championIcon)}${esc(la)}</span><span></span><span class="op">${esc(lb)}${IMG(OPP.championIcon)}</span></div>`;
+    rows.forEach(([lab, a, b, fmt, lowerBetter, neutral]) => {
+      const mx = Math.max(a, b) || 1, better = neutral ? 0 : (lowerBetter ? b - a : a - b);
+      const ca = neutral ? "var(--neu)" : better > 0 ? "var(--good)" : better < 0 ? "var(--bad)" : "var(--neu)";
+      s += `<div class="cmp"><span class="side-l"><b class="${better >= 0 ? "w" : "l"}">${fmt(a)}</b><span class="hb"><i style="width:${a / mx * 100}%;background:${ca}"></i></span></span>
+        <span class="lab">${lab}</span>
+        <span class="side-r"><span class="hb"><i style="width:${b / mx * 100}%;background:#4a4360"></i></span><b class="${better <= 0 ? "w" : "l"}">${fmt(b)}</b></span></div>`;
+    });
+    return s;
+  }
+  const n0 = v => Math.round(v).toLocaleString("en-US");
+  const n1 = v => (+v).toFixed(1);
+  const n2 = v => (+v).toFixed(2);
+  const perMin = v => v / (DUR / 60);
+
+  function evRow(e) {
+    const isObj = e.kind === "objective" || e.kind === "building";
+    const r = h("div", "ev " + (isObj ? objSide(e) : e.kind));
+    const ch = evChamp(e);
+    r.innerHTML = `<span class="tc">${m_ss(e.game_s)}</span><span class="gl">${ic(evKind(e), evColor(e), 15)}</span>
+      <span>${evText(e)}</span>${!isObj && ICON[ch] ? IMG(ICON[ch]) : "<span></span>"}`;
+    r.onclick = () => jump(e.t, leadOf(e.kind)); kbRow(r);
+    return r;
+  }
+  function eventList(filter) {
+    const box = h("div", "evl"); let lastM = -1;
+    G.events.filter(filter).forEach(e => {
+      const m = Math.floor(e.game_s / 60);
+      if (lastM >= 0 && m - lastM > 1) box.appendChild(h("div", "ev minute", `${mmss(lastM * 60 + 60)} – ${mmss(m * 60)} · nothing`));
+      lastM = m; box.appendChild(evRow(e));
+    });
+    return box;
+  }
+
+  function fight(b) {
+    const s1 = h("section", "sec");
+    s1.innerHTML = `<h4>You vs ${esc(G.opponent)} <span>end of game</span></h4>` + cmpBlock([
+      ["Kills", ME.k, OPP.k, n0], ["Deaths", ME.d, OPP.d, n0, true], ["Assists", ME.a, OPP.a, n0],
+      ["KP %", ME.kp, OPP.kp, n0, false, true], ["Dmg / min", ME.damagePerMin, OPP.damagePerMin, n0],
+      ["Dmg taken", ME.damageTaken, OPP.damageTaken, k1, false, true], ["CC sec", ME.ccSeconds, OPP.ccSeconds, n0]]);
+    b.appendChild(s1);
+    const s2 = h("section", "sec");
+    s2.innerHTML = `<h4>Kills and deaths</h4><div class="na" style="margin:-3px 0 8px">${deathsOwnHalf} of ${deaths.length} deaths on your half · ${deathsAfterKill} within 90 s of your kill</div>`;
+    s2.appendChild(eventList(e => ["kill", "death", "assist"].includes(e.kind)));
+    b.appendChild(s2);
+  }
+
+  function econ(b) {
+    const gl = G.glance, sh = gl.share, fc = gl.firstClear;
+    const s0 = h("section", "sec");
+    const sbar = v => `<span class="bar"><i style="width:${Math.min(100, v / 40 * 100)}%;background:${v > 20 ? "var(--good)" : "var(--neu)"}"></i><span class="even" style="left:50%"></span></span>`;
+    s0.innerHTML = `<h4>Share of your team <span>tick = even split (20%)</span></h4>
+      <div class="share"><span class="k">Gold</span>${sbar(sh.gold)}<span class="v">${sh.gold}%</span><span class="r">${ord(goldRank)} of 5</span>
+        <span class="k">Damage</span>${sbar(sh.damage)}<span class="v">${sh.damage}%</span><span class="r">${ord(dmgRank)} of 5</span></div>`;
+    b.appendChild(s0);
+    const s1 = h("section", "sec");
+    const step = m => { const a = at(m, "jungleCs"), o = at(m, "oppJungleCs"), d = a - o; return `<div><div class="at">${m}:00</div><div class="vv">${a}<small>v ${o}</small></div><div class="dd ${cls(d)}">${signed(d)}</div></div>`; };
+    s1.innerHTML = `<h4>Full clear by 3:00 <span>jungle CS, you v ${esc(G.opponent)}</span></h4>
+      <div class="fc"><span class="fcv ${fc.fullClearBy3 ? "good" : "bad"}">${fc.fullClearBy3 ? ic("check", COL.good, 18) + "Yes" : "No"}</span><span class="na">${fc.jungleCsAt3} jungle CS at 3:00 (24 = full clear)</span></div>
+      <div class="steps">${[3, 5, 8, 10].map(step).join("")}</div>`;
+    b.appendChild(s1);
+    const s2 = h("section", "sec");
+    s2.innerHTML = `<h4>You vs ${esc(G.opponent)} <span>end of game</span></h4>` + cmpBlock([
+      ["Gold", ME.gold, OPP.gold, k1], ["Gold / min", perMin(ME.gold), perMin(OPP.gold), n0],
+      ["CS / min", ME.csPerMin, OPP.csPerMin, n1], ["Dmg / min", ME.damagePerMin, OPP.damagePerMin, n0]]);
+    b.appendChild(s2);
+    const s3 = h("section", "sec");
+    const W = 440, H = 80, mx = Math.max(1, ...ser.map(s => Math.max(s.jungleCs, s.oppJungleCs))) * 1.08;
+    const xx = m => m / Math.max(1, ser.length - 1) * W, yy = v => H - 5 - v / mx * (H - 10);
+    const path = k => ser.map((s, i) => `${i ? "L" : "M"}${xx(s.min).toFixed(1)} ${yy(s[k]).toFixed(1)}`).join(" ");
+    const stalls = []; let st = null;
+    ser.forEach((s, i) => { if (i < 4) return; if (s.jungleCs === ser[i - 1].jungleCs) { if (!st) st = [i - 1, i]; else st[1] = i; } else if (st) { stalls.push(st); st = null; } });
+    if (st) stalls.push(st);
+    s3.innerHTML = `<h4>Jungle CS by minute <span>red band = no jungle CS gained</span></h4>
+      <div class="mini-chart"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${stalls.map(([a, z]) => `<rect x="${xx(a)}" y="0" width="${xx(z) - xx(a)}" height="${H}" fill="rgba(232,86,108,.12)"/>`).join("")}
+        <path d="${path("oppJungleCs")}" fill="none" stroke="#6b6380" stroke-width="1.5" stroke-dasharray="3 3"/><path d="${path("jungleCs")}" fill="none" stroke="#C2B6EC" stroke-width="2"/></svg></div>
+      <div class="legend"><span><i style="background:var(--p-lt)"></i>You ${ser[ser.length - 1].jungleCs}</span><span><i style="background:#6b6380"></i>${esc(G.opponent)} ${ser[ser.length - 1].oppJungleCs}</span></div>
+      <div class="chips ranges" style="margin-top:8px">${stalls.map(([a, z]) => `<button class="tchip" data-t="${a * 60 + OFF}">${a}:00–${z}:00</button>`).join("")}</div>
+      <div class="na" style="margin-top:8px">Not in the game data: item purchase times and recalls. Gold is sampled once a minute.</div>`;
+    b.appendChild(s3);
+  }
+
+  function vision(b) {
+    const s1 = h("section", "sec");
+    s1.innerHTML = `<h4>You vs ${esc(G.opponent)} <span>end of game</span></h4>` + cmpBlock([
+      ["Vision score", ME.vision, OPP.vision, n0], ["Per min", perMin(ME.vision), perMin(OPP.vision), n2],
+      ["Wards placed", ME.wardsPlaced, OPP.wardsPlaced, n0], ["Wards killed", ME.wardsKilled, OPP.wardsKilled, n0],
+      ["Control wards", ME.controlWards, OPP.controlWards, n0]]);
+    b.appendChild(s1);
+    const s2 = h("section", "sec");
+    s2.innerHTML = `<h4>Team vision <span>sum of 5</span></h4>` + cmpBlock([
+      ["Vision", sum(myTeam, "vision"), sum(theirTeam, "vision"), n0], ["Wards placed", sum(myTeam, "wardsPlaced"), sum(theirTeam, "wardsPlaced"), n0],
+      ["Control", sum(myTeam, "controlWards"), sum(theirTeam, "controlWards"), n0]], ["Your team", "Their team"]);
+    b.appendChild(s2);
+    b.appendChild(h("section", "sec", `<div class="na">Not in the game data: where and when wards were placed.</div>`));
+  }
+
+  function objectives(b) {
+    b.appendChild(objSec());
+    const s1 = h("section", "sec");
+    s1.innerHTML = cmpBlock([["Obj. damage", ME.objectiveDamage, OPP.objectiveDamage, k1]]);
+    b.appendChild(s1);
+    const s2 = h("section", "sec");
+    s2.innerHTML = `<h4>Objectives and buildings by time</h4>`;
+    s2.appendChild(eventList(e => e.kind === "objective" || e.kind === "building"));
+    b.appendChild(s2);
+  }
+
+  function board(b) {
+    const m = cursorMin(), fr = frameAt(m);
+    const by = Object.fromEntries(fr.players.map(p => [p.id, p]));
+    const gA = myTeam.reduce((a, p) => a + by[p.id].gold, 0), gB = theirTeam.reduce((a, p) => a + by[p.id].gold, 0);
+    const s1 = h("section", "sec");
+    let rows = "";
+    for (let i = 0; i < Math.max(myTeam.length, theirTeam.length); i++) {
+      const a = myTeam[i], z = theirTeam[i];
+      if (!a || !z) continue;
+      const fa = by[a.id], fz = by[z.id], dg = fa.gold - fz.gold;
+      rows += `<div class="v5${a.me ? " mine" : ""}">${IMG(a.championIcon, `class="${a.me ? "me" : ""}" title="${esc(a.champion)}"`)}<span class="lv">${fa.level}</span>
+        <span class="gv">${k1(fa.gold)}<small>${fa.cs} cs</small></span><span class="d ${cls(dg)}">${sk(dg)}</span>
+        <span class="gv r">${k1(fz.gold)}<small>${fz.cs} cs</small></span><span class="lv">${fz.level}</span>${IMG(z.championIcon, `class="${z.oppJungler ? "opp" : ""}" title="${esc(z.champion)}"`)}</div>`;
+    }
+    const mySide = (G.side || "Blue").toUpperCase(), theirSide = mySide === "BLUE" ? "RED" : "BLUE";
+    s1.innerHTML = `<h4>At ${m}:00 <span>cursor ${mmss(gsOf(S.t))} · frames are once a minute</span></h4>
+      <div class="v5 head"><span class="l" style="color:var(--ours)">${mySide} · YOUR TEAM</span><span class="c">Gold Δ</span><span class="r" style="color:var(--theirs)">${theirSide} · ENEMY</span></div>${rows}
+      <div class="v5 tot"><span class="tn">Total</span><span class="tl">${k1(gA)}</span><span class="d ${cls(gA - gB)}">${sk(gA - gB)}</span><span class="tr">${k1(gB)}</span></div>`;
+    b.appendChild(s1);
+    const pm = by[ME.id], po = by[OPP.id], xd = at(m, "xpDiffVsOpp");
+    const s2 = h("section", "sec");
+    s2.innerHTML = `<h4>${esc(G.champion)} vs ${esc(G.opponent)} at ${m}:00 <span>XP <b class="${cls(xd)}">${sk(xd)}</b></span></h4>` +
+      cmpBlock([["Gold", pm.gold, po.gold, k1], ["CS", pm.cs, po.cs, n0], ["Level", pm.level, po.level, n0]]);
+    b.appendChild(s2);
+    const s3 = h("section", "sec");
+    const other = G.side === "Blue" ? "Red" : "Blue";
+    const row = p => `<tr class="${p.me ? "me" : ""}${p.oppJungler ? " opp" : ""}"><td class="pl"><div>${IMG(p.championIcon)}<span>${esc(p.champion)}</span></div></td><td>${p.k}/${p.d}/${p.a}</td><td>${p.cs}</td><td>${k1(p.damage)}</td><td><div class="items">${p.items.map(i => i ? IMG(i) : "<i></i>").join("")}</div></td></tr>`;
+    s3.innerHTML = `<h4>End of game <span>no purchase times are saved</span></h4><table class="sb"><tr><th>Champion</th><th>KDA</th><th>CS</th><th>Dmg</th><th>Items</th></tr>
+      <tr class="team-row"><td colspan="5" style="color:var(--ours)">${G.side} · your team</td></tr>${myTeam.map(row).join("")}
+      <tr class="team-row"><td colspan="5" style="color:var(--theirs)">${other}</td></tr>${theirTeam.map(row).join("")}</table>`;
+    b.appendChild(s3);
+  }
+
+  /* ================= NOTES (a column at the bottom of the right panel, in both modes) ================= */
+  let delArm = null;
+  function notes() {
+    const n = $("#notes"); n.innerHTML = "";
+    const om = openMarks();
+    const hd = h("div", "notes-hd", `<span class="lbl-caps">Notes</span>
+      <span class="c">${S.notes.length} note${S.notes.length === 1 ? "" : "s"}${om.length ? ` · <span class="f3">${om.length} ${esc(MK())} to fill</span>` : ""}</span>`);
+    const add = h("button", "btn pri sm", `+ Note<kbd>N</kbd>`);
+    add.title = "Add a note at the cursor (N): the video pauses; Enter saves and plays on, Esc cancels";
+    add.onclick = () => startNote(); hd.appendChild(add); n.appendChild(hd);
+    const list = h("div", "nlist");
+    const items = [...S.notes.map(x => ({ ...x, kind: "note" })), ...om.map(x => ({ ...x, kind: "mark" }))];
+    if (S.editing && S.editing.id == null) items.push({ t: S.editing.t, kind: "edit" });
+    if (!items.length) list.appendChild(h("div", "nempty", `No notes yet. Press <kbd>N</kbd> to write one at the cursor${REAL ? "; ${esc(MK())} marks from the game show up here too" : ""}.`));
+    items.sort((a, b) => a.t - b.t).forEach(it => {
+      const editing = it.kind === "edit" || (it.kind === "note" && S.editing && S.editing.id === it.id);
+      const r = h("div", "nrow " + (editing ? "edit" : it.kind));
+      if (editing) {
+        r.innerHTML = `<span class="ic">${ic("note", COL.note, 12)}</span><span class="tc">${m_ss(gsOf(it.t))}</span><input placeholder="What happened? Enter saves, Esc cancels" maxlength="2000">`;
+        const inp = r.querySelector("input");
+        inp.value = S.editing.draft != null ? S.editing.draft : it.kind === "note" ? it.text : "";
+        let busy = false;
+        inp.oninput = () => { if (S.editing) S.editing.draft = inp.value; };
+        inp.onkeydown = async ev => {
+          ev.stopPropagation();
+          if (ev.key === "Escape") { endNote(true); return; }
+          if (ev.key !== "Enter" || busy) return;
+          const text = inp.value.trim();
+          if (!text) {
+            if (it.kind === "note") { toast("A note can't be empty. To remove it, use the red × on the note; Esc keeps the old text.", true); return; }
+            toast("Nothing typed yet: write what happened, then Enter (Esc cancels)", true); return;
+          }
+          busy = true;
+          const ok = it.kind === "note" ? await editNote(it.id, text) : await addNote(it.t, text);
+          busy = false;
+          if (ok) { notesTimeline(); endNote(true); }
+        };
+        const caret = S.editing.caret;
+        setTimeout(() => { inp.focus(); const c = caret != null ? Math.min(caret, inp.value.length) : inp.value.length; inp.setSelectionRange(c, c); }, 0);
+      } else if (it.kind === "mark") {
+        r.innerHTML = `<span class="ic">${ic("mark", COL.mark, 12)}</span><span class="tc">${m_ss(gsOf(it.t))}</span><span class="tx"><b>${esc(MK())}</b>add what happened</span>`;
+        r.title = `Go ${CFG.leadMark} s before the mark and write what happened`;
+        r.onclick = () => { if (draftOpen()) return; S.backT = S.t; seek(it.t - CFG.leadMark); startNote(it.t); };   // seek, no autoplay: the box opens paused at the lead-in (A2)
+      } else {
+        r.innerHTML = `<span class="ic">${ic("note", COL.note, 12)}</span><span class="tc">${m_ss(gsOf(it.t))}</span><span class="tx">${esc(it.text)}</span>
+          <span class="nact"><button class="ne" title="Edit">${ic("edit", "#C2B6EC", 12)}</button><button class="nd" title="Delete">${ic("del", "#E8566C", 12)}</button></span>`;
+        r.title = it.text + "\n\nClick = jump there · double-click = edit";
+        // single click jumps (after a beat, so a double-click edits instead of jumping twice)
+        let ct = null;
+        r.onclick = ev => { if (ev.detail > 1) return; clearTimeout(ct); ct = setTimeout(() => jump(it.t, 3), 230); };
+        r.ondblclick = ev => {
+          clearTimeout(ct);
+          if (ev.target.closest(".nact")) return;
+          let caret = null;                                 // put the caret where he double-clicked
+          const tx = r.querySelector(".tx"), rg = document.caretRangeFromPoint && document.caretRangeFromPoint(ev.clientX, ev.clientY);
+          if (rg && tx.contains(rg.startContainer)) caret = rg.startOffset;
+          editExisting(it, caret);
+        };
+        r.querySelector(".ne").onclick = ev => { ev.stopPropagation(); editExisting(it, null); };
+        const del = r.querySelector(".nd");
+        del.ondblclick = ev => ev.stopPropagation();
+        del.onclick = async ev => {
+          ev.stopPropagation();
+          if (delArm !== it.id) { delArm = it.id; del.classList.add("arm"); del.innerHTML = "Delete?"; setTimeout(() => { if (delArm === it.id) { delArm = null; notes(); } }, 3000); return; }
+          delArm = null;
+          if (await deleteNote(it.id)) { notes(); notesTimeline(); }
+        };
+      }
+      r.dataset.t = it.t;
+      if (!editing) kbRow(r);
+      list.appendChild(r);
+    });
+    n.appendChild(list);
+    lastNoteKey = null; markCurrentNote();
+  }
+  function notesTimeline() {
+    const nl = $("#notesLane");
+    if (nl) notesLane(nl, (cl, inner, gs, title, t) => { const m = h("button", "mk " + cl, inner); m.style.left = pct(gs); m.title = title; m.onclick = ev => { ev.stopPropagation(); jump(t, leadOf(cl)); }; return m; });
+    seekMarks();
+    const row = lib.find(x => x.id === G.id); if (row) row.notes = S.notes.length;
+  }
+  // an open note with typed text is never replaced by a second N / + Note / edit (break-it #1): focus it instead
+  function draftOpen() {
+    const inp = $("#notes .nrow.edit input"); if (!S.editing || !inp) return false;
+    const orig = S.editing.id == null ? "" : ((S.notes.find(x => x.id === S.editing.id) || {}).text || "");
+    if (inp.value.trim() && inp.value !== orig) { inp.focus(); toast("Finish the open note first: Enter saves it, Esc cancels it"); return true; }
+    return false;
+  }
+  function pauseForNote() { if (!S.editing) S.resume = S.playing; if (S.playing) togglePlay(); }   // N pauses (Regimen)
+  function startNote(t) {
+    if (draftOpen()) return;
+    if (typeof t !== "number" && S.jumpT != null && S.t >= S.jumpT - S.jumpLead - 1 && S.t <= S.jumpT + 2) t = S.jumpT;   // A5: the note belongs to the moment jumped to, not to the cursor in its lead-in
+    pauseForNote();
+    S.editing = { id: null, t: Math.round((typeof t === "number" ? t : S.t) * 10) / 10 }; notes();
+  }
+  function editExisting(it, caret) { if (draftOpen()) return; pauseForNote(); S.editing = { id: it.id, t: it.t, caret }; notes(); }
+  function endNote(resume) {                                  // Enter saves and plays on; Esc cancels and plays on
+    const go = resume && S.resume; S.editing = null; S.resume = false; notes();
+    if (go && !S.playing) togglePlay();
+  }
+  // a note changed or deleted elsewhere: read the list again instead of leaving a row that can never be fixed (break-it #3)
+  async function refreshNotes() {
+    if (!REAL || !G) return;
+    let list; try { list = await API.get("notes/" + enc(G.id)); } catch (e) { return; }
+    S.notes = G.notes = (list || []).map(n => ({ id: n.id, t: +n.t, text: n.text }));
+    if (S.editing && S.editing.id != null && !S.notes.some(x => x.id === S.editing.id)) S.editing = null;
+    notes(); notesTimeline();
+  }
+  let lastNoteKey = null;
+  function markCurrentNote() {
+    const key = Math.floor(S.t); if (key === lastNoteKey) return; lastNoteKey = key; // once a second, not every frame
+    document.querySelectorAll(".nrow").forEach(r => r.classList.toggle("cur", Math.abs(+r.dataset.t - S.t) < 4));
+  }
+  async function addNote(t, text) {
+    if (!REAL) { S.notes.push({ id: "local-" + Date.now(), t, text }); return true; }
+    try { const n = await API.call("POST", "notes/" + enc(G.id), { t, text }); S.notes.push({ id: n.id, t: +n.t, text: n.text }); return true; }
+    catch (e) { toast("Couldn't save the note: " + netMsg(e), true); return false; }
+  }
+  async function editNote(id, text) {
+    const n = S.notes.find(x => x.id === id); if (!n) return false;
+    if (REAL) {
+      try { await API.call("PUT", `notes/${enc(G.id)}/${enc(id)}`, { text }); }
+      catch (e) {
+        if (e.status === 404) {                             // gone elsewhere: keep the text as a new note at the same time
+          toast("That note was deleted elsewhere. Your text is kept: Enter saves it as a new note.", true);
+          const keep = { id: null, t: n.t, draft: text }; await refreshNotes(); S.editing = keep; notes(); return false;
+        }
+        toast("Couldn't save the note: " + netMsg(e), true); return false;
+      }
+    }
+    n.text = text; return true;
+  }
+  async function deleteNote(id) {
+    if (REAL) {
+      try { await API.call("DELETE", `notes/${enc(G.id)}/${enc(id)}`); }
+      catch (e) {
+        if (e.status === 404) { toast("That note was already deleted: the list is read again"); await refreshNotes(); return false; }
+        toast("Couldn't delete the note: " + netMsg(e), true); return false;
+      }
+    }
+    const i = S.notes.findIndex(x => x.id === id); if (i >= 0) S.notes.splice(i, 1); return true;
+  }
+  const netMsg = e => { const m = String(e && e.message || e); const c = m.match(/^HTTP (\d+)/);
+    return /failed to fetch|networkerror|load failed/i.test(m) ? "rift-review isn't answering (close and reopen it)" : c ? `rift-review answered with an error (${c[1]}); try again` : m; };
+
+  /* ================= VIDEO + AUDIO ================= */
+  function setPoster() {
+    const v = VID(), posters = Object.keys((G.video || {}).posters || {}).map(Number);
+    if (!posters.length) { v.removeAttribute("poster"); return; }
+    const near = posters.reduce((a, b) => Math.abs(b - S.t) < Math.abs(a - S.t) ? b : a, posters[0]);
+    const src = asset(G.video.posters[near]);
+    if (v.getAttribute("poster") !== src) v.setAttribute("poster", src);
+  }
+  let loop = 0;
+  function playLoop() {
+    cancelAnimationFrame(loop);
+    const step = () => { const v = VID(); if (!S.playing) return; if (!v.seeking && vsPend == null) { S.t = clipStart() + v.currentTime; tick(); } syncAudio(false); loop = requestAnimationFrame(step); };
+    loop = requestAnimationFrame(step);
+  }
+  let stallT = 0, failToast = 0;
+  function videoFailed() {
+    const v = VID(); if (!G || S.view !== "review" || !v.getAttribute("src")) return;
+    if (S.playing) { v.pause(); S.playing = false; transport(); }
+    if (performance.now() - failToast > 4000) { failToast = performance.now(); toast("This game's video can't be read right now (the file is missing, still being written, or rift-review stopped). Close and reopen rift-review if it doesn't come back.", true); }
+  }
+  function videoInit() {
+    const v = VID();
+    v.addEventListener("ended", () => { S.playing = false; transport(); syncAudio(true); });
+    v.addEventListener("pause", () => { if (S.playing && v.paused && !SCR) { S.playing = false; transport(); } syncAudio(true); });   // v.paused: a pause event from a scrub's own pause() arrives after play() was called again (use2 #1)
+    v.addEventListener("error", () => videoFailed());
+    v.addEventListener("waiting", () => { clearTimeout(stallT); if (S.playing) stallT = setTimeout(() => { if (S.playing && v.readyState < 3) { toast("The video isn't loading: rift-review may have stopped, or the file moved. Playback is waiting.", true); } }, 6000); });
+    ["playing", "canplay", "seeked", "pause"].forEach(n => v.addEventListener(n, () => clearTimeout(stallT)));
+    v.addEventListener("play", () => syncAudio(true));
+    v.addEventListener("seeked", () => {
+      syncAudio(true); seekBuffered();
+      // scrubbing: the last seek finished, so the newest pointer position goes out on the next frame
+      if (vsBusy) { vsBusy = 0; if (vsPend != null) requestAnimationFrame(flushSeek); }
+    });
+    v.addEventListener("progress", seekBuffered);
+    v.addEventListener("loadedmetadata", () => {
+      if (REAL && G && G.id === S.openId && v.duration && isFinite(v.duration) && Math.abs((G._videoDur || 0) - v.duration) > 0.5) {
+        G._videoDur = v.duration; bindGame(G); if (S.view === "review") { transport(); timeline(); }
+      }
+      try { v.currentTime = Math.max(0, S.t - clipStart()); } catch (e) { /* not seekable yet */ }
+      if (G && S.view === "review") seekbar();            // the bar spans the real video length now
+    });
+  }
+  function setVideo() {
+    const v = VID(), src = asset(G.video.src);
+    if (v.getAttribute("src") !== src) { v.pause(); S.playing = false; v.preload = REAL ? "metadata" : "none"; v.setAttribute("src", src); }
+    v.playbackRate = S.speed;
+    setPoster(); applyAudio();
+  }
+  function togglePlay() {
+    const v = VID();
+    if (S.playing) { v.pause(); S.playing = false; savePos(); }
+    else {
+      const off = S.t - clipStart();
+      if (off < 0 || (v.duration && off > v.duration)) S.t = clipStart();
+      try { v.currentTime = S.t - clipStart(); } catch (e) { /* not loaded */ }
+      const p = v.play(); S.playing = true; playLoop();
+      // AbortError = a pause or a new seek arrived before play() finished (a mark row seeks, plays, then opens the note box): not a failure (A2)
+      if (p && p.catch) p.catch(e => { if (e && e.name === "AbortError") return; S.playing = false; transport(); if (REAL) toast("This video can't play here (no H.264 decoder in this browser?)", true); });
+    }
+    transport();
+  }
+  let lastMin = null;
+  // Jumps start a little before the moment and play, like Regimen's player (Jason used it for months): death 8 s,
+  // kill/assist/objective 5 s, note 3 s, F3 mark 10 s (a press comes after the moment). Fix wave 1b, 2026-11-30.
+  function leadOf(kind) {
+    const k = String(kind || "");
+    return /death/.test(k) ? CFG.leadDeath : /\bf3\b|^mark$/.test(k) ? CFG.leadMark : /\bnt\b|note/.test(k) ? CFG.leadNote : CFG.leadKill;
+  }
+  // S.jumpT / S.jumpLead: where the last jump was aimed; a note added while the playhead is still in that lead-in is stamped there (A5). Any seek or scrub clears it.
+  function jump(t, lead) { const L = lead == null ? CFG.leadNote : lead; S.backT = S.t; seek(t - L); S.jumpT = t; S.jumpLead = L; if (!S.playing) togglePlay(); }
+  // key seeks (arrows, frame steps): the clock moves at once, video.currentTime follows with one seek in flight and always the
+  // newest target, so holding a key updates the picture instead of aborting every seek (real WebView2 test 2, #1)
+  function seekKey(t) {
+    const [lo, hi] = span(); S.t = Math.max(lo, Math.min(hi, t)); S.jumpT = null;
+    if (!S.playing) setPoster();
+    tick(); vsPend = S.t;
+    if (!vsBusy || performance.now() - vsBusy > 700) flushSeek();
+  }
+  function seek(t) {
+    vsPend = null; S.jumpT = null;
+    const v = VID(), vmax = v.duration && isFinite(v.duration) ? clipStart() + v.duration : DUR + OFF;
+    S.t = Math.max(REAL ? 0 : OFF, Math.min(REAL ? vmax : DUR + OFF, t));
+    if (v.readyState > 0) { const off = S.t - clipStart(); if (off >= 0 && off <= v.duration) v.currentTime = off; }
+    if (!S.playing) setPoster();
+    tick(); syncAudio(true);
+  }
+  // the last position per game (localStorage; reopening a game, or a reload, lands where he left off)
+  const POS = "rr.pos";
+  function savePos() {
+    if (!REAL || !S.openId || S.view !== "review") return;
+    try {
+      const p = JSON.parse(localStorage.getItem(POS) || "{}"); delete p[S.openId]; p[S.openId] = Math.round(S.t * 10) / 10;
+      const ks = Object.keys(p); ks.slice(0, Math.max(0, ks.length - 300)).forEach(k => delete p[k]);
+      localStorage.setItem(POS, JSON.stringify(p));
+    } catch (e) { /* storage off */ }
+  }
+  function loadPos(id) { try { const v = JSON.parse(localStorage.getItem(POS) || "{}")[id]; return typeof v === "number" ? v : null; } catch (e) { return null; } }
+  addEventListener("pagehide", savePos);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") savePos(); });
+  let posKey = null;
+  function tick() {
+    const n = $("#tNow"), nt = timeTxt(); if (n && n.textContent !== nt) n.textContent = nt;
+    seekPaint(); updateCursor(); markCurrentNote();
+    if (!SCR) { const k = Math.floor(S.t / 5); if (k !== posKey) { posKey = k; savePos(); } }   // position per game, every 5 s
+    if (G.statless) return;
+    const m = cursorMin();
+    if (m !== lastMin) { lastMin = m; if (S.tab === "board" && S.view === "review") tabBody(); }
+  }
+
+  // audio picker: Mix = the video's own sound; any other set = video muted, one <audio> per picked track, kept in sync
+  const AUD = {};
+  function applyVolume() {
+    const v = VID(); v.volume = S.vol; v.muted = S.muted || !S.audio.has("Mix");
+    Object.values(AUD).forEach(a => { a.volume = S.vol; a.muted = S.muted; });
+  }
+  function applyAudio() {
+    Object.keys(AUD).forEach(name => { if (!S.audio.has(name)) { const a = AUD[name]; a.pause(); a.removeAttribute("src"); try { a.load(); } catch (e) {} delete AUD[name]; } });
+    if (REAL && G) {
+      const v = VID();
+      (G.audioTracks || []).forEach(tr => {
+        if (tr.name === "Mix" || !S.audio.has(tr.name) || AUD[tr.name]) return;
+        const a = new Audio(); a.preload = "auto"; a._state = "loading"; a._fix = 0;
+        a.addEventListener("canplay", () => { a._state = "ok"; audioReadout(); });
+        a.addEventListener("error", () => { a._state = "error"; audioReadout(); });
+        a.addEventListener("loadedmetadata", () => syncAudio(true));
+        a.src = `../media/${enc(G.id)}/track/${tr.id}.m4a`;
+        a.playbackRate = S.speed;
+        AUD[tr.name] = a;
+        if (!v.paused) a.play().catch(() => {});
+      });
+    }
+    applyVolume(); audioReadout();
+  }
+  function syncAudio(force) {
+    const v = VID(), now = performance.now();
+    Object.values(AUD).forEach(a => {
+      if (a.readyState < 1) return;
+      const drift = Math.abs(a.currentTime - v.currentTime);
+      if (force || (drift > 0.08 && now - a._fix > 500)) { try { a.currentTime = v.currentTime; a._fix = now; } catch (e) { /* not seekable yet */ } }
+      if (v.paused && !a.paused) a.pause();
+      else if (!v.paused && a.paused && a.readyState >= 2) a.play().catch(() => {});
+    });
+  }
+  function audioReadout() {
+    const ro = $("#aread"); if (!ro) return;
+    const picked = (G.audioTracks || []).filter(t => t.name !== "Mix" && S.audio.has(t.name)).map(t => t.name);
+    const loading = picked.filter(n => AUD[n] && AUD[n]._state === "loading"), failed = picked.filter(n => AUD[n] && AUD[n]._state === "error");
+    ro.className = "aread" + (failed.length ? " bad" : "");
+    ro.title = "Mix is off: the video is muted and these tracks play in sync with it";
+    ro.innerHTML = failed.length ? `${esc(failed.join(" + "))} track unavailable`
+      : loading.length ? `<i class="eq wait"><b></b><b></b><b></b></i>Loading ${esc(loading.join(" + "))}…`
+      : `<i class="eq"><b></b><b></b><b></b></i>Playing <b>${esc(picked.join(" + "))}</b>`;
+  }
+
+  /* ================= LIBRARY VIEW ================= */
+  // Filters (declutter 2026-12-01, Jason: "the show champions in the library is cluttered"): one champion dropdown
+  // (every champion, stat-less games too) + Marked / Kept toggles that combine; the whole row only from 6 games.
+  const FILTER_FROM = 6;
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
+  function filtered() {
+    if (lib.length < FILTER_FROM) return lib;
+    return lib.filter(g => (S.fChamp === "" || g.champion === S.fChamp) && (!S.fMarked || g.marks || g.notes) && (!S.fKept || g.kept));
+  }
+  function champCounts() {
+    const n = {}; lib.forEach(g => { n[g.champion] = (n[g.champion] || 0) + 1; });
+    return Object.entries(n).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }
+  function filterRow() {
+    const f = h("div", "lv-filter");
+    const sel = h("select", "inp sel champsel"); sel.setAttribute("aria-label", "Champion");
+    sel.appendChild(Object.assign(h("option", "", `All champions`), { value: "" }));
+    champCounts().forEach(([c, n]) => { const o = h("option", "", `${esc(c)} (${n})`); o.value = c; sel.appendChild(o); });
+    sel.value = S.fChamp; sel.onchange = () => { S.fChamp = sel.value; libview(); };
+    const tog = (key, label, title) => { const b = h("button", "fchip" + (S[key] ? " on" : ""), label); b.type = "button"; b.title = title; b.setAttribute("aria-pressed", !!S[key]);
+      b.onclick = () => { S[key] = !S[key]; libview(); }; return b; };
+    f.append(sel, tog("fMarked", `${ic("mark", COL.mark, 12)}Marked`, `Only games with ${MK()} marks or notes`), tog("fKept", `${ic("star", COL.mark, 12)}Kept`, "Only kept games"));
+    if (S.fChamp || S.fMarked || S.fKept) { const c = h("button", "lnk", "Clear"); c.type = "button"; c.onclick = () => { S.fChamp = ""; S.fMarked = S.fKept = false; libview(); }; f.appendChild(c); }
+    return f;
+  }
+  function libview() {
+    const L = $("#libview"); L.innerHTML = "";
+    $("#app").classList.remove("is-empty");
+    if (S.libLoading) { L.innerHTML = `<div class="empty"><h1>Loading your games…</h1></div>`; $("#app").classList.add("is-empty"); return; }
+    if (S.libError) {
+      L.innerHTML = `<div class="empty"><h1>Couldn't read the library</h1><p>${esc(S.libError)}</p><button class="btn pri" id="libRetry">Try again</button></div>`;
+      $("#app").classList.add("is-empty"); $("#libRetry").onclick = () => initReal(); return;
+    }
+    if (!lib.length) return emptyView(L);
+    const rows = filtered(), st = rows.filter(statRow);
+    if (!rows.find(g => g.id === S.selId)) S.selId = rows.length ? rows[0].id : S.selId;
+    const w = wins(st);
+    const avg = (arr, f) => arr.length ? arr.reduce((a, g) => a + f(g), 0) / arr.length : 0;
+    const avgCs = avg(st, g => g.csPerMin), avgD = avg(st, g => g.kda[1]);
+    const statsNote = st.length === rows.length ? plural(st.length, "game") : `counted from ${st.length} of ${plural(rows.length, "game")}: ranked and normal only`;
+    const head = h("div", "lv-head", `
+      <div><h1>Library</h1><div class="sub">${plural(lib.length, "game")} · newest first · double-click to review</div></div>
+      ${st.length ? `<div class="lv-stats" title="Counted from games with match stats only">
+      <div class="lv-stat"><div class="v">${w}<span style="color:var(--tx3);font-weight:400">–</span>${st.length - w}</div><div class="l">Wins – losses</div></div>
+      <div class="lv-stat"><div class="v ${avgD <= 5 ? "good" : avgD >= 8 ? "bad" : ""}">${avgD.toFixed(1)}</div><div class="l">Deaths / game</div></div>
+      <div class="lv-stat"><div class="v">${avgCs.toFixed(1)}</div><div class="l">CS / min</div></div>
+      ${st.length < rows.length ? `<div class="lv-stat-note">${statsNote}</div>` : ""}</div>` : ""}`);
+    if (lib.length >= FILTER_FROM) head.appendChild(filterRow());
+    L.appendChild(head);
+    L.appendChild(h("div", "lv-cols", `<span>Recording</span><span>Champion</span><span>Result</span><span>K / D / A</span><span>CS</span><span>Length</span><span>Marks · notes</span><span></span>`));
+    if (S.recording || S.recorder === "recording") {
+      L.appendChild(h("div", "lv-day", `<span>Now</span><span></span>`));
+      L.appendChild(h("div", "lr live", `<div class="live-thumb"><i class="recdot"></i>REC</div>
+        <div class="who"><div><div class="nm">Recording now</div><div class="vs">League game in progress</div></div></div>
+        <div><div class="res" style="color:var(--bad)">Live</div><div>${S.recording ? "Ranked · started 21:58" : "in game"}</div></div>
+        <div class="na">Stats after the game</div><div></div>
+        <div><div class="len">${S.recording ? "14:32" : "live"}</div><div>so far</div></div>
+        <div>${S.recording ? `<span class="cnt"><span class="has">${ic("mark", COL.mark, 12)}1</span></span>` : ""}<div style="font-size:12px;color:var(--tx2);margin-top:4px">Press ${esc(MK())} in game to mark a moment</div></div><div></div>`));
+    }
+    if (!rows.length) L.appendChild(h("div", "na", `<p style="padding:20px 4px;font-size:14px">No games match these filters.</p>`));
+    let day = null;
+    rows.forEach((g, i) => {
+      const dk = dayKey(g.date);
+      if (dk !== day) {
+        day = dk; const same = rows.filter(x => dayKey(x.date) === dk && statRow(x)), w2 = wins(same);
+        L.appendChild(h("div", "lv-day", `<span>${weekday(g.date)} ${dk}</span><span class="wl">${same.length < 2 ? "" : `${w2 ? `<span class="w" title="${plural(w2, "win")}">${w2}W</span>` : ""}${same.length - w2 ? `<span class="l" title="${plural(same.length - w2, "loss", "losses")}">${same.length - w2}L</span>` : ""}`}</span>`));
+      }
+      const r = h("div", "lr " + rowTint(g) + (g.id === S.selId ? " sel" : ""));
+      g._drawnStats = g.hasStats;
+      const thumb = g.poster ? IMG(g.poster, 'class="thumb"') : `<div class="thumb none"></div>`;
+      const who = `<div class="who"><div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon ? IMG(g.opponentIcon, 'class="o"') : ""}</div><div><div class="nm">${esc(g.champion)}</div><div class="vs">${g.opponent ? "vs " + esc(g.opponent) : ""}</div></div></div>`;
+      const time = timeOf(g.date);
+      if (g.kda) {
+        const ratio = ((g.kda[0] + g.kda[2]) / Math.max(1, g.kda[1])).toFixed(2);
+        r.innerHTML = `${thumb}${who}
+          <div>${g.queue === "Practice" || g.queue === "Custom" ? `<div class="res neu">${g.queue === "Practice" ? "Practice Tool" : "Custom game"}</div><div>${time}</div>` : `<div class="res ${g.result === "Victory" ? "" : "bad"}" style="${g.result === "Victory" ? "color:#9fb4f0" : ""}">${g.result}</div><div>${esc(g.queue)} · ${time}</div>`}</div>
+          <div><div class="kda">${kdaHTML(g.kda)}</div><div>${ratio} KDA</div></div>
+          <div class="cs"><span class="v">${g.csPerMin.toFixed(1)}</span> <span class="l">CS/m</span></div>
+          <div><div class="len">${lenTxt(g.durationS)}</div><div>${g.durationS ? Math.round(g.durationS / 60) + " min" : ""}</div></div>
+          <div>${counts(g)}<span class="kc-in">${keptTag(g)}</span>${!REAL && i === 0 && !S.recording && !S.fChamp && !S.fMarked && !S.fKept ? '<div class="newline" style="font-size:12px;color:var(--tx2);margin-top:4px">New · ready ' + D.state.lastGameReadyS + ' s after the game</div>' : ""}</div>
+          <div class="kc">${keptTag(g)}</div>`;
+      } else {
+        r.innerHTML = `${thumb}${who}
+          <div><div class="res neu">No match stats</div><div>${g.queue ? esc(g.queue) + " · " : ""}${time}</div></div>
+          <div class="nost-msg"></div>
+          <div><div class="len">${g.durationS ? lenTxt(g.durationS) : "–"}</div><div>${g.durationS ? Math.round(g.durationS / 60) + " min" : ""}</div></div>
+          <div>${counts(g)}<span class="kc-in">${keptTag(g)}</span></div>
+          <div class="kc">${keptTag(g)}</div>`;
+      }
+      r.onclick = () => { if (S.selId !== g.id) { S.selId = g.id; libview(); } };
+      r.ondblclick = () => openGame(g.id);
+      kbRow(r, () => openGame(g.id));
+      L.appendChild(r);
+    });
+    libside();
+  }
+  // library keyboard: Up / Down select a row, Enter opens it (use2: the library had no keys)
+  function libKey(ev) {
+    const k = ev.key, tg = ev.target;
+    if (!["ArrowUp", "ArrowDown", "Enter", "Home", "End"].includes(k) || S.libLoading || S.libError) return false;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tg.tagName) || tg.isContentEditable || (k === "Enter" && tg.tagName === "BUTTON")) return false;
+    const rows = filtered(); if (!rows.length) return false;
+    ev.preventDefault();
+    if (k === "Enter") { if (S.selId) openGame(S.selId); return true; }
+    const i = rows.findIndex(g => g.id === S.selId);
+    const j = k === "Home" ? 0 : k === "End" ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, (i < 0 ? 0 : i) + (k === "ArrowDown" ? 1 : -1)));
+    if (rows[j].id === S.selId) return true;
+    S.selId = rows[j].id;
+    const sc = $("#libview"), top = sc.scrollTop; libview(); sc.scrollTop = top;
+    const el = $("#libview .lr.sel"); if (el) { el.scrollIntoView({ block: "nearest" }); if (viaKey) el.focus({ preventScroll: true }); }
+    return true;
+  }
+  function emptyView(L) {
+    L.innerHTML = `<div class="empty">
+      <div class="empty-mark"><svg viewBox="0 0 20 20" width="56" height="56"><path d="M10 1.5 18.5 10 10 18.5 1.5 10Z" fill="none" stroke="#9584CC" stroke-width="1"/><path d="M6.5 13.5 13.5 6.5" stroke="#C2B6EC" stroke-width="1"/><circle cx="10" cy="10" r="1.6" fill="#C2B6EC"/></svg></div>
+      <h1>No games yet</h1>
+      <p>Play a League game. rift-recorder records it by itself: nothing to press, nothing to start.</p>
+      <ol>
+        <li><b>1</b><span>The recorder waits in the tray and starts when the game loads.</span></li>
+        <li><b>2</b><span>Press <kbd>${esc(MK())}</kbd> in game to mark a moment you want to look at later.</span></li>
+        <li><b>3</b><span>About 40 s after the game ends it shows up here with your stats, ready to review.</span></li>
+      </ol>
+      <div class="empty-status"><i class="sdot ${S.recorder === "unknown" ? "" : "ok"}"></i>${S.recorder === "unknown" ? "Recorder status unknown" : `Recorder ${S.recorder}`} · waiting for your next game</div>
+    </div>`;
+    $("#app").classList.add("is-empty");
+    $(".empty").insertAdjacentHTML("beforeend", `<p class="na" style="font-size:13px;margin-top:18px">Each game then appears as a row with champion and opponent, result, K / D / A, CS per minute, length, and your ${esc(MK())} marks and notes. Select one for the at-a-glance numbers and a Keep button; open it to review the video with the timeline and stats.</p>`);
+  }
+  function libside() {
+    const s = $("#libside"); s.innerHTML = "";
+    const g0 = selRow(); if (!g0) return;
+    const sec1 = h("section", "ls-sec");
+    sec1.innerHTML = `<h4>Selected game <span>${dateShort(g0.date)}</span></h4>
+      <div class="selg">
+        ${IMG(g0.championIcon, 'width="52" height="52"')}
+        <div><div style="font-size:19px;font-weight:600">${esc(g0.champion)} ${g0.opponent ? `<span style="color:var(--tx2);font-weight:400;font-size:14px">vs ${esc(g0.opponent)}</span>` : ""}</div>
+          <div class="eyebrow" style="margin-top:4px">${g0.kda && (g0.queue === "Practice" || g0.queue === "Custom") ? `<span class="res neu">${g0.queue === "Practice" ? "Practice Tool" : "Custom game"}</span>` : g0.kda ? `<span class="res ${g0.result === "Victory" ? "" : "bad"}" style="${g0.result === "Victory" ? "color:#9fb4f0" : ""}">${g0.result}</span>` : `<span class="res neu">No match stats</span>`}${g0.durationS ? `<span class="sep">·</span><span class="mono" style="letter-spacing:0;font-weight:500">${lenTxt(g0.durationS)}</span>` : ""}${g0.kept ? `<span class="sep">·</span>${keptTag(g0)}` : ""}</div></div>
+        ${g0.kda ? `<div style="margin-left:auto;text-align:right"><div class="selkda">${kdaHTML(g0.kda)}</div><div style="font-size:12px;color:var(--tx2);margin-top:4px">${g0.csPerMin.toFixed(2)} CS/min</div></div>` : ""}
+      </div>`;
+    s.appendChild(sec1);
+
+    const sec2 = h("section", "ls-sec ls-glance");
+    sec2.innerHTML = `<h4>At a glance</h4><div class="glbody" id="glBody"></div>
+      <div class="selbtns"><button class="btn pri" id="openReview">Review this game</button>
+        <button class="btn ${g0.kept ? "on" : "ghost"}" id="keepBtn" title="Kept games are never deleted automatically">${ic("star", g0.kept ? COL.mark : "#A8A1B8", 14)}${g0.kept ? "Kept" : "Keep"}</button></div>
+      <div class="na" style="margin-top:8px">${g0.kept ? "Kept games are never deleted automatically." : "Keep a game to protect it from automatic clean-up."}</div>`;
+    s.appendChild(sec2);
+    fillGlance(g0, $("#glBody", sec2));
+
+    const st = filtered().filter(statRow);       // A4: the panel follows the active filter
+    const sec3 = h("section", "ls-sec");
+    if (st.length >= 5) {                     // a trend needs a few games; one or two bars say nothing (look3)
+      const games = st.slice(0, 20).reverse(), W = 440, H = 110, n = games.length, bw = W / Math.max(n, 6);
+      const maxD = Math.max(...games.map(g => g.kda[1]), 10);
+      const bars = games.map((g, i) => { const d = g.kda[1], bh = d / maxD * (H - 22); const c = d <= 5 ? "var(--good)" : d >= 8 ? "var(--bad)" : "var(--neu)";
+        return `<rect x="${i * bw + 5}" y="${H - 16 - bh}" width="${bw - 10}" height="${bh}" fill="${c}" opacity=".85"/><text x="${i * bw + bw / 2}" y="${H - 20 - bh}" text-anchor="middle" font-size="12" font-family="Plex Mono" fill="#A8A1B8" style="paint-order:stroke;stroke:#07060B;stroke-width:3px;stroke-linejoin:round">${d}</text>
+          <rect x="${i * bw + 5}" y="${H - 10}" width="${bw - 10}" height="4" fill="${g.result === "Victory" ? "var(--ours)" : "var(--bad)"}" opacity=".7"/>`; }).join("");
+      const y5 = H - 16 - 5 / maxD * (H - 22);
+      sec3.innerHTML = `<h4>Deaths per game <span>${st.length > 20 ? "last 20 · " : ""}oldest → newest · bar under = result</span></h4>
+        <div class="trend"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${bars}<line x1="0" x2="${W}" y1="${y5}" y2="${y5}" stroke="#4CC38A" stroke-dasharray="3 3" stroke-width="1"/></svg></div>
+        <div class="legend"><span><i style="background:var(--good)"></i>5 or fewer</span><span><i style="background:var(--neu)"></i>6–7</span><span><i style="background:var(--bad)"></i>8 or more</span><span style="color:var(--tx3)">dashed line = 5 deaths</span></div>`;
+      s.appendChild(sec3);
+    }
+    const champs = {};
+    st.forEach(g => { const c = champs[g.champion] || (champs[g.champion] = { icon: g.championIcon, n: 0, w: 0, d: 0, cs: 0 }); c.n++; c.w += g.result === "Victory" ? 1 : 0; c.d += g.kda[1]; c.cs += g.csPerMin; });
+    if (Object.keys(champs).length >= 2) {
+      const sec5 = h("section", "ls-sec");
+      sec5.innerHTML = `<h4>By champion <span>${plural(st.length, "ranked or normal game")}</span></h4><table class="sb">
+        <tr><th>Champion</th><th>Games</th><th>W–L</th><th>Deaths</th><th>CS/m</th></tr>
+        ${Object.entries(champs).sort((a, b) => b[1].n - a[1].n).map(([name, c]) => { const ad = c.d / c.n;
+          return `<tr><td class="pl"><div>${IMG(c.icon)}<span>${esc(name)}</span></div></td><td>${c.n}</td><td>${c.w}–${c.n - c.w}</td><td class="${ad <= 5 ? "good" : ad >= 8 ? "bad" : ""}">${ad.toFixed(1)}</td><td>${(c.cs / c.n).toFixed(1)}</td></tr>`; }).join("")}</table>`;
+      s.appendChild(sec5);
+    }
+    $("#openReview").onclick = () => openGame(g0.id);
+    $("#keepBtn").onclick = ev => toggleKeep(g0, ev.currentTarget);
+  }
+  // the library's "at a glance" = the Glance tab's three blocks (deaths, lead vs the opposing jungler, objectives)
+  function fillGlance(row, box) {
+    const put = g => {
+      if (S.selId !== row.id || S.view !== "library" || !box.isConnected) return;
+      box.innerHTML = "";
+      if (!g || g.statless) {
+        box.appendChild(h("div", "na gl-none", g ? (bindGame(g), statlessLine()) :
+          `Deaths <b class="${row.kda && row.kda[1] >= 8 ? "bad" : ""}" style="font-size:16px">${row.kda ? row.kda[1] : "–"}</b>. This demo row has no match data, so there is no lead or objective breakdown.`));
+        return;
+      }
+      bindGame(g);
+      [deathsSec(), leadSec(), objSec()].forEach(sec => box.appendChild(sec));
+      box.querySelectorAll("[data-t]").forEach(el => el.onclick = () => openGame(row.id, +el.dataset.t));
+    };
+    if (!REAL) return put(row.id === D.game.matchId ? D.game : null);
+    box.innerHTML = `<div class="na">Loading the match data…</div>`;
+    getVM(row.id).then(g => { put(g); refreshRowBits(row); }).catch(e => { if (box.isConnected) box.innerHTML = `<div class="na">Couldn't load this game: ${esc(e.message)}</div>`; });
+  }
+  // a VM can fill in a row that had no match summary: redraw that row's cells once
+  function refreshRowBits(row) {
+    if (row._drawnStats === row.hasStats) return;
+    row._drawnStats = row.hasStats;
+    if (row.hasStats && S.view === "library") libview();
+  }
+  async function toggleKeep(row, btn) {
+    if (!row) return;
+    if (!REAL) { row.kept = !row.kept; if (S.view === "library") libview(); else { rail(); gameHead(); } return; }
+    btn = btn || $("#keepBtn"); if (btn) btn.disabled = true;
+    try {
+      const e = await API.call("POST", "keep/" + enc(row.id), { kept: !row.kept });
+      if (e) Object.assign(row, { kept: !!e.kept, path: e.path, folder: e.folder });
+      else row.kept = !row.kept;
+    } catch (err) {
+      toast(err.status === 409 ? "Can't move this game right now: it is still being written, or open in another program." : "Couldn't " + (row.kept ? "un-keep" : "keep") + " this game: " + netMsg(err), true);
+    }
+    if (S.view === "library") libview(); else { rail(); gameHead(); }
+  }
+
+  /* ================= SETTINGS (ui/SETTINGS.md) ================= */
+  // One file for the recorder and this app. The panel edits a working copy of GET /api/settings and PUTs the whole object.
+  const DEF_SETTINGS = {
+    v: 1,
+    recording: { home: "", leagueFolder: "", championCapGB: 200, unrankedKeep: 3,
+      recordQueues: { rankedSolo: true, rankedFlex: true, normal: true, aram: true, arena: true, other: true }, markKey: "F3", trimLoadingScreen: true },
+    video: { cq: 22, maxMbps: 12, fps: 60, keyframeSeconds: 1 },
+    audio: { spotifyExe: "Spotify.exe", discordExe: "Discord.exe", micInMix: true },
+    integrations: { streamConsolePing: false, fpsLog: false, alertCommand: "" },
+    review: { leadDeath: 8, leadKill: 5, leadNote: 3, leadMark: 10, defaultAudio: "Mix", defaultSpeed: 1, timelineInFullscreen: false, openOn: "library" },
+  };
+  const CFG = { ...DEF_SETTINGS.review };      // the review settings in force right now (leadOf, defaults at game open, startup)
+  const FKEYS = Array.from({ length: 12 }, (_, i) => "F" + (i + 1));
+  // Settings v2 (2026-12-01, Jason: "the settings are confusing"): saves by itself (no Save / Revert / unsaved dialog),
+  // plain labels, one "applies from the next game" per section instead of on every row, no defaults column (a Reset
+  // link appears only next to a changed value), video quality as presets with the raw numbers under Advanced.
+  const QUEUES = [["rankedSolo", "Ranked Solo/Duo", "queue 420"], ["rankedFlex", "Ranked Flex", "queue 440"], ["normal", "Normal and Quickplay", "queues 400, 430, 480, 490"],
+    ["aram", "ARAM", "queues 450, 2400"], ["arena", "Arena", "queues 1700, 1710"], ["other", "Everything else", "Practice Tool, custom games, events"]];
+  const AUDIO_OPTS = ["Mix", "Game", "Game+Discord", "Game+Spotify", "Game+Spotify+Discord"];
+  const CQ_PRESETS = [[26, "Smaller files"], [22, "Balanced"], [18, "Sharper"]];
+  const LEADS = [["review.leadDeath", "Deaths"], ["review.leadKill", "Kills and objectives"], ["review.leadNote", "Notes"], ["review.leadMark", "Marks"]];
+  const NEXT = "Applies from your next game.", NOW = "Applies right away.";
+  const SECTIONS = [
+    { id: "recording", name: "Recording", advNote: "League install folder", about: "What gets recorded, and how you mark a moment in game.", when: NEXT, rec: true, fields: [
+      { key: "recording.recordQueues", type: "queues", label: "Game modes to record", why: "Replays and spectated games are never recorded." },
+      { key: "recording.markKey", type: "fkey", label: "Mark key", why: "Press it in game to flag a moment. It shows up as a gold marker when you review. Other programs can't use this key while the recorder runs." },
+      { key: "recording.trimLoadingScreen", type: "toggle", label: "Skip the loading screen", why: "The video starts when the game starts, not at the loading screen." },
+      { key: "recording.leagueFolder", type: "path", empty: true, adv: true, ph: "Found by itself", label: "League install folder", why: "Only if League is installed somewhere unusual and the recorder can't see the client. Leave it empty: it checks C:\\Riot Games\\League of Legends, then where the Riot Client says League is." },
+    ] },
+    { id: "storage", name: "Storage", about: "Where recordings go, and when old ones are cleared out. Starred (kept) games are never deleted.", when: NEXT, rec: true, fields: [
+      { key: "recording.home", type: "path", empty: true, ph: "Videos\\Rift Recorder in your user folder", label: "Recordings folder", why: "Each champion gets a folder in here, plus Unranked and Kept. Leave it empty for Videos\\Rift Recorder in your user folder; a folder that doesn't exist falls back to that." },
+      { key: "recording.championCapGB", type: "num", label: "Space for ranked games", unit: "GB", min: 20, max: 4000, step: 10, why: "When ranked recordings take more than this, the oldest are deleted first." },
+      { key: "recording.unrankedKeep", type: "num", label: "Unranked games to keep", unit: "games", min: 0, max: 50, step: 1, why: "Only the newest this many unranked games are kept." },
+    ] },
+    { id: "video", name: "Video", advNote: "exact quality, bitrate cap, keyframes", about: "How sharp recordings are, and how big the files get.", when: NEXT + " A game that's recording keeps its settings.", rec: true, fields: [
+      { key: "video.cq", type: "quality", label: "Quality", why: "Balanced measured about 10 Mbps at 1440p 60 fps on this PC: roughly 2.3 GB for a 30-minute game." },
+      { key: "video.fps", type: "seg", label: "Frame rate", opts: [[30, "30 fps"], [60, "60 fps"]], why: "60 is smoother when you step through a fight. 30 makes smaller files." },
+      { key: "video.cq", type: "num", adv: true, label: "Exact quality (CQ)", min: 15, max: 35, step: 1, why: "What the presets set: lower is sharper and bigger. Smaller files = 26, Balanced = 22, Sharper = 18." },
+      { key: "video.maxMbps", type: "num", adv: true, label: "Bitrate cap", unit: "Mbps", min: 4, max: 60, step: 1, why: "Limits the busiest moments (team fights) so file sizes stay predictable." },
+      { key: "video.keyframeSeconds", type: "num", adv: true, label: "Keyframe every", unit: "s", min: 1, max: 4, step: 1, why: "Shorter makes seeking and scrubbing faster, files slightly bigger. Keep it at 1." },
+    ] },
+    { id: "audio", name: "Audio", about: "Each program is recorded on its own track, so in review you can play just the game, or the game with Discord.", when: NEXT, rec: true, fields: [
+      { key: "audio.micInMix", type: "toggle", label: "Your microphone in the Mix track", why: "Mix is the track that plays by default." },
+      { key: "audio.spotifyExe", type: "text", label: "Program for the Spotify track", why: "The program name as Task Manager shows it under Details, e.g. Spotify.exe." },
+      { key: "audio.discordExe", type: "text", label: "Program for the Discord track", why: "Usually Discord.exe." },
+    ] },
+    { id: "review", name: "Playback", about: "How this window plays your games.", when: NOW, rec: false, fields: [
+      { key: "review.leads", type: "leads", label: "Start jumps early", why: "Clicking a death, kill, note or mark starts this many seconds before it, so you see what led up to it." },
+      { key: "review.defaultAudio", type: "seg", label: "Audio when a game opens", opts: AUDIO_OPTS.map(a => [a, a.replace(/\+/g, " + ")]), why: "You can still switch tracks in the player." },
+      { key: "review.defaultSpeed", type: "seg", label: "Speed when a game opens", opts: [0.25, 0.5, 1, 1.5, 2].map(x => [x, x + "×"]), why: "" },
+      { key: "review.timelineInFullscreen", type: "toggle", label: "Big timeline open in full screen", why: "Otherwise it stays hidden until you press T or ▲ Timeline." },
+      { key: "review.openOn", type: "seg", label: "When this window opens, show", opts: [["library", "Library"], ["lastGame", "Your last game"]], why: "" },
+    ] },
+    { id: "integrations", name: "Connections", about: "Other things the recorder talks to.", when: NEXT, rec: true, fields: [
+      { key: "integrations.alertCommand", type: "text", empty: true, ph: "Off", label: "Command to run when something fails", why: "Runs with one line of JSON on its input ({\"event\":\"set\",\"key\",\"text\"} or {\"event\":\"clear\",\"key\"}), so it can post to a Discord webhook, ntfy or anything else. Empty = no alerts." },
+      { key: "integrations.streamConsolePing", type: "toggle", label: "Send marks over UDP", why: "Each mark press also sends \"clip\" to 127.0.0.1:47811, for a stream tool that listens there." },
+      { key: "integrations.fpsLog", type: "toggle", label: "Hand games to an FPS logger", why: "Writes fps\\current.json and starts the scheduled task \"League FPS Log\" at each game. Only useful if you have that logger set up." },
+    ] },
+  ];
+  SECTIONS.forEach(s => s.fields.forEach(f => { f.sec = s; }));
+  const ALLF = SECTIONS.flatMap(s => s.fields);
+  // A20: the server names the setting by its file key, e.g. "must be between 20 and 4000 (recording.championCapGB)"; show the label instead
+  const keyLabel = k => { const f = ALLF.find(x => x.key === k); if (f) return f.label.toLowerCase(); const l = LEADS.find(x => x[0] === k); return l ? "start " + l[1].toLowerCase() + " early" : ""; };
+  const friendly = m => String(m == null ? "" : m).replace(/\s*\(((?:recording|video|audio|integrations|review)\.[A-Za-z.]+)\)/g, "")
+    .replace(/\b((?:recording|video|audio|integrations|review)\.[A-Za-z.]*[A-Za-z])\b/g, x => keyLabel(x) || "that setting");
+  const fKeys = f => f.type === "leads" ? LEADS.map(l => l[0]) : [f.key];
+  const clone = o => JSON.parse(JSON.stringify(o));
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const getp = (o, k) => k.split(".").reduce((a, x) => a == null ? undefined : a[x], o);
+  const setp = (o, k, v) => { const p = k.split("."); let a = o; p.slice(0, -1).forEach(x => { if (a[x] == null || typeof a[x] !== "object") a[x] = {}; a = a[x]; }); a[p[p.length - 1]] = v; };
+  const fill = (d, src) => { Object.keys(src).forEach(k => { if (d[k] === undefined) d[k] = clone(src[k]); else if (src[k] && typeof src[k] === "object" && !Array.isArray(src[k]) && d[k] && typeof d[k] === "object") fill(d[k], src[k]); }); return d; };
+  const SET = { saved: null, work: null, defaults: DEF_SETTINGS, path: "", reads: [], sec: "recording", err: {}, msg: "", loading: false, loadErr: null,
+    saving: false, timer: 0, again: false, status: "", adv: false, prev: "library", cfgFirst: true };
+  // demo mode keeps the file in memory; a few keys are marked as read by the "installed recorder" so both states show
+  const DEMO_READS = ["recording", "video", "audio", "integrations"];   // the installed recorder reads all 15 (b80c6f3)
+  const settingsDirty = () => !!(SET.work && SET.saved && !same(SET.work, SET.saved));
+  const notDefault = f => fKeys(f).some(k => !same(getp(SET.work, k), getp(SET.defaults, k)));
+  // the key counts as read when the recorder's published list has it (dotted, or as the bare name) or a parent of it
+  const recReads = f => fKeys(f).every(k => SET.reads.some(r => r === k || r === k.split(".").pop() || k.startsWith(r + ".")));
+  const errOf = f => { const k = Object.keys(SET.err).find(x => fKeys(f).some(fk => x === fk || x.startsWith(fk + "."))); return k ? SET.err[k] : ""; };
+  const clearErr = keys => keys.forEach(fk => Object.keys(SET.err).forEach(k => { if (k === fk || k.startsWith(fk + ".")) delete SET.err[k]; }));
+
+  function defaultAudioSet(g) {
+    const want = String(CFG.defaultAudio || "Mix").split("+"), have = ((g && g.audioTracks) || []).map(t => t.name);
+    return new Set(want.every(n => n === "Mix" || have.includes(n)) ? want : ["Mix"]);
+  }
+  // make the review settings take effect in the open app
+  function applyReview(r, first) {
+    const was = CFG.timelineInFullscreen;
+    Object.assign(CFG, DEF_SETTINGS.review, r || {});
+    ["leadDeath", "leadKill", "leadNote", "leadMark"].forEach(k => { CFG[k] = Math.max(0, +CFG[k] || 0); });
+    if (first ? REAL : was !== CFG.timelineInFullscreen) {
+      S.fsTl = !!CFG.timelineInFullscreen; if (REAL) pref("fsTl", S.fsTl);
+      const p = PL(); if (p) p.classList.toggle("tl-open", S.fs && S.fsTl);
+      if (G && S.view === "review") afterLayout();
+    }
+    if (!first && G && S.view !== "settings") VID().playbackRate = S.speed;
+  }
+  function adopt(r) {
+    const s = clone((r && r.settings) || r || {});
+    SET.defaults = (r && r.defaults) || SET.defaults;
+    fill(s, SET.defaults);
+    SET.saved = s; SET.work = clone(s);
+    if (r && r.path) SET.path = r.path;
+    if (r && Array.isArray(r.recorderReads)) SET.reads = r.recorderReads;
+    applyReview(s.review, SET.cfgFirst); SET.cfgFirst = false;
+  }
+  async function settingsLoad(quiet) {
+    SET.loadErr = null;
+    if (!REAL) {
+      if (!SET.saved) { SET.path = "%USERPROFILE%\\.rift-recorder\\settings.json"; SET.reads = DEMO_READS; adopt({ settings: clone(DEF_SETTINGS), defaults: DEF_SETTINGS }); }
+      return;
+    }
+    if (SET.timer || SET.saving) return;            // never overwrite edits that are still on their way to the disk
+    try { adopt(await API.get("settings")); }
+    catch (e) { SET.loadErr = e.message; if (!quiet && !SET.saved) { SET.saved = null; SET.work = null; } }
+  }
+  async function settingsOpen() {
+    SET.err = {}; SET.msg = ""; SET.status = ""; if (ST.section && !SET.opened) { SET.sec = ST.section; SET.adv = !!ST.adv; } SET.opened = true;
+    SET.loading = true; settingsPaint();
+    await settingsLoad(false);
+    SET.loading = false; if (S.view === "settings") settingsPaint();
+  }
+  // the gear, Ctrl+, and Esc: open from anywhere, close back to where you were (back=true only closes)
+  function toggleSettings(back) {
+    if (back !== true && back !== undefined) back = false;     // a click event passed in by mistake is not "back" (the dead-gear bug)
+    if (S.view === "settings") { settingsFlush(); viewNow(SET.prev || "library"); }
+    else if (!back) { SET.prev = S.view; setView("settings"); }
+  }
+  addEventListener("beforeunload", () => { settingsFlush(); });
+
+  // ---- autosave: every change is written ~0.5 s after the last edit (at once for clicks), and on leaving Settings
+  function settingsSchedule(ms) {
+    clearTimeout(SET.timer);
+    SET.timer = setTimeout(() => { SET.timer = 0; settingsSave(); }, ms);
+    SET.status = "pending"; settingsStatus();
+  }
+  function settingsFlush() { if (SET.timer) { clearTimeout(SET.timer); SET.timer = 0; settingsSave(); } }
+  async function settingsSave() {
+    if (!settingsDirty()) { SET.status = Object.keys(SET.err).length ? "invalid" : SET.status === "pending" ? "saved" : SET.status; settingsStatus(); return true; }
+    if (Object.keys(SET.err).length) { SET.status = "invalid"; settingsStatus(); return false; }
+    if (SET.saving) { SET.again = true; return false; }
+    SET.saving = true; SET.msg = ""; SET.status = "saving"; settingsStatus();
+    const sent = clone(SET.work);
+    try {
+      const r = REAL ? await API.call("PUT", "settings", sent) : { settings: sent, defaults: DEF_SETTINGS };
+      const s = fill(clone((r && r.settings) || sent), SET.defaults);
+      SET.saved = s;                                    // the working copy stays as it is: the person may still be typing
+      if (r && Array.isArray(r.recorderReads)) SET.reads = r.recorderReads;
+      applyReview(s.review, false);
+      SET.status = "saved";
+    } catch (e) {
+      if (e.field) { SET.err[e.field] = friendly(e.message); SET.status = "invalid"; markErrors(); }
+      else { SET.status = "failed"; SET.msg = friendly(e.message); toast("Settings not saved: " + SET.msg, true); }
+    }
+    SET.saving = false; settingsStatus();
+    if (SET.again) { SET.again = false; if (settingsDirty()) settingsSave(); }
+    return SET.status === "saved";
+  }
+  function settingsStatus() {
+    const el = $("#svStatus"); if (!el) return;
+    const st = SET.status, nerr = Object.keys(SET.err).length;
+    const txt = st === "saving" || st === "pending" ? "Saving…" : st === "invalid" || nerr ? "Not saved: fix the setting marked in red"
+      : st === "failed" ? "Not saved: " + esc(SET.msg) + ` <button class="lnk" id="svRetrySave">Try again</button>` : st === "saved" ? `${ic("check", "#7fd1a0", 14)}Saved` : "Changes save by themselves";
+    el.innerHTML = txt; el.className = "sv-status " + (st === "failed" || st === "invalid" || nerr ? "bad" : st === "saved" ? "ok" : "");
+    const rb = $("#svRetrySave"); if (rb) rb.onclick = () => settingsSave();
+  }
+  function validate(f, v) {
+    if (f.type === "num") return !isFinite(v) || v !== Math.round(v) ? "Enter a whole number" : v < f.min || v > f.max ? `Between ${f.min} and ${f.max}` : "";
+    if (f.type === "path" || f.type === "text") return f.empty || String(v || "").trim() ? "" : "Can't be empty";
+    return "";
+  }
+  function setVal(f, key, v, opts) {
+    const o = opts || {};
+    setp(SET.work, key, v); clearErr([key]);
+    const bad = o.check ? validate(o.check, v) : "";
+    if (bad) SET.err[key] = bad;
+    if (o.redraw) settingsPaint(); else markErrors();
+    settingsSchedule(o.slow ? 600 : 150);
+  }
+  function resetField(f) {
+    fKeys(f).forEach(k => setp(SET.work, k, clone(getp(SET.defaults, k)))); clearErr(fKeys(f));
+    settingsPaint(); settingsSchedule(150);
+  }
+  // cheap update while typing: error text and Reset links, no redraw (a redraw would drop the caret)
+  function markErrors() {
+    document.querySelectorAll("#svPane .sf").forEach(r => {
+      const f = ALLF.find(x => x.key === r.dataset.key && String(!!x.adv) === r.dataset.adv); if (!f) return;
+      const err = errOf(f); r.classList.toggle("bad", !!err);
+      const e = $(".ferr", r); if (e) e.textContent = err;
+      const rs = $(".sf-reset", r); if (rs) rs.hidden = !notDefault(f);
+    });
+    settingsStatus();
+  }
+  function stepper(f, key, val, onv) {
+    const w = h("div", "step"), i = h("input", "inp num"); i.type = "text"; i.inputMode = "numeric"; i.value = val; i.setAttribute("aria-label", f.label);
+    const clampTo = x => Math.max(f.min, Math.min(f.max, x));
+    const dec = h("button", "stb", "−"), inc = h("button", "stb", "+"); dec.title = "Less"; inc.title = "More"; dec.type = inc.type = "button";
+    dec.setAttribute("aria-label", "Less"); inc.setAttribute("aria-label", "More");
+    const bump = d => { const cur = +i.value; const v = clampTo((isFinite(cur) ? Math.round(cur / f.step) * f.step : getp(SET.defaults, key)) + d); i.value = v; onv(v, false); };
+    dec.onclick = () => bump(-f.step); inc.onclick = () => bump(f.step);
+    i.oninput = () => onv(i.value.trim() === "" ? NaN : +i.value, true);
+    i.onkeydown = ev => { if (ev.key === "ArrowUp") { ev.preventDefault(); bump(f.step); } else if (ev.key === "ArrowDown") { ev.preventDefault(); bump(-f.step); } else if (ev.key === "Enter") i.blur(); };
+    w.append(dec, i, inc); return w;
+  }
+  function fieldRow(f) {
+    const val = getp(SET.work, f.key), err = errOf(f);
+    const row = h("div", "sf" + (err ? " bad" : "") + (f.adv ? " adv" : "")); row.dataset.key = f.key; row.dataset.adv = String(!!f.adv);
+    const tag = f.sec.rec && SET.reads.length && !recReads(f) ? `<span class="stag" title="Saved, but the installed recorder doesn't read this setting yet. It takes effect once the recorder is updated.">Needs a recorder update</span>` : "";
+    row.appendChild(h("div", "sf-l", `<div class="sf-lbl">${esc(f.label)}</div>${f.why ? `<div class="why">${esc(f.why)}</div>` : ""}${tag}`));
+    const mid = h("div", "sf-c");
+    if (f.type === "path" || f.type === "text") {
+      const i = h("input", "inp" + (f.type === "path" ? " path" : " txt")); i.type = "text"; i.value = val == null ? "" : val; i.spellcheck = false; i.autocomplete = "off";
+      if (f.ph) i.placeholder = f.ph;
+      i.setAttribute("aria-label", f.label);
+      i.oninput = () => setVal(f, f.key, i.value, { check: f, slow: true });
+      i.onblur = () => { const t = i.value.trim(); if (t !== i.value) { i.value = t; setVal(f, f.key, t, { check: f }); } settingsFlush(); };
+      i.onkeydown = ev => { if (ev.key === "Enter") i.blur(); };
+      mid.appendChild(i);
+    } else if (f.type === "num") {
+      mid.appendChild(stepper(f, f.key, val, (v, typing) => setVal(f, f.key, v, { check: f, slow: typing })));
+      if (f.unit) mid.appendChild(h("span", "unit", esc(f.unit)));
+    } else if (f.type === "leads") {
+      const g = h("div", "leads");
+      LEADS.forEach(([k, name]) => {
+        const lf = { label: "Start " + name.toLowerCase() + " early", min: 0, max: 30, step: 1, type: "num" };
+        const c = h("div", "lead"); c.appendChild(h("div", "lead-l", esc(name)));
+        const s = stepper(lf, k, getp(SET.work, k), (v, typing) => setVal(f, k, v, { check: lf, slow: typing }));
+        c.appendChild(s); c.lastChild.appendChild(h("span", "unit", "s")); g.appendChild(c);
+      });
+      mid.appendChild(g);
+    } else if (f.type === "toggle") {
+      const b = h("button", "sw" + (val ? " on" : ""), `<i></i><span>${val ? "On" : "Off"}</span>`); b.type = "button"; b.setAttribute("role", "switch"); b.setAttribute("aria-checked", !!val); b.setAttribute("aria-label", f.label);
+      b.onclick = () => setVal(f, f.key, !val, { redraw: true }); mid.appendChild(b);
+    } else if (f.type === "fkey") {
+      const s = h("select", "inp sel"); s.setAttribute("aria-label", f.label);
+      FKEYS.forEach(k => { const o = h("option", "", k); o.value = k; if (k === val) o.selected = true; s.appendChild(o); });
+      s.onchange = () => setVal(f, f.key, s.value, { redraw: true }); mid.appendChild(s);
+      if (/^F[1-5]$/.test(val) && val !== getp(SET.defaults, f.key)) mid.appendChild(h("div", "fnote", "F1–F5 also move League's camera to a teammate"));
+    } else if (f.type === "seg" || f.type === "quality") {
+      const opts = f.type === "quality" ? CQ_PRESETS.concat(CQ_PRESETS.some(o => o[0] === val) ? [] : [[val, "Custom (CQ " + val + ")"]]) : f.opts;
+      const g = h("div", "seg"); g.setAttribute("role", "radiogroup"); g.setAttribute("aria-label", f.label);
+      opts.forEach(([v, name]) => { const b = h("button", "segb" + (v === val ? " on" : ""), esc(name)); b.type = "button"; b.setAttribute("role", "radio"); b.setAttribute("aria-checked", v === val);
+        b.onclick = () => setVal(f, f.key, v, { redraw: true }); g.appendChild(b); });
+      mid.appendChild(g);
+    } else if (f.type === "queues") {
+      const g = h("div", "qlist");
+      QUEUES.forEach(([k, name, ids]) => { const on = !!(val && val[k]);
+        const b = h("button", "qb" + (on ? " on" : ""), `<i class="box">${on ? ic("check", "#fff", 11) : ""}</i><span><b>${esc(name)}</b>${k === "other" ? `<small>${esc(ids)}</small>` : ""}</span>`);
+        b.type = "button"; b.setAttribute("role", "checkbox"); b.setAttribute("aria-checked", on); b.title = ids;
+        b.onclick = () => { const o = { ...(getp(SET.work, f.key) || {}) }; o[k] = !on; setVal(f, f.key, o, { redraw: true }); }; g.appendChild(b); });
+      mid.appendChild(g);
+    }
+    const foot = h("div", "sf-foot");
+    foot.appendChild(h("div", "ferr", esc(err)));
+    const rs = h("button", "lnk sf-reset", "Reset to default"); rs.type = "button"; rs.hidden = !notDefault(f) || f.adv && f.key === "video.cq";
+    rs.title = "Default: " + fKeys(f).map(k => String(getp(SET.defaults, k))).join(" / "); rs.onclick = () => resetField(f);
+    foot.appendChild(rs); mid.appendChild(foot);
+    row.appendChild(mid);
+    return row;
+  }
+  function settingsPaint() {
+    const el = $("#setview");
+    if (!$("#svPane", el)) {
+      el.innerHTML = `<div class="sv-head"><h1>Settings</h1><span class="sv-status" id="svStatus" role="status" aria-live="polite"></span><button class="btn pri" id="svDone" title="Back (Esc)">Done</button></div>
+        <div class="sv-body"><nav class="sv-nav" id="svNav" aria-label="Settings sections"></nav><div class="sv-pane" id="svPane"></div></div>`;
+      $("#svDone").onclick = () => toggleSettings(true);
+    }
+    const nav = $("#svNav"), pane = $("#svPane"), keep = pane.scrollTop;
+    nav.innerHTML = ""; pane.innerHTML = "";
+    SECTIONS.forEach(sec => {
+      const b = h("button", "sv-tab" + (sec.id === SET.sec ? " on" : ""), esc(sec.name));
+      if (SET.work && sec.fields.some(f => errOf(f))) b.appendChild(h("i", "errdot", ""));
+      b.onclick = () => { SET.sec = sec.id; settingsPaint(); pane.scrollTop = 0; }; nav.appendChild(b);
+    });
+    nav.appendChild(h("div", "sv-keys", `<div title="${esc(SET.path || "%USERPROFILE%\\.rift-recorder\\settings.json")}">Saved in <span class="mono">settings.json</span></div><div><kbd>Ctrl</kbd> <kbd>,</kbd> or <kbd>Esc</kbd> closes</div>`));
+    if (SET.loading && !SET.work) { pane.innerHTML = `<div class="sv-note">Loading the settings…</div>`; settingsStatus(); return; }
+    if (!SET.work) { pane.innerHTML = `<div class="sv-note bad">Couldn't read the settings: ${esc(SET.loadErr || "unknown error")}<div style="margin-top:12px"><button class="btn pri" id="svRetry">Try again</button></div></div>`; $("#svRetry").onclick = settingsOpen; settingsStatus(); return; }
+    const sec = SECTIONS.find(s => s.id === SET.sec) || SECTIONS[0];
+    pane.appendChild(h("div", "sp-head", `<h2>${esc(sec.name)}</h2><div class="sub">${esc(sec.about)}</div><div class="when ${sec.rec ? "" : "now"}">${esc(sec.when)}</div>`));
+    if (SET.loadErr) pane.appendChild(h("div", "sv-banner bad", "Couldn't refresh from disk: " + esc(SET.loadErr)));
+    if (sec.rec && !SET.reads.length && REAL) pane.appendChild(h("div", "sv-banner", "The recorder hasn't said which settings it reads yet (it does when it starts). Changes are saved either way."));
+    const list = h("div", "sf-list");
+    sec.fields.filter(f => !f.adv).forEach(f => list.appendChild(fieldRow(f)));
+    const adv = sec.fields.filter(f => f.adv);
+    if (adv.length) {
+      const t = h("button", "lnk sv-adv", (SET.adv ? "▾ Hide advanced" : "▸ Advanced") + ` <span>${esc(sec.advNote || "")}</span>`); t.type = "button";
+      t.setAttribute("aria-expanded", SET.adv); t.onclick = () => { SET.adv = !SET.adv; settingsPaint(); };
+      list.appendChild(t);
+      if (SET.adv) adv.forEach(f => list.appendChild(fieldRow(f)));
+    }
+    pane.appendChild(list);
+    pane.scrollTop = keep;
+    settingsStatus();
+  }
+
+  /* ================= VIEW SWITCH + KEYS ================= */
+    function setView(v) {
+    if (S.view === "settings" && v !== "settings") settingsFlush();   // settings save by themselves; leaving writes any pending edit
+    viewNow(v);
+  }
+  function viewNow(v) {
+    S.view = v;
+    const app = $("#app"); app.classList.toggle("is-review", v === "review"); app.classList.toggle("is-library", v === "library"); app.classList.toggle("is-settings", v === "settings");
+    app.classList.remove("is-empty");      // set by the library's loading state; a deep link opens review straight from it
+    if (v !== "review" && S.playing) { savePos(); VID().pause(); S.playing = false; }
+    if (v !== "review" && S.fs) { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); setFs(false); }
+    // not while the library is still loading: that erased a #review/<id> deep link before it was read (break-it #2)
+    if (REAL && !S.libLoading) history.replaceState(null, "", v === "review" && G ? "#review/" + enc(G.id) : v === "settings" ? "#settings" : "#library");
+    titlebar();
+    if (v === "review") { rail(); transport(); seekbar(); gameHead(); tabs(); tabBody(); timeline(); notes(); setPoster(); lastMin = G.statless ? null : cursorMin(); }
+    else if (v === "settings") settingsOpen();
+    else { app.classList.remove("is-empty"); libview(); }
+  }
+  async function openGame(id, t) {
+    if (!REAL) { S.selId = id; if (t != null) S.t = t; setView("review"); seek(S.t); return; }
+    S.selId = id;
+    let g;
+    try { g = await getVM(id); }
+    catch (e) { toast("Couldn't open this game: " + e.message, true); return; }
+    const switching = S.openId !== id;     // the game in the player (G may only be bound for the library's glance)
+    if (switching && S.view === "review") savePos();
+    bindGame(g);
+    if (!g._tracks) { g.audioTracks = await getTracks(id); g._tracks = true; }
+    if (switching) { S.audio = defaultAudioSet(g); S.speed = CFG.defaultSpeed; }   // review settings: default audio + speed per game
+    const saved = switching ? loadPos(id) : null;
+    S.t = t != null ? t : switching ? (saved != null ? saved : Math.max(0, OFF)) : S.t;
+    S.openId = id;
+    setVideo();
+    setView("review");
+    seek(S.t);
+  }
+  document.addEventListener("keydown", ev => {
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key === ",") { ev.preventDefault(); toggleSettings(); return; }
+    if (ev.key === "Escape" && S.view === "settings") { ev.preventDefault(); if ($(".gmodal")) $(".gmodal").remove(); else toggleSettings(true); return; }
+    const tg = ev.target;
+    if (S.view === "library" && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$(".gmodal") && libKey(ev)) return;
+    if (SCR && ev.key !== "Escape") return;                  // no playback keys in the middle of a drag (use2 #4)
+    // A7: Space / Enter on a focused button, select or row presses that control; it is not play / pause
+    if ((ev.key === " " || ev.key === "Enter") && tg.closest && tg.closest("button, select, [role=button], [role=switch]")) return;
+    if (S.view !== "review" || tg.tagName === "INPUT" || tg.tagName === "TEXTAREA" || tg.isContentEditable || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    const k = ev.key;
+    // Regimen parity (fix wave 1b): K play/pause, M mute, [ ] or < > speed, D / Shift+D next / previous death, Backspace = back to before the last jump
+    const SP = [0.25, 0.5, 1, 1.5, 2];
+    const speed = d => { const i = Math.max(0, SP.indexOf(S.speed)); S.speed = SP[Math.max(0, Math.min(SP.length - 1, i + d))]; VID().playbackRate = S.speed; Object.values(AUD).forEach(a => { a.playbackRate = S.speed; }); transport(); };
+    const deaths = () => ((G && G.events) || []).filter(e => e.kind === "death").map(e => e.t);
+    if (k === " " || k === "k" || k === "K") { ev.preventDefault(); togglePlay(); }
+    else if (k === "m" || k === "M") { S.muted = !S.muted; applyVolume(); transport(); }
+    else if (k === "[" || k === "<") speed(-1);
+    else if (k === "]" || k === ">") speed(1);
+    else if (k === "d" || k === "D") {
+      const ds = deaths(), L = leadOf("death"); let t;
+      if (ev.shiftKey) {                                       // previous death: the one before the death whose lead-in we are in (use2 #3)
+        let i = ds.reduce((a, x, j) => x - L <= S.t + 1 ? j : a, -1);
+        if (i >= 0 && S.t <= ds[i] + 3) i--;
+        t = ds[i];
+      } else t = ds.find(x => x - L > S.t + 0.5);
+      if (t != null) jump(t, L);
+    }
+    else if (k === "Backspace") { if (S.backT != null) { const b = S.backT; S.backT = null; seek(b); } }
+    else if (k === "ArrowLeft") seekKey(S.t - 5);
+    else if (k === "ArrowRight") seekKey(S.t + 5);
+    else if (k === ",") seekKey(S.t - 1 / 60);
+    else if (k === ".") seekKey(S.t + 1 / 60);
+    else if (k === "n" || k === "N") { ev.preventDefault(); startNote(); }
+    else if (k === "f" || k === "F") fullscreen();
+    else if (k === "t" || k === "T") toggleTimeline();
+    else if (k === "Escape") { if (PL().classList.contains("pseudo")) setFs(false); else if (!SCR && !S.fs && !document.fullscreenElement && !$(".nrow.edit")) setView("library"); }   // B23
+  });
+  // click the picture = play/pause, double-click = full screen (Regimen parity); a short delay so a double-click doesn't also toggle play
+  { let ct = null; const v = document.getElementById("video");
+    if (v) { v.addEventListener("click", () => { clearTimeout(ct); ct = setTimeout(togglePlay, 220); });
+             v.addEventListener("dblclick", () => { clearTimeout(ct); fullscreen(); }); } }
+  window.addEventListener("resize", () => { const cv = $("#curve"); if (cv && S.view === "review" && timelineShown()) drawCurve(cv); if (G && S.view === "review") updateCursor(); });
+
+  /* ================= START ================= */
+  function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("can't load " + src)); document.head.appendChild(s); }); }
+  async function initDemo() {
+    await loadScript("../demo/data/demo.js");
+    D = window.DEMO;
+    D.game.id = D.game.matchId;
+    lib = ST.empty ? [] : D.library.map(g => ({ ...g, id: g.matchId, hasStats: true }));
+    if (ST.keep) lib[ST.sel].kept = true;
+    S.selId = lib.length ? lib[ST.sel || 0].id : null;
+    S.recorder = D.state.recorder;
+    bindGame(D.game); S.openId = D.game.id;
+    S.t = 1080;                             // 17:59 game time (Rengar kills Amumu)
+    setVideo();
+    setView(S.view);
+    if (ST.fs && S.view === "review") setFs(true, true);   // shots: the full-screen layout without the browser's full screen
+  }
+  async function pollStatus() {
+    try { const s = await API.get("status"); const was = S.recorder; S.recorder = s.recorder || "unknown"; S.version = s.version || "";
+      titlebar(); if (was !== S.recorder && S.view === "library" && !S.libLoading) libview(); }
+    catch (e) { S.recorder = "unknown"; titlebar(); }
+  }
+  async function loadNoteCounts() {
+    const todo = lib.filter(g => g.notes == null), work = async () => {
+      while (todo.length) { const g = todo.shift(); try { g.notes = (await API.get("notes/" + enc(g.id)) || []).length; } catch (e) { g.notes = 0; } }
+    };
+    await Promise.all([work(), work(), work(), work()]);
+    if (S.view === "library") libview(); else if (S.view === "review") rail();
+  }
+  let statusTimer = null;
+  async function initReal() {
+    const m = location.hash.match(/^#review\/(.+)$/), want = m && decodeURIComponent(m[1]);   // read before any setView
+    S.libLoading = true; S.libError = null; S.recorder = "unknown";
+    setView(S.view === "review" && G ? "review" : "library");
+    pollStatus();
+    if (!statusTimer) statusTimer = setInterval(() => { if (document.visibilityState === "visible") pollStatus(); }, 15000);
+    try {
+      const [L, d] = await Promise.all([API.get("library"), RiftModel.dd(null), settingsLoad(true)]);
+      DDL = d;
+      lib = (L.games || []).map(e => RiftModel.libRow(e, d));
+      S.libLoading = false;
+    } catch (e) { S.libLoading = false; S.libError = e.message; setView("library"); return; }
+    S.selId = S.selId && lib.find(g => g.id === S.selId) ? S.selId : lib.length ? lib[0].id : null;
+    if (want && lib.find(g => g.id === want)) await openGame(want);
+    else if (location.hash === "#settings") { SET.prev = "library"; setView("settings"); }   // A21: the hash is read too
+    else if (CFG.openOn === "lastGame" && lib.length) await openGame(lib[0].id);   // review setting: open on the newest game
+    else setView("library");
+    loadNoteCounts();
+  }
+  // A21: #library / #settings / #review/<id> typed or pasted into the address work like the buttons (real mode; replaceState never fires this)
+  addEventListener("hashchange", () => {
+    if (!REAL || S.libLoading || S.libError) return;
+    const hsh = location.hash;
+    if (hsh === "#settings") { if (S.view !== "settings") { SET.prev = S.view; setView("settings"); } }
+    else if (hsh === "#library") { if (S.view !== "library") setView("library"); }
+    else { const m = hsh.match(/^#review\/(.+)$/); if (m && lib.find(g => g.id === decodeURIComponent(m[1])) && !(S.view === "review" && S.openId === decodeURIComponent(m[1]))) openGame(decodeURIComponent(m[1])); }
+  });
+  titlebarInit();
+  videoInit();
+  seekInit();
+  syncMax();
+  // Reveal (2026-12-01, after Jason: "it just opens suddenly, it doesn't feel clean"; Warcraft Recorder only shows its
+  // window on ready-to-show): the exe creates the window hidden; once the first view is drawn, the fonts are in and the
+  // visible pictures have loaded (at most ~0.7 s of waiting), the page fades in and asks the exe to show the window.
+  // The exe shows it anyway after 3 s, so a failure here can never leave it invisible.
+  async function reveal() {
+    const imgs = [...document.querySelectorAll("img")].filter(i => !i.complete && i.getBoundingClientRect().top < innerHeight);
+    const loaded = Promise.all(imgs.map(i => new Promise(r => { i.addEventListener("load", r, { once: true }); i.addEventListener("error", r, { once: true }); })));
+    await Promise.race([Promise.all([document.fonts.ready, loaded]), new Promise(r => setTimeout(r, 700))]);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));   // two frames: the page is painted
+    document.body.classList.add("shown");
+    windowAction("show");
+  }
+  // pictures fade in when they arrive instead of popping (thumbnails, champion icons)
+  document.addEventListener("load", ev => { if (ev.target.tagName === "IMG") ev.target.classList.add("ld"); }, true);
+  (REAL ? initReal() : initDemo()).catch(e => { console.error(e); toast("Start failed: " + e.message, true); }).finally(reveal);
+})();

@@ -1,0 +1,607 @@
+//! The HTTP side: a small std-only HTTP/1.1 server on 127.0.0.1 (keep-alive, Range, JSON), routes under /<token>.
+use crate::app::App;
+use crate::library;
+use crate::notes;
+use crate::range::{parse_range, RangeResult, OPEN_CAP};
+use crate::tracks;
+use crate::util::{now_secs, percent_decode};
+use include_dir::{include_dir, Dir};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+static UI: Dir<'static> = include_dir!("$OUT_DIR/ui");
+
+const MAX_HEAD: usize = 32 * 1024;
+const MAX_BODY: usize = 1024 * 1024;
+
+pub struct Request {
+    pub method: String,
+    pub target: String,
+    /// lower-case names
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    pub fn json(&self) -> Option<Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+}
+
+pub enum Body {
+    Bytes(Vec<u8>),
+    /// `len` bytes of the file starting at `start`, streamed
+    File { path: PathBuf, start: u64, len: u64 },
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Body,
+}
+
+impl Response {
+    fn bytes(status: u16, ctype: &str, body: Vec<u8>) -> Response {
+        Response { status, headers: vec![("Content-Type", ctype.to_string())], body: Body::Bytes(body) }
+    }
+
+    pub fn json(status: u16, v: &Value) -> Response {
+        Response::bytes(status, "application/json; charset=utf-8", v.to_string().into_bytes())
+    }
+
+    pub fn err(status: u16, msg: &str) -> Response {
+        Response::json(status, &json!({"error": msg}))
+    }
+
+    pub fn empty(status: u16) -> Response {
+        Response::bytes(status, "text/plain", Vec::new())
+    }
+
+    pub fn body_bytes(&self) -> Option<&[u8]> {
+        match &self.body {
+            Body::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+pub fn content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp4" => "video/mp4",
+        "m4a" => "audio/mp4",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `/<token>/rest` -> Some("rest" without the leading slash); `/<token>` -> Some(""); anything else None.
+pub fn strip_token<'a>(path: &'a str, token: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix('/')?;
+    let (first, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    // compare without early exit
+    let ok = first.len() == token.len() && first.bytes().zip(token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    ok.then_some(tail)
+}
+
+pub fn parse_head(head: &str) -> Option<(String, String, Vec<(String, String)>)> {
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (m, t, v) = (first.next()?, first.next()?, first.next()?);
+    if !v.starts_with("HTTP/1.") {
+        return None;
+    }
+    let headers = lines.filter(|l| !l.is_empty()).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    Some((m.to_string(), t.to_string(), headers))
+}
+
+fn file_response(path: PathBuf, ctype: &str, range: Option<&str>) -> Response {
+    let len = match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return Response::err(404, "file not found"),
+    };
+    let mut r = Response { status: 200, headers: vec![("Content-Type", ctype.to_string()), ("Accept-Ranges", "bytes".into())], body: Body::File { path, start: 0, len } };
+    match parse_range(range, len, OPEN_CAP) {
+        RangeResult::Full => {}
+        RangeResult::Partial { start, end } => {
+            r.status = 206;
+            r.headers.push(("Content-Range", format!("bytes {start}-{end}/{len}")));
+            if let Body::File { start: s, len: l, .. } = &mut r.body {
+                *s = start;
+                *l = end - start + 1;
+            }
+        }
+        RangeResult::Unsatisfiable => {
+            return Response { status: 416, headers: vec![("Content-Range", format!("bytes */{len}")), ("Accept-Ranges", "bytes".into())], body: Body::Bytes(Vec::new()) };
+        }
+    }
+    r
+}
+
+fn static_file(rest: &str) -> Response {
+    let mut p = rest.to_string();
+    if p.is_empty() || p.ends_with('/') {
+        p.push_str("index.html");
+    }
+    if p.split('/').any(|s| s == ".." || s.contains('\\')) {
+        return Response::empty(404);
+    }
+    match UI.get_file(&p) {
+        Some(f) => {
+            let mut r = Response::bytes(200, content_type(&p), f.contents().to_vec());
+            r.headers.push(("Cache-Control", "no-cache".into()));
+            r
+        }
+        None => Response::empty(404),
+    }
+}
+
+pub fn handle(app: &App, req: &Request) -> Response {
+    let target = req.target.split('?').next().unwrap_or("");
+    let Some(rest) = strip_token(target, &app.token) else { return Response::empty(404) };
+    let segs: Vec<String> = match rest.split('/').map(percent_decode).collect::<Option<Vec<_>>>() {
+        Some(s) => s,
+        None => return Response::err(400, "bad path"),
+    };
+    if segs.iter().any(|s| s == ".." || s.contains('/') || s.contains('\\') || s.contains('\0')) {
+        return Response::err(400, "bad path");
+    }
+    let s: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let (m, get) = (req.method.as_str(), matches!(req.method.as_str(), "GET" | "HEAD"));
+    let mut resp = match (s.as_slice(), m) {
+        (["review", tail @ ..], _) if get => static_file(&tail.join("/")),
+        (["api", "library"], _) if get => Response::json(200, &app.library_json()),
+        (["api", "status"], _) if get => Response::json(200, &json!({"recorder": "unknown", "version": env!("CARGO_PKG_VERSION")})),
+        (["api", "settings"], _) if get => Response::json(200, &app.settings_json(&app.load_settings())),
+        (["api", "settings"], "PUT") => put_settings(app, req),
+        (["api", "game", id], _) if get => with_entry(app, id, |e| {
+            app.prewarm_tracks(e);
+            let g = app.load_game(e);
+            let notes = notes::list(&app.state, &e.id);
+            Response::json(200, &json!({"library": app.entry_json(e), "game": g.game, "timeline": g.timeline, "me": g.me.as_ref().map(|m| m.to_json()), "notes": notes, "lcu": g.lcu}))
+        }),
+        (["api", "notes", id], _) if get => with_entry(app, id, |e| Response::json(200, &Value::Array(notes::list(&app.state, &e.id)))),
+        (["api", "notes", id], "POST") => with_entry(app, id, |e| {
+            let Some(b) = req.json() else { return Response::err(400, "body must be JSON {t, text}") };
+            let (Some(t), Some(text)) = (b.get("t").and_then(Value::as_f64), b.get("text").and_then(Value::as_str)) else { return Response::err(400, "need t (number) and text (string)") };
+            let _g = app.notes_lock.lock().unwrap();
+            match notes::add(&app.state, &e.id, t, text, &|m| app.log(m)) {
+                Ok(n) => Response::json(200, &n),
+                Err(er) => Response::err(500, &er.to_string()),
+            }
+        }),
+        (["api", "notes", id, nid], "PUT") => with_entry(app, id, |e| {
+            let Some(text) = req.json().and_then(|b| b.get("text").and_then(Value::as_str).map(str::to_string)) else { return Response::err(400, "need text (string)") };
+            let _g = app.notes_lock.lock().unwrap();
+            match notes::update(&app.state, &e.id, nid, &text, &|m| app.log(m)) {
+                Ok(Some(n)) => Response::json(200, &n),
+                Ok(None) => Response::err(404, "no such note"),
+                Err(er) => Response::err(500, &er.to_string()),
+            }
+        }),
+        (["api", "notes", id, nid], "DELETE") => with_entry(app, id, |e| {
+            let _g = app.notes_lock.lock().unwrap();
+            match notes::delete(&app.state, &e.id, nid, &|m| app.log(m)) {
+                Ok(true) => Response::json(200, &json!({"ok": true})),
+                Ok(false) => Response::err(404, "no such note"),
+                Err(er) => Response::err(500, &er.to_string()),
+            }
+        }),
+        (["api", "keep", id], "POST") => with_entry(app, id, |e| {
+            let Some(kept) = req.json().and_then(|b| b.get("kept").and_then(Value::as_bool)) else { return Response::err(400, "body must be {\"kept\": true|false}") };
+            let _g = app.keep_lock.lock().unwrap();
+            match library::set_kept(&app.home, e, kept, app.cached_queue(e), now_secs()) {
+                Ok(_) => match { app.rescan(); app.find(&e.id) } {
+                    Some(n) => {
+                        app.log(&format!("keep {} = {kept}", e.id));
+                        Response::json(200, &app.entry_json(&n))
+                    }
+                    None => Response::err(500, "moved, but the game vanished from the scan"),
+                },
+                Err(library::KeepError::Busy(m)) | Err(library::KeepError::Exists(m)) => Response::err(409, &m),
+                Err(library::KeepError::Io(m)) => {
+                    app.log(&format!("keep {}: {m}", e.id));
+                    Response::err(500, &m)
+                }
+            }
+        }),
+        (["api", "tracks", id], _) if get => with_entry(app, id, |e| Response::json(200, &tracks::track_list(app.audio_track_count(e)))),
+        (["api", "window", "resize", dir], "POST") => {
+            if matches!(*dir, "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw") && (app.window)(&format!("resize-{dir}")) {
+                Response::json(200, &json!({"ok": true}))
+            } else {
+                Response::err(400, "unknown resize direction")
+            }
+        }
+        (["api", "window", action], "POST") => {
+            if (app.window)(action) {
+                Response::json(200, &json!({"ok": true}))
+            } else {
+                Response::err(400, "unknown window action")
+            }
+        }
+        (["media", id], _) if get => with_entry(app, id, |e| file_response(e.abs.clone(), "video/mp4", req.header("range"))),
+        (["media", id, "track", file], _) if get => with_entry(app, id, |e| {
+            let Some(n) = file.strip_suffix(".m4a").and_then(|n| n.parse::<usize>().ok()).filter(|n| *n >= 1) else { return Response::err(404, "no such track") };
+            if n == 1 {
+                return Response::err(400, "track 1 (Mix) is the video's own audio");
+            }
+            match app.ensure_track(e, n) {
+                Ok(p) => file_response(p, "audio/mp4", req.header("range")),
+                Err((code, msg)) => Response::err(code, &msg),
+            }
+        }),
+        (["api", ..], _) | (["media", ..], _) | (["review", ..], _) => Response::err(404, "no such route"),
+        _ => Response::empty(404),
+    };
+    if !matches!(s.first(), Some(&"review")) {
+        resp.headers.push(("Cache-Control", "no-store".into()));
+    }
+    resp
+}
+
+fn put_settings(app: &App, req: &Request) -> Response {
+    use rift_core::settings::{self, Settings};
+    let Some(b) = req.json() else { return Response::err(400, "body must be the full settings JSON") };
+    let new: Settings = match serde_json::from_value(b) {
+        Ok(s) => s,
+        Err(e) => return Response::json(400, &json!({"error": format!("bad settings: {e}"), "field": null})),
+    };
+    let bad = |field: &str, msg: &str| Response::json(400, &json!({"error": msg, "field": field}));
+    if let Err((field, msg)) = settings::validate(&new) {
+        return bad(&field, &msg);
+    }
+    // empty = the default folder (created by the recorder); anything else must exist already
+    if !new.recording.home.trim().is_empty() && !std::path::Path::new(new.recording.home.trim()).is_dir() {
+        return bad("recording.home", "must be an existing folder (or empty for the default)");
+    }
+    if !new.recording.league_folder.trim().is_empty() && !std::path::Path::new(new.recording.league_folder.trim()).is_dir() {
+        return bad("recording.leagueFolder", "must be an existing folder (or empty to find it by itself)");
+    }
+    let _g = app.settings_lock.lock().unwrap();
+    let path = app.settings_path();
+    if let Err(e) = settings::save(&path, &new) {
+        app.log(&format!("settings save failed: {e}"));
+        return Response::err(500, &format!("could not save settings: {e}"));
+    }
+    Response::json(200, &app.settings_json(&new))
+}
+
+fn with_entry(app: &App, id: &str, f: impl FnOnce(&library::Entry) -> Response) -> Response {
+    match app.find(id) {
+        Some(e) => f(&e),
+        None => Response::err(404, "no such game"),
+    }
+}
+
+/// Writes status line, headers and body. `head_only` (HEAD) sends the headers with the real Content-Length.
+pub fn write_response(w: &mut impl Write, resp: &Response, head_only: bool, close: bool) -> std::io::Result<()> {
+    let len = match &resp.body {
+        Body::Bytes(b) => b.len() as u64,
+        Body::File { len, .. } => *len,
+    };
+    let mut head = format!("HTTP/1.1 {} {}\r\nContent-Length: {len}\r\nConnection: {}\r\n", resp.status, reason(resp.status), if close { "close" } else { "keep-alive" });
+    for (k, v) in &resp.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    w.write_all(head.as_bytes())?;
+    if head_only {
+        return w.flush();
+    }
+    match &resp.body {
+        Body::Bytes(b) => w.write_all(b)?,
+        Body::File { path, start, len } => {
+            let mut f = std::fs::File::open(path)?;
+            f.seek(SeekFrom::Start(*start))?;
+            let mut left = *len;
+            let mut buf = vec![0u8; 256 * 1024];
+            while left > 0 {
+                let want = left.min(buf.len() as u64) as usize;
+                let n = f.read(&mut buf[..want])?;
+                if n == 0 {
+                    break; // the file shrank: the client sees a short body
+                }
+                w.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+        }
+    }
+    w.flush()
+}
+
+fn read_request(r: &mut BufReader<&TcpStream>) -> Option<Request> {
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        let n = r.by_ref().take(MAX_HEAD as u64 + 1).read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        head.push_str(&line);
+        if head.len() > MAX_HEAD {
+            return None;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let (method, target, headers) = parse_head(&head)?;
+    let len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    let mut body = Vec::new();
+    if len > 0 {
+        if len > MAX_BODY {
+            return Some(Request { method: "TOOBIG".into(), target, headers, body });
+        }
+        body = vec![0u8; len];
+        r.read_exact(&mut body).ok()?;
+    }
+    Some(Request { method, target, headers, body })
+}
+
+fn serve_conn(app: Arc<App>, stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_nodelay(true);
+    let mut reader = BufReader::new(&stream);
+    let mut out = &stream;
+    while let Some(req) = read_request(&mut reader) {
+        // after a 413 the unread body would be parsed as the next request: answer and close
+        let close = req.method == "TOOBIG" || req.header("connection").map_or(false, |c| c.eq_ignore_ascii_case("close"));
+        let resp = if req.method == "TOOBIG" { Response::err(413, "body too large") } else { handle(&app, &req) };
+        if write_response(&mut out, &resp, req.method == "HEAD", close).is_err() || close {
+            break;
+        }
+    }
+}
+
+/// Accept loop (blocks). One thread per connection (a handful: the page's few keep-alive connections).
+pub fn serve(app: Arc<App>, listener: TcpListener) {
+    let _ = app.self_ref.set(Arc::downgrade(&app));
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else { continue };
+        let app = app.clone();
+        let _ = std::thread::Builder::new().name("review-conn".into()).stack_size(1 << 20).spawn(move || serve_conn(app, stream));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::test_app;
+    use crate::lcu::{Fetch, LcuResult};
+
+    fn closed() -> Fetch {
+        Box::new(|_| LcuResult::ClientClosed)
+    }
+
+    fn req(method: &str, target: &str, body: &str) -> Request {
+        Request { method: method.into(), target: target.into(), headers: vec![], body: body.as_bytes().to_vec() }
+    }
+
+    fn j(r: &Response) -> Value {
+        serde_json::from_slice(r.body_bytes().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn token_check() {
+        assert_eq!(strip_token("/abc/review/x", "abc"), Some("review/x"));
+        assert_eq!(strip_token("/abc", "abc"), Some(""));
+        assert_eq!(strip_token("/abc/", "abc"), Some(""));
+        assert_eq!(strip_token("/abd/review", "abc"), None);
+        assert_eq!(strip_token("/abcd/review", "abc"), None);
+        assert_eq!(strip_token("/ab/review", "abc"), None);
+        assert_eq!(strip_token("/", "abc"), None);
+        assert_eq!(strip_token("abc/x", "abc"), None);
+    }
+
+    #[test]
+    fn head_parsing() {
+        let (m, t, h) = parse_head("GET /a/b?x=1 HTTP/1.1\r\nHost: 127.0.0.1:5\r\nRange: bytes=0-9\r\n").unwrap();
+        assert_eq!((m.as_str(), t.as_str()), ("GET", "/a/b?x=1"));
+        assert_eq!(h[1], ("range".to_string(), "bytes=0-9".to_string()));
+        assert!(parse_head("garbage").is_none());
+        assert!(parse_head("GET / SPDY/3\r\n").is_none());
+    }
+
+    #[test]
+    fn routes_need_the_token() {
+        let (app, root) = test_app("tok", closed());
+        let t = &app.token;
+        assert_eq!(handle(&app, &req("GET", "/api/library", "")).status, 404);
+        assert_eq!(handle(&app, &req("GET", "/wrongtoken/api/library", "")).status, 404);
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/api/library"), "")).status, 200);
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/api/nope"), "")).status, 404);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn embedded_ui_is_served() {
+        let (app, root) = test_app("ui", closed());
+        let t = &app.token;
+        let r = handle(&app, &req("GET", &format!("/{t}/review/index.html"), ""));
+        assert_eq!(r.status, 200);
+        assert!(r.body_bytes().unwrap().len() > 100);
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/review/"), "")).status, 200);
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/review/nothing.js"), "")).status, 404);
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/review/..%2Fsecret"), "")).status, 400);
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/review/shots/x.png"), "")).status, 404);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn notes_and_keep_over_the_api() {
+        let (app, root) = test_app("api", closed());
+        let t = app.token.clone();
+        std::fs::create_dir_all(app.home.join("Rengar")).unwrap();
+        let mp4 = app.home.join("Rengar").join("g (NA1_77).mp4");
+        std::fs::write(&mp4, "data").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&mp4).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1000)).unwrap();
+        drop(f);
+        let r = handle(&app, &req("POST", &format!("/{t}/api/notes/NA1_77"), r#"{"t":5.5,"text":"hi"}"#));
+        assert_eq!(r.status, 200);
+        let n = j(&r);
+        let nid = n["id"].as_str().unwrap().to_string();
+        let r = handle(&app, &req("PUT", &format!("/{t}/api/notes/NA1_77/{nid}"), r#"{"text":"yo"}"#));
+        assert_eq!(j(&r)["text"], "yo");
+        assert_eq!(j(&handle(&app, &req("GET", &format!("/{t}/api/notes/NA1_77"), ""))).as_array().unwrap().len(), 1);
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/notes/NA1_77"), "nope")).status, 400);
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/notes/NA1_404"), r#"{"t":1,"text":"x"}"#)).status, 404);
+        assert_eq!(handle(&app, &req("DELETE", &format!("/{t}/api/notes/NA1_77/{nid}"), "")).status, 200);
+        // keep
+        let r = handle(&app, &req("POST", &format!("/{t}/api/keep/NA1_77"), r#"{"kept":true}"#));
+        assert_eq!(r.status, 200);
+        assert_eq!(j(&r)["kept"], true);
+        assert_eq!(j(&r)["path"], "Kept/g (NA1_77).mp4");
+        let r = handle(&app, &req("POST", &format!("/{t}/api/keep/NA1_77"), r#"{"kept":false}"#));
+        assert_eq!(j(&r)["folder"], "Unranked"); // no sidecar: unknown champion
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/keep/NA1_77"), "{}")).status, 400);
+        // game with a closed client: nulls
+        let g = j(&handle(&app, &req("GET", &format!("/{t}/api/game/NA1_77"), "")));
+        assert_eq!(g["lcu"], "client-closed");
+        assert!(g["game"].is_null() && g["me"].is_null());
+        assert_eq!(g["library"]["id"], "NA1_77");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_over_the_api() {
+        let (app, root) = test_app("settings", closed());
+        let t = app.token.clone();
+        let url = format!("/{t}/api/settings");
+        let g = j(&handle(&app, &req("GET", &url, "")));
+        assert_eq!(g["settings"]["video"]["cq"], 22);
+        assert_eq!(g["defaults"]["video"]["cq"], 22);
+        assert_eq!(g["recorderReads"], json!([]));
+        assert!(g["path"].as_str().unwrap().ends_with("settings.json"));
+        // PUT: invalid field -> 400 with field
+        let mut s = g["settings"].clone();
+        s["recording"]["home"] = json!(app.home.to_string_lossy());
+        s["video"]["cq"] = json!(99);
+        let r = handle(&app, &req("PUT", &url, &s.to_string()));
+        assert_eq!(r.status, 400);
+        assert_eq!(j(&r)["field"], "video.cq");
+        // missing home folder
+        s["video"]["cq"] = json!(18);
+        s["recording"]["home"] = json!(root.join("nope").to_string_lossy());
+        let r = handle(&app, &req("PUT", &url, &s.to_string()));
+        assert_eq!((r.status, j(&r)["field"].clone()), (400, json!("recording.home")));
+        assert_eq!(handle(&app, &req("PUT", &url, "nope")).status, 400);
+        // a League folder that does not exist
+        s["recording"]["home"] = json!("");
+        s["recording"]["leagueFolder"] = json!(root.join("nope").to_string_lossy());
+        let r = handle(&app, &req("PUT", &url, &s.to_string()));
+        assert_eq!((r.status, j(&r)["field"].clone()), (400, json!("recording.leagueFolder")));
+        // empty home and League folder = the defaults: allowed
+        s["recording"]["leagueFolder"] = json!("");
+        assert_eq!(handle(&app, &req("PUT", &url, &s.to_string())).status, 200);
+        // valid, with an unknown key kept
+        s["recording"]["home"] = json!(app.home.to_string_lossy());
+        s["future"] = json!(7);
+        let r = handle(&app, &req("PUT", &url, &s.to_string()));
+        assert_eq!(r.status, 200);
+        assert_eq!(j(&r)["settings"]["video"]["cq"], 18);
+        let g = j(&handle(&app, &req("GET", &url, "")));
+        assert_eq!(g["settings"]["video"]["cq"], 18);
+        assert_eq!(g["settings"]["future"], 7);
+        // recorder-published supported keys
+        std::fs::write(root.join("settings-supported.json"), r#"{"version":"1","keys":["video.cq"]}"#).unwrap();
+        let g = j(&handle(&app, &req("GET", &url, "")));
+        assert_eq!(g["recorderReads"], json!(["video.cq"]));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn media_range_responses() {
+        let (app, root) = test_app("media", closed());
+        let t = app.token.clone();
+        std::fs::write(app.home.join("v (NA1_5).mp4"), (0..=255u8).cycle().take(1000).collect::<Vec<u8>>()).unwrap();
+        let mut rq = req("GET", &format!("/{t}/media/NA1_5"), "");
+        let r = handle(&app, &rq);
+        assert_eq!(r.status, 200);
+        assert!(r.headers.iter().any(|(k, v)| *k == "Accept-Ranges" && v == "bytes"));
+        rq.headers.push(("range".into(), "bytes=10-19".into()));
+        let r = handle(&app, &rq);
+        assert_eq!(r.status, 206);
+        assert!(r.headers.iter().any(|(k, v)| *k == "Content-Range" && v == "bytes 10-19/1000"));
+        let mut out = Vec::new();
+        write_response(&mut out, &r, false, false).unwrap();
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.starts_with("HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\n"));
+        assert_eq!(&out[out.len() - 10..], &(10..20u8).collect::<Vec<u8>>()[..]);
+        rq.headers[0].1 = "bytes=5000-".into();
+        assert_eq!(handle(&app, &rq).status, 416);
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/media/NA1_6"), "")).status, 404);
+        // track 1 is never extracted; track 2 of a file ffprobe cannot read is not served
+        assert_eq!(handle(&app, &req("GET", &format!("/{t}/media/NA1_5/track/1.m4a"), "")).status, 400);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn window_actions_go_to_the_callback() {
+        let (mut app, root) = test_app("win", closed());
+        app.window = Box::new(|a| matches!(a, "minimize" | "close" | "resize-se"));
+        let t = app.token.clone();
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/window/close"), "")).status, 200);
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/window/explode"), "")).status, 400);
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/window/resize/se"), "")).status, 200);
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/window/resize/up"), "")).status, 400);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn real_socket_round_trip_with_range_and_keep_alive() {
+        let (app, root) = test_app("sock", closed());
+        let t = app.token.clone();
+        std::fs::write(app.home.join("v (NA1_5).mp4"), vec![7u8; 100]).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let app = Arc::new(app);
+        std::thread::spawn(move || serve(app, l));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "GET /{t}/media/NA1_5 HTTP/1.1\r\nHost: x\r\nRange: bytes=90-\r\n\r\nGET /{t}/api/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap();
+        assert!(all.starts_with("HTTP/1.1 206 Partial Content\r\n"), "{all}");
+        assert!(all.contains("Content-Range: bytes 90-99/100"));
+        assert_eq!(all.matches("HTTP/1.1 ").count(), 2, "two answers on one connection: {all}");
+        assert!(all.contains("\"recorder\":\"unknown\""));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

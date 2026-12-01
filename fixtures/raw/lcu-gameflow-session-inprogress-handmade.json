@@ -1,0 +1,9 @@
+{
+  "phase": "InProgress",
+  "gameData": {
+    "gameId": 4000001429,
+    "queue": { "id": 420, "name": "Ranked Solo", "isRanked": true },
+    "teamOne": [],
+    "teamTwo": []
+  }
+}

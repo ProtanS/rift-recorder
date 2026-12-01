@@ -1,0 +1,172 @@
+//! rift-audio (see docs rift-recorder.html#crates): per-app WASAPI process loopback + mic, one shared 48 kHz timeline,
+//! a mix, and AAC-LC through the Windows Media Foundation encoder. Pure logic (timeline, mixer, ADTS) is platform-free
+//! and unit-tested on Linux; the Windows parts are under `#[cfg(windows)]`.
+pub mod adts;
+pub mod mix;
+pub mod timeline;
+
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
+pub mod encoder;
+#[cfg(windows)]
+mod engine;
+#[cfg(windows)]
+mod finder;
+#[cfg(windows)]
+pub mod qpc;
+
+#[cfg(windows)]
+pub use engine::AudioCapture;
+pub use timeline::TimelineStats;
+
+pub const SAMPLE_RATE: u32 = 48_000;
+pub const CHANNELS: u16 = 2;
+/// Samples per AAC frame.
+pub const AAC_FRAME: i64 = 1024;
+/// AAC bitrate per track (bits/s): 160 kbps is one of the four rates the Microsoft encoder accepts.
+pub const BITRATE: u32 = 160_000;
+
+/// One raw AAC frame (no ADTS) for one track.
+#[derive(Clone, Debug)]
+pub struct AacPacket {
+    pub track: u8,
+    /// Presentation time in 48 kHz samples from `start_qpc`. Already shifted by the encoder delay
+    /// (`AudioTrackConfig::priming`), so the first packets are slightly negative: a decoder's output position
+    /// k*1024 of packet k plays at pts k*1024 - priming. Mux with an edit list / clamp, or drop pts < 0 content.
+    pub pts: i64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioTrackConfig {
+    pub track: u8,
+    pub name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// AudioSpecificConfig for the esds box (2 bytes for AAC-LC).
+    pub asc: Vec<u8>,
+    pub bitrate: u32,
+    /// Encoder delay in samples that `pts` already compensates (see AacPacket::pts).
+    pub priming: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum SourceKind {
+    /// Process loopback of an app (process tree). The app is found by exe name (audio sessions on every active
+    /// render device, every ~5 s); `window_class` adds a 1 s FindWindowW check (League: RiotWindowClass);
+    /// `window_scan` adds a top-level window enumeration (finds an app with no audio session yet, e.g. Discord).
+    App { exe: String, window_class: Option<String>, window_scan: bool },
+    /// The default capture endpoint (eCapture, eConsole).
+    Mic,
+    /// Process loopback of this very process (debug, for the probe's tone).
+    SelfLoopback,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceConfig {
+    pub name: String,
+    pub kind: SourceKind,
+    /// Own AAC track number, or None (the mic is only in the Mix).
+    pub track: Option<u8>,
+    pub in_mix: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioConfig {
+    /// QPC (100 ns units, as GetBuffer reports it and `qpc::now_100ns()` returns) of the instant that is audio PTS 0.
+    pub start_qpc: u64,
+    pub sources: Vec<SourceConfig>,
+}
+
+impl AudioConfig {
+    /// Tracks: 1 Mix (game + Spotify + Discord + mic), 2 Game, 3 Spotify, 4 Discord.
+    pub fn standard(start_qpc: u64) -> Self {
+        Self::standard_with(start_qpc, "Spotify.exe", "Discord.exe", true)
+    }
+
+    /// `standard` with the settings-file values (audio.spotifyExe, audio.discordExe, audio.micInMix).
+    pub fn standard_with(start_qpc: u64, spotify_exe: &str, discord_exe: &str, mic_in_mix: bool) -> Self {
+        let app = |name: &str, exe: &str, track: u8, class: Option<&str>, scan: bool| SourceConfig {
+            name: name.into(),
+            kind: SourceKind::App { exe: exe.into(), window_class: class.map(|c| c.into()), window_scan: scan },
+            track: Some(track),
+            in_mix: true,
+        };
+        AudioConfig {
+            start_qpc,
+            sources: vec![
+                app("game", "League of Legends.exe", 2, Some("RiotWindowClass"), false),
+                app("spotify", spotify_exe, 3, None, true),
+                app("discord", discord_exe, 4, None, true),
+                SourceConfig { name: "mic".into(), kind: SourceKind::Mic, track: None, in_mix: mic_in_mix },
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrackStats {
+    pub track: u8,
+    pub name: String,
+    pub aac_packets: u64,
+    /// PCM frames fed to the encoder.
+    pub pcm_frames: u64,
+    pub sum_sq: f64,
+    pub peak: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SourceStats {
+    pub name: String,
+    pub track: Option<u8>,
+    pub attached: bool,
+    pub pid: u32,
+    /// Parent process of `pid` when the source is an app (0 if unknown).
+    pub parent_pid: u32,
+    pub exe: String,
+    /// Times the source attached (app appeared / mic opened).
+    pub attach_count: u32,
+    /// Friendly name of the capture device (mic) or "process loopback".
+    pub device: String,
+    pub last_error: String,
+    /// Raw capture packets received from WASAPI.
+    pub capture_packets: u64,
+    /// Mean delivery lag (QPC at read - packet end stamp) over the first and the latest 200 packets, ms.
+    pub lag_first_ms: f64,
+    pub lag_last_ms: f64,
+    pub timeline: TimelineStats,
+    /// Frames the mixer took from this source, and their level.
+    pub frames: u64,
+    pub sum_sq: f64,
+    pub peak: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AudioStats {
+    pub tracks: Vec<TrackStats>,
+    pub sources: Vec<SourceStats>,
+    /// Finder cost: number of session/window scans, their total and worst time in microseconds.
+    pub scans: u64,
+    pub scan_us_total: u64,
+    pub scan_us_max: u64,
+    /// Packets still queued when `stop` was called (the channel is consumed by stop): write these too.
+    pub tail: Vec<AacPacket>,
+    /// Encoder delay measured/used, samples.
+    pub priming: u32,
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn standard_is_the_default_audio_settings() {
+        let d = AudioConfig::standard(5);
+        assert_eq!(format!("{:?}", d.sources), format!("{:?}", AudioConfig::standard_with(5, "Spotify.exe", "Discord.exe", true).sources));
+        let c = AudioConfig::standard_with(5, "Spotify.exe", "Vesktop.exe", false);
+        assert!(matches!(&c.sources[1].kind, SourceKind::App { exe, .. } if exe == "Spotify.exe"));
+        assert!(matches!(&c.sources[2].kind, SourceKind::App { exe, .. } if exe == "Vesktop.exe"));
+        assert!(!c.sources[3].in_mix && d.sources[3].in_mix);
+    }
+}
