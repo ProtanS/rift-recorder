@@ -196,6 +196,26 @@ impl Finder {
         r
     }
 
+    /// Tree root of a running process of `exe` from the last `load_parents` snapshot (no session or window needed).
+    /// `root_of` only climbs through the same exe, so a copy started by another Riot/League process (parent
+    /// LeagueClient*, RiotClient*) is its own root and Windows may give it a lower pid than the real one: roots
+    /// whose parent is such a process lose to the others; then the lowest pid.
+    pub fn find_process(&self, exe: &str) -> Option<u32> {
+        let k = exe.to_lowercase();
+        let mut roots: Vec<u32> = self.parents.iter().filter(|(_, (_, e))| *e == k).map(|(&p, _)| self.root_of(p)).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let nested = |r: &u32| {
+            self.parents.get(r).and_then(|(pp, _)| self.parents.get(pp)).map_or(false, |(_, pe)| pe.starts_with("leagueclient") || pe.starts_with("riotclient"))
+        };
+        roots.iter().copied().find(|r| !nested(r)).or_else(|| roots.first().copied())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_parents_for_test(&mut self, v: &[(u32, u32, &str)]) {
+        self.parents = v.iter().map(|&(p, pp, e)| (p, (pp, e.to_lowercase()))).collect();
+    }
+
     pub fn has_sessions(&self, exe: &str) -> bool {
         self.sessions.get(&exe.to_lowercase()).map_or(false, |v| !v.is_empty())
     }
@@ -203,5 +223,47 @@ impl Finder {
     /// From the last scan: the tree root of `exe` (needs `load_parents` for multi-process apps, else the session pid).
     pub fn find(&self, exe: &str, window_scan: bool) -> Option<u32> {
         self.roots(exe, window_scan).first().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tree on jason-computer (2026-12-03): RiotClientServices > LeagueClient > LeagueClientUx; the game is started by the client.
+    fn tree() -> Finder {
+        let mut f = Finder::default();
+        f.set_parents_for_test(&[
+            (100, 1, "explorer.exe"),
+            (200, 100, "RiotClientServices.exe"),
+            (210, 200, "LeagueClient.exe"),
+            (220, 210, "LeagueClientUx.exe"),
+            (300, 210, "League of Legends.exe"),
+            (400, 100, "Discord.exe"),
+            (410, 400, "Discord.exe"),
+        ]);
+        f
+    }
+
+    #[test]
+    fn finds_a_process_by_exe_without_window_or_session() {
+        let f = tree();
+        assert_eq!(f.find_process("riotclientservices.exe"), Some(200));
+        assert_eq!(f.find_process("RiotClientServices.exe"), Some(200));
+        assert_eq!(f.find_process("Spotify.exe"), None);
+        assert_eq!(f.find_process("Discord.exe"), Some(400), "the tree root of a multi-process app");
+    }
+
+    #[test]
+    fn a_copy_started_by_the_client_is_not_preferred() {
+        let mut f = tree();
+        // a second RiotClientServices below LeagueClient with a LOWER pid (pid reuse)
+        f.set_parents_for_test(&[
+            (50, 210, "RiotClientServices.exe"),
+            (100, 1, "explorer.exe"),
+            (200, 100, "RiotClientServices.exe"),
+            (210, 200, "LeagueClient.exe"),
+        ]);
+        assert_eq!(f.find_process("RiotClientServices.exe"), Some(200));
     }
 }

@@ -7,17 +7,27 @@ back with the game's own timeline: kills, deaths, objectives, your marks and you
   hook, no injection, nothing loaded into League). It is encoded on your NVIDIA GPU (NVENC H.264) and written as a
   crash-safe fragmented MP4: if the PC crashes mid-game, everything up to the last second is still playable.
 - **One audio track per program.** Track 1 *Mix* (game + Spotify + Discord + your mic), 2 *Game*, 3 *Spotify*,
-  4 *Discord*, each captured from that program alone (WASAPI process loopback). In review you can play the game
-  without your music or your call.
+  4 *Discord*, 5 *Voice + client* (the Riot Client, which plays League voice chat and client sounds; not in the Mix),
+  each captured from that program alone (WASAPI process loopback). In review you can play the game without your
+  music or your call.
 - **Starts and stops by itself.** It watches the League client: a game starts recording when it starts and is
   finished, trimmed past the loading screen and filed under its champion when it ends. Replays and spectated games
   are never recorded. Which game modes to record is a setting.
 - **Mark key.** Press F3 in game (any F-key, in settings) to flag a moment; it shows as a gold marker in review.
 - **Disk caps.** Ranked games are kept up to a size you choose (200 GB by default, oldest deleted first); only the
   newest few unranked games are kept. Anything you star (move into `Kept`) is never deleted.
-- **Review window** (`rift-review.exe`): a library of your games by champion with results and stats, a player with a
+- **Review window** (`rift-review.exe`): a library of your games by champion with results and stats, split by queue
+  (Ranked Solo/Duo, Flex, ARAM, ...), a player with a
   scrub bar showing kills, deaths and objectives from the League client's match history, jump to the next death with
   `D`, notes stamped at the moment, audio track switching, frame stepping, and a settings page for everything above.
+
+![The review window: a ranked game with the timeline of deaths, kills, objectives, marks and notes under the video](docs/screenshots/review.png)
+
+| Library (split by queue) | Settings |
+|---|---|
+| ![Library of games with results, K/D/A, CS and marks](docs/screenshots/library.png) | ![Settings, video section](docs/screenshots/settings.png) |
+
+Screenshots: real games in the review window (demo mode).
 
 It was written for one player's setup and is shared as-is for friends; it has been used daily on one PC
 (Windows 11, NVIDIA RTX GPU) since November 2026. See [Limits](#limits) before you install.
@@ -75,7 +85,7 @@ League client on your own PC (127.0.0.1) and, in the review window, champion ico
   open the recordings folder, the log, the review window, or quit. Double-click opens the review window.
 - **In game:** press the mark key (F3) when something happens you want to look at later.
 - **After the game:** open the review window. Pick a game; the bar under the video shows kills, deaths, objectives and
-  your marks. `Space` play/pause, `←`/`→` 5 s, `,`/`.` one frame, `D`/`Shift+D` next/previous death, `N` write a note at
+  your marks. `Space` play/pause (always, also right after you clicked a marker or a row), `←`/`→` 5 s, `,`/`.` one frame, `D`/`Shift+D` next/previous death, `N` write a note at
   this moment, `F` full screen, `T` the big timeline, `[`/`]` speed, `M` mute, `Backspace` back to before the last
   jump. The audio track is picked in the player.
 
@@ -84,7 +94,8 @@ League client on your own PC (127.0.0.1) and, in the review window, champion ico
 All in one file, `%USERPROFILE%\.rift-recorder\settings.json`, edited in the review window. The recorder reads it when
 it starts and at the start of each game. Every key and its range: [`ui/SETTINGS.md`](ui/SETTINGS.md).
 
-Optional connections, **all off by default**:
+Optional connections, **all off by default** and not shown in the review window (they are for one particular setup);
+set them by hand in `settings.json` under `integrations`. The review window keeps them as they are when it saves:
 
 - *Command to run when something fails* (`integrations.alertCommand`): any program, run with one line of JSON on its
   input (`{"event":"set","key":"rift-recorder:record-failed","text":"..."}`, later `{"event":"clear",...}`). For example

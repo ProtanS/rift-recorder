@@ -21,6 +21,17 @@ pub struct Sidecar {
     pub recorded: String,
     pub duration_s: u64,
     pub loading_trimmed: bool,
+    /// Seconds cut from the start of the recording (rift-recorder's trim; 0.0 = left in on purpose). Absent for
+    /// recorder.py files. Game time g is at `g + offset_s - cut_s` in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_s: Option<f64>,
+    /// The game clock's 0:00 in recording seconds (the log's "game clock started N s into the recording"); written with `cut_s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_s: Option<f64>,
+    /// The queue id the recorder detected (420 solo, 440 flex, 2400 ARAM ...); absent when it was not known. The review's
+    /// mode separation uses it when the client's cached match has no queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<u32>,
     pub original: String,
     pub marks: Vec<Mark>,
     #[serde(default, skip_serializing_if = "events_absent")]
@@ -59,13 +70,24 @@ pub fn loading_trimmed(job: &Job) -> bool {
     job.offset.unwrap_or(0.0) > 2.0 && job.cut_s != Some(0.0)
 }
 
+/// `(cut_s, offset_s)` for the sidecar: both only when rift-recorder recorded the cut (rounded to 2 decimals).
+pub fn cut_fields(job: &Job) -> (Option<f64>, Option<f64>) {
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    match (job.cut_s, job.offset) {
+        (Some(c), Some(o)) => (Some(r2(c)), Some(r2(o))),
+        _ => (None, None),
+    }
+}
+
 /// Hotkey marks as seconds into the review copy. Trimmed copies start at 0:00 (recorder.py: cut snaps up to 2 s
 /// early); rift-recorder's trim records where the kept video starts (`cut_s`), so 0:00 lies `offset - cut_s` into the
 /// file. Untrimmed ones still have the loading screen in front, so they are shifted by the offset.
 pub fn review_marks(job: &Job) -> Vec<Mark> {
     let off = job.offset.unwrap_or(0.0);
-    let shift = if off > 2.0 { job.cut_s.map_or(0.0, |c| (off - c).max(0.0)) } else { off };
-    job.marks.iter().map(|&g| Mark { t: round1(g + shift), game_s: g }).collect()
+    // the shift is negative when the cut lies after 0:00 (the cut snaps to the first keyframe at or after start_at); a
+    // mark in the dropped fraction of a second then clamps to the first frame
+    let shift = if off > 2.0 { job.cut_s.map_or(0.0, |c| off - c) } else { off };
+    job.marks.iter().map(|&g| Mark { t: round1((g + shift).max(0.0)), game_s: g }).collect()
 }
 
 #[cfg(test)]
@@ -104,6 +126,30 @@ mod tests {
         assert!(parsed.marks.is_empty());
         assert_eq!(parsed.events, None);
         assert_eq!(parsed.to_file_text().unwrap(), fixture);
+    }
+
+    #[test]
+    fn queue_is_written_when_known_and_absent_files_still_parse() {
+        let mut s: Sidecar = serde_json::from_str(&std::fs::read_to_string(FIXTURE).unwrap()).unwrap();
+        assert_eq!(s.queue, None);
+        s.queue = Some(2400);
+        let text = s.to_file_text().unwrap();
+        assert!(text.contains("\"queue\": 2400"));
+        assert_eq!(serde_json::from_str::<Sidecar>(&text).unwrap().queue, Some(2400));
+    }
+
+    #[test]
+    fn cut_fields_are_written_only_with_a_recorded_cut() {
+        let mut j = job(Some(5.8), vec![]);
+        assert_eq!(cut_fields(&j), (None, None));
+        j.cut_s = Some(6.0);
+        assert_eq!(cut_fields(&j), (Some(6.0), Some(5.8)));
+        let mut s: Sidecar = serde_json::from_str(&std::fs::read_to_string(FIXTURE).unwrap()).unwrap();
+        s.cut_s = Some(7.0);
+        s.offset_s = Some(5.8);
+        let text = s.to_file_text().unwrap();
+        assert!(text.contains("\"cut_s\": 7.0") && text.contains("\"offset_s\": 5.8"));
+        assert_eq!(serde_json::from_str::<Sidecar>(&text).unwrap(), s);
     }
 
     #[test]
@@ -155,9 +201,10 @@ mod tests {
         let marks = review_marks(&j);
         assert_eq!(marks, vec![Mark { t: 26.3, game_s: 25.0 }, Mark { t: 41.3, game_s: 40.0 }]);
         assert!(loading_trimmed(&j), "loading_trimmed stays offset > 2");
-        // never negative, and an untrimmed file ignores cut_s
-        j.cut_s = Some(9.0);
-        assert_eq!(review_marks(&j)[0].t, 25.0);
+        // the cut after 0:00 (first keyframe at or after start_at): negative shift, marks never below 0
+        j.cut_s = Some(5.9);
+        j.marks = vec![0.3, 25.0];
+        assert_eq!(review_marks(&j), vec![Mark { t: 0.0, game_s: 0.3 }, Mark { t: 24.4, game_s: 25.0 }]);
         let mut u = job(Some(1.5), vec![10.0]);
         u.cut_s = Some(0.0);
         assert_eq!(review_marks(&u), vec![Mark { t: 11.5, game_s: 10.0 }]);

@@ -3,6 +3,7 @@
 //! name, and the post-game job is queued (with `original` set, so rift_core's round skips its own move/trim step:
 //! the trim happens here and nowhere else). A recording whose process was killed takes the same path on the next
 //! start (`pending`). No Windows dependency.
+use crate::applog;
 use crate::logic::{final_of, job_path, PendingJob};
 use rift_core::config::Paths;
 use rift_core::{naming, queue};
@@ -13,18 +14,48 @@ use std::sync::Mutex;
 /// recorder.py trims only when the clock started more than 2 s into the recording (process() line 612).
 pub const TRIM_MIN_S: f64 = 2.0;
 
-/// Where the kept video starts (seconds of recording time), None = keep everything (no clock offset, or trimming is off).
+/// Seconds after the game clock's 0:00 before the kept video may start (wave 3 W2). Measured on the 8 real games of
+/// 2026-12-02 (every file's frame 0 was still a pre-game screen): the loading screen (champion cards) stays up until
+/// 0.37-0.57 s after the clock offset on the 5 Summoner's Rift games (the first game frame shows 0.13-0.40 s after the
+/// cut, which snaps up to the next whole-second keyframe), so frame 0 of the next keyframe after offset + 1.0 s is game
+/// with at least 0.43 s to spare. A margin, not a content check: the muxer cannot decode.
+pub const TRIM_MARGIN_S: f64 = 1.0;
+/// ARAM (queue 2400): the game opens with a team-intro scene (lights, curtain, scoreboard over it) of 3.2-4.3 s after the
+/// clock offset before the map shows (Tristana, Taliyah, Gangplank), so the margin is 5.0 s (0.7 s to spare).
+pub const TRIM_MARGIN_ARAM_S: f64 = 5.0;
+
+fn trim_margin_s(queue: Option<u32>) -> f64 {
+    if queue == Some(2400) { TRIM_MARGIN_ARAM_S } else { TRIM_MARGIN_S }
+}
+
+/// Where the kept video starts at the earliest (seconds of recording time), None = keep everything (no clock offset, or
+/// trimming is off). rift_mux cuts at the first keyframe at or after this.
 fn trim_start(pj: &PendingJob) -> Option<f64> {
-    pj.job.offset.filter(|&o| o > TRIM_MIN_S).filter(|_| pj.trim)
+    pj.job.offset.filter(|&o| o > TRIM_MIN_S).filter(|_| pj.trim).map(|o| o + trim_margin_s(pj.job.queue))
 }
 
 /// `job.cut_s` after finalising: the cut when trimmed; `Some(0.0)` when the loading screen was left in on purpose
 /// (settings `recording.trimLoadingScreen` off), which tells rift_core::sidecar that nothing was cut.
-fn cut_s_of(pj: &PendingJob, start_at: Option<f64>, cut: f64) -> Option<f64> {
+fn cut_s_of(pj: &PendingJob, start_at: Option<f64>, cut: Option<f64>) -> Option<f64> {
     match start_at {
-        Some(_) => Some(cut),
+        Some(_) => cut, // None: an already finished file was kept, its cut is unknown
         None if !pj.trim && pj.job.offset.map_or(false, |o| o > TRIM_MIN_S) => Some(0.0),
         None => None,
+    }
+}
+
+/// The log line for the trim decision made while finalising.
+fn trim_line(pj: &PendingJob, start_at: Option<f64>, cut: Option<f64>) -> String {
+    let q = pj.job.queue.map(|q| q.to_string()).unwrap_or_else(|| "None".into());
+    match (start_at, cut) {
+        (Some(_), Some(c)) => format!(
+            "trimmed {c:.1} s (clock offset {:.1} s, margin {:.1} s, queue {q})",
+            pj.job.offset.unwrap_or(0.0),
+            trim_margin_s(pj.job.queue)
+        ),
+        (Some(_), None) => format!("not trimmed (a finished file already existed, its cut is unknown; queue {q})"),
+        (None, _) if !pj.trim => format!("not trimmed (trimming is switched off in the settings; queue {q})"),
+        (None, _) => format!("not trimmed (no clock offset above {TRIM_MIN_S:.0} s: {}; queue {q})", pj.job.offset.map_or("none recorded".to_string(), |o| format!("{o:.1} s"))),
     }
 }
 
@@ -149,6 +180,7 @@ pub fn finalise(paths: &Paths, job_file: &Path, lookup: &mut dyn FnMut(f64) -> O
             let start_at = trim_start(&pj);
             let (_, cut) = rift_mux::recover_cut(&part, start_at).map_err(|e| format!("finalise {}: {e}", part.display()))?;
             pj.job.cut_s = cut_s_of(&pj, start_at, cut);
+            applog::info(&trim_line(&pj, start_at, cut));
             true
         } else {
             mp4.exists()
@@ -395,18 +427,57 @@ mod tests {
         assert_eq!(q[0].id_lookup_done, None, "post-game asks the client again, as recorder.py did");
     }
 
+    /// The 8 real games of 2026-12-02: (queue, log offset, seconds after the offset at which the first non-loading game
+    /// frame showed, assuming the cut at the next whole-second keyframe). Frame 0 must be at or after that moment.
+    #[test]
+    fn the_cut_rule_clears_the_measured_loading_screens() {
+        let games: [(u32, f64, f64); 8] = [
+            (420, 5.8, 6.0 + 22.0 / 60.0 - 5.8),
+            (420, 7.0, 7.0 + 24.0 / 60.0 - 7.0),
+            (2400, 15.6, 16.0 + 3.0 - 15.6),
+            (2400, 5.4, 6.0 + 3.7 - 5.4),
+            (440, 8.9, 9.0 + 23.0 / 60.0 - 8.9),
+            (440, 4.7, 5.0 + 8.0 / 60.0 - 4.7),
+            (440, 3.8, 4.0 + 10.0 / 60.0 - 3.8),
+            (2400, 7.8, 8.0 + 3.5 - 7.8),
+        ];
+        let dir = Tmp::new("margin");
+        for (q, off, ready) in games {
+            let (mut pj, _) = job(&dir.0, "m", Some(q), Some("X"), Some(1));
+            pj.job.offset = Some(off);
+            let start_at = trim_start(&pj).unwrap();
+            let cut = start_at.ceil(); // keyframes every whole second
+            assert!(cut - off >= ready + 0.4, "queue {q}: cut {cut} vs game ready {ready} s after the offset");
+        }
+        assert_eq!(trim_margin_s(None), TRIM_MARGIN_S);
+    }
+
+    #[test]
+    fn the_trim_line_says_what_was_cut_or_why_not() {
+        let dir = Tmp::new("trimline");
+        let (mut pj, _) = job(&dir.0, "tl", Some(420), Some("Rengar"), Some(1));
+        pj.job.offset = Some(5.8);
+        assert_eq!(trim_line(&pj, Some(6.8), Some(7.0)), "trimmed 7.0 s (clock offset 5.8 s, margin 1.0 s, queue 420)");
+        assert!(trim_line(&pj, Some(6.8), None).starts_with("not trimmed (a finished file"));
+        pj.job.offset = Some(1.0);
+        assert!(trim_line(&pj, None, Some(0.0)).starts_with("not trimmed (no clock offset above"));
+        pj.trim = false;
+        assert!(trim_line(&pj, None, Some(0.0)).contains("switched off"));
+    }
+
     #[test]
     fn trimming_off_keeps_the_loading_screen_and_says_so() {
         let dir = Tmp::new("trim");
         let (mut pj, _) = job(&dir.0, "t", Some(420), Some("Rengar"), Some(1));
         pj.job.offset = Some(20.0);
-        assert_eq!(trim_start(&pj), Some(20.0));
-        assert_eq!(cut_s_of(&pj, Some(20.0), 19.2), Some(19.2));
+        assert_eq!(trim_start(&pj), Some(21.0), "Summoner's Rift: clock offset + 1 s");
+        assert_eq!(cut_s_of(&pj, Some(21.0), Some(21.0)), Some(21.0));
+        assert_eq!(cut_s_of(&pj, Some(21.0), None), None, "a kept finished file: cut unknown");
         pj.trim = false;
         assert_eq!(trim_start(&pj), None);
-        assert_eq!(cut_s_of(&pj, None, 0.0), Some(0.0));
+        assert_eq!(cut_s_of(&pj, None, Some(0.0)), Some(0.0));
         pj.job.offset = Some(1.0); // nothing to cut anyway
-        assert_eq!(cut_s_of(&pj, None, 0.0), None);
+        assert_eq!(cut_s_of(&pj, None, Some(0.0)), None);
         // a job file written before the setting existed still means "trim"
         let old = r#"{"part":"a.mp4.part","job":{"src":"","started":"2026-11-30 14-05"}}"#;
         assert!(serde_json::from_str::<PendingJob>(old).unwrap().trim);

@@ -14,6 +14,7 @@ mod alert;
 mod applog;
 mod clock;
 mod config;
+mod diag;
 mod finalise;
 mod fps;
 mod live;
@@ -90,6 +91,7 @@ fn main() {
                 seconds: arg(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(10.0),
                 out: arg(&args, "--out").unwrap_or_else(|| "out.mp4".into()),
                 audio: !args.iter().any(|a| a == "--no-audio"),
+                no_cursor: args.iter().any(|a| a == "--no-cursor"),
             };
             record::run(o)
         }

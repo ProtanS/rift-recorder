@@ -25,6 +25,7 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "video.maxMbps",
     "video.fps",
     "video.keyframeSeconds",
+    "video.captureCursor",
     "audio.spotifyExe",
     "audio.discordExe",
     "audio.micInMix",
@@ -77,6 +78,7 @@ fn reset(s: &mut Settings, field: &str) -> bool {
         "video.maxMbps" => s.video.max_mbps = d.video.max_mbps,
         "video.fps" => s.video.fps = d.video.fps,
         "video.keyframeSeconds" => s.video.keyframe_seconds = d.video.keyframe_seconds,
+        "video.captureCursor" => s.video.capture_cursor = d.video.capture_cursor,
         "audio.spotifyExe" => s.audio.spotify_exe = d.audio.spotify_exe,
         "audio.discordExe" => s.audio.discord_exe = d.audio.discord_exe,
         _ => return false,
@@ -144,6 +146,11 @@ impl Applied {
         self.s.video.fps
     }
 
+    /// `video.captureCursor`: the mouse cursor is drawn into the recording
+    pub fn cursor(&self) -> bool {
+        self.s.video.capture_cursor
+    }
+
     pub fn audio(&self, start_qpc: u64) -> AudioConfig {
         let a = &self.s.audio;
         AudioConfig::standard_with(start_qpc, &a.spotify_exe, &a.discord_exe, a.mic_in_mix)
@@ -175,6 +182,36 @@ pub fn differences(s: &Settings) -> Vec<String> {
     out
 }
 
+/// "audio.spotifyexe" for every key in the file that is not a field of this build's settings structs (they are kept in the
+/// serde `extra` maps, untouched, but have no effect here). The `review` section belongs to the review app: not walked.
+pub fn unknown_keys(s: &Settings) -> Vec<String> {
+    fn walk(prefix: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+        if let (Value::Object(x), Value::Object(y)) = (a, b) {
+            for (k, av) in x {
+                let name = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                match y.get(k) {
+                    Some(bv) => walk(&name, av, bv, out),
+                    None => out.push(name),
+                }
+            }
+        }
+    }
+    let (a, b) = (serde_json::to_value(s).unwrap_or(Value::Null), serde_json::to_value(Settings::default()).unwrap_or(Value::Null));
+    let mut out = Vec::new();
+    if let (Value::Object(x), Value::Object(y)) = (&a, &b) {
+        for (k, av) in x {
+            if k == "review" {
+                continue;
+            }
+            match y.get(k) {
+                Some(bv) => walk(k, av, bv, &mut out),
+                None => out.push(k.clone()),
+            }
+        }
+    }
+    out
+}
+
 static LIVE: RwLock<Option<Arc<Applied>>> = RwLock::new(None);
 
 /// The values in force, None before the first `reload` (callers then use today's built-in behaviour).
@@ -187,6 +224,12 @@ pub fn paths(base: &Paths) -> Paths {
     get().map(|a| a.paths.clone()).unwrap_or_else(|| base.clone())
 }
 
+/// True the first time `key` is seen in this process (the unknown-key warning repeated at every game start).
+fn first_warning(key: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.to_string())
+}
+
 /// Read the file, check it, make it current and log what differs from the defaults.
 pub fn reload(cfg: &AppConfig) -> Arc<Applied> {
     let (raw, bad) = settings::load_checked(&cfg.settings_file);
@@ -196,6 +239,12 @@ pub fn reload(cfg: &AppConfig) -> Arc<Applied> {
     let (a, notes) = Applied::build(raw, cfg, &|p| p.is_dir());
     for n in &notes {
         applog::warn(&format!("settings: {n}"));
+    }
+    for k in unknown_keys(&a.s) {
+        if !first_warning(&k) {
+            continue; // reload runs at every game start: say it once per process
+        }
+        applog::warn(&format!("settings: ignoring unknown key {k}"));
     }
     let diff = differences(&a.s);
     applog::info(&if diff.is_empty() { "settings: all defaults".to_string() } else { format!("settings: differs from the defaults: {}", diff.join(", ")) });
@@ -229,8 +278,25 @@ pub fn write_supported(cfg: &AppConfig) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_keys_are_listed_with_their_section() {
+        let json = r#"{"v":1,"audio":{"spotifyexe":"x.exe","discordExe":"D.exe"},"integrations":{"fpsLog":true,"discordAlerts":true},"recording":{"recordQueues":{"aramm":false}},"review":{"anything":1},"topLevel":2}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        let mut k = unknown_keys(&s);
+        k.sort();
+        assert_eq!(k, vec!["audio.spotifyexe", "integrations.discordAlerts", "recording.recordQueues.aramm", "topLevel"]);
+        assert!(unknown_keys(&Settings::default()).is_empty());
+    }
+
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_key_is_warned_about_once_per_process() {
+        assert!(first_warning("test.once"));
+        assert!(!first_warning("test.once"));
+        assert!(first_warning("test.other"));
+    }
 
     fn cfg(extra: &[&str]) -> AppConfig {
         let mut a = vec!["tray".to_string()];
@@ -265,6 +331,7 @@ mod tests {
         }
         let v = &a.s.video;
         assert_eq!((v.fps, v.cq, v.max_mbps, v.keyframe_seconds), (60, 22, 12, 1), "today's encoder values (record.rs builds EncoderSettings::with from them)");
+        assert!(a.cursor(), "the cursor is recorded by default");
         assert_eq!(format!("{:?}", a.audio(7).sources), format!("{:?}", AudioConfig::standard(7).sources));
         assert!(a.s.recording.trim_loading_screen);
         let i = &a.s.integrations;

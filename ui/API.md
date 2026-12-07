@@ -44,7 +44,7 @@ Decided 2026-11-30 by the phase-5 orchestrator. Both builders code against this;
   Refuses (409) while that file is being written (`.recording`/finalising) or open elsewhere.
 - `GET /media/<id>` → the mp4 with HTTP Range support (206, Accept-Ranges, Content-Range; open-ended ranges answered in
   ≤ 8 MB pieces; video/mp4). Never reads a whole file into memory.
-- `GET /api/tracks/<id>` → `[{"n":1,"name":"Mix"},{"n":2,"name":"Game"},{"n":3,"name":"Spotify"},{"n":4,"name":"Discord"}]`
+- `GET /api/tracks/<id>` → `[{"n":1,"name":"Mix"},{"n":2,"name":"Game"},{"n":3,"name":"Spotify"},{"n":4,"name":"Discord"}]` (a 5th track is "Voice + client" on rift-recorder files since wave 3)
   from ffprobe (audio stream count; names by position). `GET /media/<id>/track/<n>.m4a` → that audio track, extracted
   once with `ffmpeg -i <mp4> -map 0:a:<n-1> -c copy` into the tracks cache (ffmpeg found on PATH like crates/app's
   workers.rs), then served with Range support. Track 1 (Mix) = the video's own first audio track: never extracted.

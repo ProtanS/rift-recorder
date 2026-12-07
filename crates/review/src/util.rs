@@ -96,10 +96,76 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     res
 }
 
+/// "UTC-05:00" / "UTC+05:30" / "UTC+00:00" from minutes east of UTC.
+pub fn format_utc_offset(minutes_east: i32) -> String {
+    let m = minutes_east.abs();
+    format!("UTC{}{:02}:{:02}", if minutes_east < 0 { '-' } else { '+' }, m / 60, m % 60)
+}
+
+/// Local offset from UTC in minutes (east positive), DST included; None if the OS call fails (or off Windows).
+#[cfg(windows)]
+pub fn local_utc_offset_minutes() -> Option<i32> {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // 0 unknown, 1 standard, 2 daylight, 0xFFFFFFFF failed. Bias: UTC = local + bias (minutes).
+    let r = unsafe { GetTimeZoneInformation(&mut tz) };
+    let extra = match r {
+        0 | 1 => tz.StandardBias,
+        2 => tz.DaylightBias,
+        _ => return None,
+    };
+    Some(-(tz.Bias + extra))
+}
+
+#[cfg(not(windows))]
+pub fn local_utc_offset_minutes() -> Option<i32> {
+    None
+}
+
+/// The first log line's note: stamps are UTC; says what local time is.
+pub fn start_line(version: &str, pid: u32, offset_minutes: Option<i32>) -> String {
+    let local = offset_minutes.map(format_utc_offset).unwrap_or_else(|| "unknown".into());
+    format!("start pid {pid} v{version} (times in this log are UTC; local is {local})")
+}
+
+/// Outcome line of one track extraction. `ms` = wall time, `result` = Ok(bytes of the file) or Err(message).
+pub fn track_outcome_line(n: usize, id: &str, ms: u128, result: &Result<u64, String>) -> String {
+    let secs = ms as f64 / 1000.0;
+    match result {
+        Ok(bytes) => format!("track {n} of {id} done in {secs:.1} s, {bytes} bytes"),
+        Err(e) => format!("track {n} of {id} failed after {secs:.1} s: {e}"),
+    }
+}
+
+/// One LCU fetch: `status` = Some(http code) when the client answered, else `err` says why not.
+pub fn lcu_line(path: &str, status: Option<u16>, err: &str, ms: u128) -> String {
+    match status {
+        Some(c) => format!("LCU {path}: {c} in {ms} ms"),
+        None => format!("LCU {path}: {err} after {ms} ms"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn utc_offset_text() {
+        assert_eq!(format_utc_offset(-300), "UTC-05:00");
+        assert_eq!(format_utc_offset(330), "UTC+05:30");
+        assert_eq!(format_utc_offset(0), "UTC+00:00");
+        assert_eq!(format_utc_offset(-570), "UTC-09:30");
+    }
+
+    #[test]
+    fn log_lines() {
+        assert_eq!(start_line("0.1.0", 7, Some(-300)), "start pid 7 v0.1.0 (times in this log are UTC; local is UTC-05:00)");
+        assert!(start_line("0.1.0", 7, None).ends_with("local is unknown)"));
+        assert_eq!(track_outcome_line(2, "NA1_5", 10_340, &Ok(33435085)), "track 2 of NA1_5 done in 10.3 s, 33435085 bytes");
+        assert_eq!(track_outcome_line(2, "NA1_5", 4_100, &Err("ffmpeg failed: x".into())), "track 2 of NA1_5 failed after 4.1 s: ffmpeg failed: x");
+        assert_eq!(lcu_line("/p", Some(200), "", 412), "LCU /p: 200 in 412 ms");
+        assert_eq!(lcu_line("/p", None, "client closed", 3), "LCU /p: client closed after 3 ms");
+    }
     #[test]
     fn iso_known_dates() {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");

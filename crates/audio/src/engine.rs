@@ -64,7 +64,11 @@ impl AudioCapture {
                 }
                 specs.push(TrackSpec { track: t, name: s.name.clone(), kind: TrackKind::Source(i) });
             }
-            srcs.push(Arc::new(SourceShared { cfg: s.clone(), buf: Mutex::new(SourceBuf::new()), status: Mutex::new(Status::default()) }));
+            srcs.push(Arc::new(SourceShared {
+                cfg: s.clone(),
+                buf: Mutex::new(SourceBuf::new()),
+                status: Mutex::new(Status::default()),
+            }));
         }
         specs.sort_by_key(|s| s.track);
         let shared = Arc::new(Shared {
@@ -403,11 +407,12 @@ fn supervisor_main(shared: Arc<Shared>) {
             let (target, exe_name) = match &slot.src.cfg.kind {
                 SourceKind::Mic => (Some(Target::Mic), String::new()),
                 SourceKind::SelfLoopback => (Some(Target::Pid(std::process::id())), "self".to_string()),
-                SourceKind::App { exe, window_class, window_scan } => {
+                SourceKind::App { exe, window_class, window_scan, process_scan } => {
                     let pid = window_class
                         .as_deref()
                         .and_then(|c| finder.find_class(c, exe))
-                        .or_else(|| finder.find(exe, *window_scan));
+                        .or_else(|| finder.find(exe, *window_scan))
+                        .or_else(|| if *process_scan { finder.find_process(exe) } else { None });
                     (pid.map(Target::Pid), exe.clone())
                 }
             };

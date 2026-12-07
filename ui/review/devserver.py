@@ -10,7 +10,10 @@ Python stdlib only. Serves, under a random token like the exe:
   /<token>/media/<id>/track/<n>.m4a   track n: the clip's audio extracted once with ffmpeg -c copy (if ffmpeg is on PATH)
 Notes and Keep live in memory (lost when it stops). Window actions are only logged.
 
-  python3 ui/review/devserver.py [--port 8765] [--token <32 hex>] [--empty] [--recorder idle|recording|unknown] [--video f]
+  python3 ui/review/devserver.py [--port 8765] [--token <32 hex>] [--empty] [--real] [--recorder idle|recording|unknown] [--video f]
+--real adds Jason's 9 real games of 2026-12-01/02 (fixtures/raw/wave3: ranked solo 420 x3, flex 440 x3, ARAM Mayhem 2400 x3;
+player names scrubbed) and two MOCK stat-less files: a flex game whose sidecar has the recorder's queue field (client closed)
+and a Practice Tool clip (sidecar queue 3140), so the library's queue/mode separation can be judged with real numbers.
 --video serves another file as every recording (the clip is 25 s, so seeks past 0:25 clamp to its end; a full-length
 stand-in, e.g. a VP9 .webm that headless Chromium can decode, lets the cursor go anywhere).
 Prints the URL to open. Bound to 127.0.0.1 only.
@@ -80,6 +83,44 @@ class Store:
                       "kept": False, "sizeBytes": clip, "modified": "2026-11-28T20:12:40", "sidecar": None, "match": None},
             "game": None, "timeline": None, "me": None, "lcu": "not-found"}
         self.busy = set()       # ids that answer 409 to keep (add one with --busy)
+
+    def add_real(self):
+        """--real: the 9 real cached games (fixtures/raw/wave3) + two MOCK stat-less files that carry a sidecar queue."""
+        d = os.path.join(RAW, "wave3")
+        clip = os.path.getsize(CLIP)
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".lib.json"):
+                continue
+            mid = f[:-len(".lib.json")]
+            lib = load(os.path.join("wave3", f))
+            g, t = load(os.path.join("wave3", mid + ".game.json")), load(os.path.join("wave3", mid + ".timeline.json"))
+            me, sc = lib["me"], lib["sidecar"]
+            pid = me["participantId"] if me else lib.get("summaryParticipant")
+            p = next(x for x in g["participants"] if x["participantId"] == pid)
+            s = p["stats"]
+            opp = next((x for x in g["participants"] if x["teamId"] != p["teamId"] and 11 in (x["spell1Id"], x["spell2Id"])), None) \
+                or next(x for x in g["participants"] if x["teamId"] != p["teamId"])
+            created = g["gameCreation"] / 1000
+            champ = (sc or {}).get("champion") or {"NA1_5690191926": "Sylas"}.get(mid, "Unknown")
+            name = (sc or {}).get("original") or time.strftime("%Y-%m-%d %H-%M ", time.localtime(created)) + f"{champ} ({mid}).mp4"
+            folder = champ if g["queueId"] in (420, 440) else "Unranked"
+            self.games[mid] = {
+                "entry": {"id": mid, "matchId": mid, "path": folder + "/" + name, "folder": folder, "kept": False, "sizeBytes": clip,
+                          "modified": iso(created + g["gameDuration"] + 60), "sidecar": sc,
+                          "match": {"queueId": g["queueId"], "gameDuration": g["gameDuration"], "gameCreation": g["gameCreation"],
+                                    "win": bool(s["win"]), "championId": p["championId"], "k": s["kills"], "d": s["deaths"], "a": s["assists"],
+                                    "cs": s["totalMinionsKilled"] + s["neutralMinionsKilled"], "opponentChampionId": opp["championId"]}},
+                "game": g, "timeline": t, "me": me, "lcu": "ok"}
+        for mid, champ, q, when, dur, folder in [("NA1_5690900001", "Elise", 440, "2026-12-02 23-20", 1712, "Elise"),         # MOCK
+                                                ("NA1_5690900002", "Nidalee", 3140, "2026-12-02 23-58", 412, "Unranked")]:    # MOCK
+            name = f"{when} {champ} ({mid}).mp4"
+            self.games[mid] = {
+                "entry": {"id": mid, "matchId": mid, "path": folder + "/" + name, "folder": folder, "kept": False, "sizeBytes": clip,
+                          "modified": when[:10] + "T" + when[11:].replace("-", ":") + ":30",
+                          "sidecar": {"match_id": mid, "champion": champ, "recorded": when, "duration_s": dur, "loading_trimmed": True,
+                                      "queue": q, "original": name, "marks": []},
+                          "match": None},
+                "game": None, "timeline": None, "me": None, "lcu": "client-closed"}
 
     def library(self):
         games = sorted((g["entry"] for g in self.games.values()), key=lambda e: e["modified"], reverse=True)
@@ -366,6 +407,7 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--token", default=secrets.token_hex(16))
     ap.add_argument("--empty", action="store_true", help="an empty library (first run)")
+    ap.add_argument("--real", action="store_true", help="add the 9 real games of 2026-12-01/02 + 2 mock queue-only files")
     ap.add_argument("--recorder", default="idle", choices=["idle", "recording", "unknown"])
     ap.add_argument("--video", default=CLIP, help="file served as every recording (default: the demo clip)")
     ap.add_argument("--busy", action="append", default=[], help="game id whose Keep answers 409")
@@ -375,6 +417,8 @@ if __name__ == "__main__":
     TOKEN = ARGS.token
     VIDEO = os.path.abspath(ARGS.video)
     STORE = Store(ARGS.empty)
+    if ARGS.real and not ARGS.empty:
+        STORE.add_real()
     STORE.busy = set(ARGS.busy)
     WINDOW_LOG = []
     srv = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)

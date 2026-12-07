@@ -2,7 +2,7 @@
 //! one JSON line per second per track plus a summary.
 //!   audio-probe --seconds N --out DIR [--tone] [--click-test FILE]
 //! --tone: plays a 1 kHz -20 dBFS tone (100 ms on / 900 ms off) through the default render device in this process and
-//!         adds a debug track 5 "self" = process loopback of this process (also summed into the Mix).
+//!         adds a debug track 6 "self" = process loopback of this process (also summed into the Mix).
 //! --click-test FILE: no capture; encodes silence with one click at sample 48000 into FILE (ADTS) to measure the
 //!         encoder delay (PRIMING).
 #[cfg(not(windows))]
@@ -160,14 +160,14 @@ mod probe {
         let start_qpc = qpc::now_100ns();
         let mut cfg = AudioConfig::standard(start_qpc);
         if tone {
-            cfg.sources.push(SourceConfig { name: "self".into(), kind: SourceKind::SelfLoopback, track: Some(5), in_mix: true });
+            cfg.sources.push(SourceConfig { name: "self".into(), kind: SourceKind::SelfLoopback, track: Some(6), in_mix: true });
         }
         if let Some(exe) = arg("--watch-exe") {
             // extra debug source: an app that starts/stops during the run (attach/detach/gap-fill test)
             cfg.sources.push(SourceConfig {
                 name: "watch".into(),
-                kind: SourceKind::App { exe, window_class: None, window_scan: true },
-                track: Some(6),
+                kind: SourceKind::App { exe, window_class: None, window_scan: true, process_scan: false },
+                track: Some(7),
                 in_mix: false,
             });
         }

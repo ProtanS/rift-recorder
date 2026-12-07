@@ -45,8 +45,10 @@ impl Fps {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000);
         }
-        if let Err(e) = c.status() {
-            crate::applog::warn(&format!("FPS log task not started: {e}"));
+        match c.status() {
+            Ok(st) if st.success() => crate::applog::info(&format!("FPS log started: {m}")),
+            Ok(st) => crate::applog::warn(&format!("FPS log task not started: schtasks {st}")),
+            Err(e) => crate::applog::warn(&format!("FPS log task not started: {e}")),
         }
         self.matched = Some(m);
     }

@@ -104,13 +104,15 @@ impl Host for RealHost {
         std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let seg = if info.seg > 1 { format!("-{}", info.seg) } else { String::new() };
         let part = dir.join(format!("{}-{}{seg}.mp4.part", info.started, info.pid));
+        let live = crate::live::get();
         let opts = SessionOpts {
             class: self.cfg.window_class.clone(),
             part: part.clone(),
             audio: !self.cfg.no_audio,
             self_loopback: self.cfg.simulate.is_some(),
             secs_csv: crate::workers::capture_csv(&self.cfg.paths.state, &part),
-            live: crate::live::get(),
+            live: live.clone(),
+            cursor: live.as_ref().map_or(true, |a| a.cursor()),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let abort = Arc::new(AtomicBool::new(false));

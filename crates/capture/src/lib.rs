@@ -238,6 +238,12 @@ pub fn window_item_size(hwnd: HWND) -> Res<(i32, i32)> {
 impl Capture {
     /// Start capturing `hwnd`. The encoder size is the window's size right now, rounded down to even numbers.
     pub fn start(dev: &ID3D11Device, dctx: &ID3D11DeviceContext, hwnd: HWND) -> Res<Capture> {
+        Capture::start_with(dev, dctx, hwnd, true)
+    }
+
+    /// `cursor`: draw the mouse cursor into the frames (WGC `IsCursorCaptureEnabled`; settings `video.captureCursor`).
+    /// Before 2026-12-03 this was hard-coded off, which is why recordings had no cursor.
+    pub fn start_with(dev: &ID3D11Device, dctx: &ID3D11DeviceContext, hwnd: HWND, cursor: bool) -> Res<Capture> {
         keep_mta_alive();
         let dxgi: IDXGIDevice = ctx("cast IDXGIDevice", dev.cast())?;
         let winrt_dev: IDirect3DDevice = ctx(
@@ -262,7 +268,8 @@ impl Capture {
         let pool = ctx("CreateFreeThreaded", Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_dev, fmt, 3, size))?;
         let session = ctx("CreateCaptureSession", pool.CreateCaptureSession(&item))?;
         let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetIsCursorCaptureEnabled(false);
+        // the property exists from Windows 10 2004; on older builds the call fails and WGC keeps its default (cursor drawn)
+        let _ = session.SetIsCursorCaptureEnabled(cursor);
         // at most one frame per 16 ms: no point copying 100-240 game frames/s into `latest` when we encode 60 (Windows 11 22H2+)
         // 4 ms: WGC delivers on DWM vblank steps (6.06 ms on the 165 Hz monitor). Measured 2026-11-30 on League in a
         // Practice Tool game (rift-recorder.html#capture-rate): 16 ms waited 3 vblanks = 55 frames/s and 8.7% of the

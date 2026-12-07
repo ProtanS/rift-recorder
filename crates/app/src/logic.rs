@@ -320,7 +320,7 @@ impl Supervisor {
         if let Some(rec) = &self.rec {
             if let Some((ts, reason)) = rec.stop_at {
                 if t >= ts || self.known_pid.is_none() {
-                    self.do_stop(h, reason_text(reason));
+                    self.do_stop(h, stop_reason_at(t, ts, reason));
                 }
             }
         }
@@ -653,6 +653,16 @@ impl Supervisor {
             h.log(&format!("{why}: stopping the recording"));
             self.do_stop(h, why);
         }
+    }
+}
+
+/// The reason to log for a scheduled stop that fires now: the planned one once its time came; when the game process
+/// was gone first (program review 2: stopped 2.4 s after GameEnd, before the 4 s grace, but logged "game end"), that.
+fn stop_reason_at(now: f64, planned_at: f64, planned: StopReason) -> &'static str {
+    if now >= planned_at {
+        reason_text(planned)
+    } else {
+        "game process exited before the end grace"
     }
 }
 
@@ -1017,7 +1027,7 @@ mod tests {
         h.end_game();
         step(&mut s, &mut h, 1.0);
         assert!(!s.recording());
-        assert_eq!(h.finalised[0].reason, "game end");
+        assert_eq!(h.finalised[0].reason, "game process exited before the end grace");
     }
 
     #[test]

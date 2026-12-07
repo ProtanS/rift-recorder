@@ -240,7 +240,18 @@ fn stbl(t: &TrackInit, tab: Option<(&TrackTables, u64, bool)>) -> Vec<u8> {
     bx(b"stbl", &[&stsd, &stts, &ctts, &stss, &stsc, &stsz, &stco])
 }
 
-fn trak(t: &TrackInit, tab: Option<(&TrackTables, u64, bool)>) -> Vec<u8> {
+/// tkhd flags: 1 enabled, 2 in movie. Video and the first audio track (the mix) are enabled; the other audio tracks are
+/// only in the movie, so players pick one audio track by default (ffprobe disposition default=1 on exactly one).
+fn tkhd_flags(t: &TrackInit, first_audio: bool) -> u32 {
+    if t.video || first_audio {
+        3
+    } else {
+        2
+    }
+}
+
+/// `first_audio`: this is the first audio track of the file. All audio tracks share alternate_group 1 (one plays at a time).
+fn trak(t: &TrackInit, first_audio: bool, tab: Option<(&TrackTables, u64, bool)>) -> Vec<u8> {
     let (dur_media, start_rel, priming) = match tab {
         Some((tb, _, _)) => (tb.samples.iter().map(|s| s.dur as i64).sum::<i64>(), tb.start_rel, tb.priming),
         None => (0, 0, t.priming as i64),
@@ -262,12 +273,13 @@ fn trak(t: &TrackInit, tab: Option<(&TrackTables, u64, bool)>) -> Vec<u8> {
     let track_end = to_movie(dur_media - skip + lead, t.timescale);
     let mut w = W::default();
     w.u32(0).u32(0).u32(t.id).u32(0).u32(track_end as u32).zeros(8);
-    w.u16(0).u16(0).u16(if t.video { 0 } else { 0x0100 }).u16(0);
+    // layer 0, alternate_group (audio 1, video 0), volume, reserved
+    w.u16(0).u16(if t.video { 0 } else { 1 }).u16(if t.video { 0 } else { 0x0100 }).u16(0);
     for m in MATRIX {
         w.u32(m);
     }
     w.u32(t.width << 16).u32(t.height << 16);
-    let tkhd = fbx(b"tkhd", 0, 3, &[&w.0]);
+    let tkhd = fbx(b"tkhd", 0, tkhd_flags(t, first_audio), &[&w.0]);
 
     let mut w = W::default();
     w.u32(0).u32(0).u32(t.timescale).u32(dur_media.max(0) as u32).u16(0x55C4).u16(0);
@@ -313,9 +325,10 @@ pub fn build_moov(inits: &[TrackInit], udta: &[u8], fin: Option<&Final>) -> Vec<
     w.zeros(24).u32(inits.len() as u32 + 1);
     let mvhd = fbx(b"mvhd", 0, 0, &[&w.0]);
     let mut parts: Vec<Vec<u8>> = vec![mvhd];
+    let first_audio = inits.iter().position(|t| !t.video);
     for (i, t) in inits.iter().enumerate() {
         let tab = fin.map(|f| (&f.tables[i], f.mdat_payload_off, f.co64));
-        parts.push(trak(t, tab));
+        parts.push(trak(t, first_audio == Some(i), tab));
     }
     if fin.is_none() {
         let mut trexes = Vec::new();
@@ -415,5 +428,32 @@ mod tests {
         let off = u64::from_be_bytes(moov[pos + 4 + 4 + 4..pos + 4 + 4 + 4 + 8].try_into().unwrap());
         assert_eq!(off, big);
         assert!(!moov.windows(4).any(|w| w == b"stco"));
+    }
+
+    /// Returns (flags, alternate_group) of every trak's tkhd in a moov box.
+    fn tkhds(moov: &[u8]) -> Vec<(u32, u16)> {
+        let kids = children(&moov[8..]).unwrap();
+        kids.iter()
+            .filter(|k| &k.typ == b"trak")
+            .map(|k| {
+                let tk = children(k.payload).unwrap();
+                let p = find(&tk, b"tkhd").unwrap().payload;
+                // version 0: ver+flags 4, creation 4, modification 4, id 4, reserved 4, duration 4, reserved 8, layer 2, alt group 2
+                (u32::from_be_bytes(p[0..4].try_into().unwrap()) & 0x00FF_FFFF, u16::from_be_bytes(p[34..36].try_into().unwrap()))
+            })
+            .collect()
+    }
+
+    /// Only the first audio track (the mix) is enabled; every audio track is in alternate group 1; video unchanged.
+    /// The init segment (.part) and the final moov come from the same `trak`, so both are checked.
+    #[test]
+    fn tkhd_flags_and_alternate_group() {
+        let mk = |id: u32, video: bool| TrackInit { id, timescale: if video { 90000 } else { 48000 }, video, width: if video { 2 } else { 0 }, height: if video { 2 } else { 0 }, name: "t".into(), priming: 0, stsd_entry: bx(if video { b"avc1" } else { b"mp4a" }, &[&[0u8; 78]]) };
+        let inits: Vec<TrackInit> = (1..=5).map(|i| mk(i, i == 1)).collect();
+        let want = vec![(3, 0), (3, 1), (2, 1), (2, 1), (2, 1)];
+        assert_eq!(tkhds(&build_moov(&inits, &[], None)), want, "fragmented init (.part)");
+        let tab = TrackTables { samples: vec![Sample { size: 10, dur: 1500, cts: 0, key: true }], chunks: vec![(0, 1, 0)], start_rel: 0, priming: 0 };
+        let tables: Vec<TrackTables> = (0..5).map(|_| TrackTables { samples: tab.samples.clone(), chunks: tab.chunks.clone(), start_rel: 0, priming: 0 }).collect();
+        assert_eq!(tkhds(&build_moov(&inits, &[], Some(&Final { tables: &tables, mdat_payload_off: 100, co64: false }))), want, "final moov");
     }
 }

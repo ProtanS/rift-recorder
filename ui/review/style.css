@@ -182,6 +182,69 @@ img { display: block; }
 .cursor .chip { position: absolute; top: 0; left: 0; transform: translateX(-50%); background: var(--p-lt); color: #120e1e; font: 600 12px/18px var(--mono); padding: 0 6px; border-radius: 2px; }
 .hoverline { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--tx3); pointer-events: none; display: none; z-index: 6; }
 
+/* ---------- timeline v3 (wave 3, W5, 2026-12-03): fixed-meaning rows + one gold measure ----------
+   Everything here is scoped to .timeline.tl3 (app.js timeline()), so it wins over the older layered timeline rules
+   further down without touching them. Rows: ruler 22 | You 34 (kills + assists / deaths) | objectives 34 (we took /
+   they took) | notes 24 | gold plot (the rest, at least 72 px). */
+.timeline.tl3 { grid-template-columns: 104px minmax(0, 1fr); grid-template-rows: 22px 32px 32px 22px minmax(72px, 1fr); padding-top: 2px; }
+.stage .timeline.tl3.nost { grid-template-rows: 22px 26px; height: 54px; }
+.tl3 .ln-label { height: 100%; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px; padding: 0 10px 0 2px; line-height: 1.1;
+  font: 600 13px/1.1 var(--cond); letter-spacing: .06em; text-transform: uppercase; color: var(--tx2); border-right: 1px solid var(--line); }
+.tl3 .ln-label .kda { font: 500 13px/1.1 var(--mono); letter-spacing: 0; }
+.tl3 .ln-label .kda b { font-weight: 600; } .tl3 .ln-label .kda i { font-style: normal; color: var(--tx4); margin: 0 2px; }
+.tl3 .ln-label.obj { gap: 2px; }
+.tl3 .ln-label.obj span { letter-spacing: .05em; }
+.tl3 .ln-label.obj .ours { color: #9db4f0; } .tl3 .ln-label.obj .theirs { color: #e9919f; }
+.tl3 .lane { border-bottom: 1px solid var(--line); }
+.tl3 .lane.ruler { border-bottom-color: var(--line2); }
+.tl3 .tick { height: 4px; } .tl3 .tick.five { height: 8px; background: var(--tx2); }
+.tl3 .tlab { bottom: 8px; color: var(--tx2); font-size: 13px; line-height: 13px; }
+.tl3 .clock { color: var(--p-lt); padding-bottom: 8px; letter-spacing: .04em; text-transform: uppercase; font-size: 12px; }
+/* You: two rows with one meaning each (top = kills + assists, bottom = deaths), split by a hairline */
+.tl3 .lane.you2::after, .tl3 .lane.obj2::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px dashed #1c1925; pointer-events: none; }
+.tl3 .mk.em { line-height: 0; }
+.tl3 .mk.em.hi { top: 1px; } .tl3 .mk.em.assist.hi { top: 3px; }
+.tl3 .mk.em.lo { top: 17px; }
+/* objectives: the row's side shows in its tint as well as its label */
+.tl3 .lane.obj2 { background: linear-gradient(rgba(115,147,230,.06) 50%, rgba(215,103,122,.06) 50%); }
+.tl3 .mk.obj { line-height: 0; }
+.tl3 .mk.obj.ours { top: 1px; } .tl3 .mk.obj.theirs { top: 17px; } .tl3 .mk.obj.unk { top: 9px; }
+.tl3 .mk.obj.bld.ours { top: 2px; } .tl3 .mk.obj.bld.theirs { top: 18px; }
+.tl3 .mk.obj .n { position: absolute; left: calc(100% + 2px); top: 50%; transform: translateY(-50%); font: 600 12px/1 var(--mono); color: var(--tx); }
+.tl3 .mk.em:hover, .tl3 .mk.obj:hover { transform: translateX(-50%) scale(1.2); }
+/* notes: the marker sits on its time, its text runs right while there is room */
+.tl3 .lane.notes3 .mk.nt { top: 0; height: 21px; display: flex; align-items: center; gap: 5px; transform: translateX(-6px); line-height: 1; padding-right: 2px; }
+.tl3 .lane.notes3 .mk.nt:hover { transform: translateX(-6px); }
+.tl3 .mk.nt svg { flex: none; }
+.tl3 .mk.nt .tx { font-size: 13px; color: var(--tx2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl3 .mk.nt.f3 .tx { color: #c9a867; }
+.tl3 .mk.nt:hover .tx { color: var(--tx); }
+/* gold: label column = what is measured, the switch, the value at the playhead / pointer */
+.tl3 .curve-label.g3 { padding: 6px 10px 0 2px; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; border-right: 1px solid var(--line); overflow: hidden; }
+.g3 .ginfo { font-style: normal; color: var(--tx3); cursor: help; letter-spacing: 0; margin-left: 2px; }
+.g3 .ginfo:hover { color: var(--tx); }
+.g3 .lbl { font: 600 13px/1.1 var(--cond); letter-spacing: .06em; text-transform: uppercase; color: var(--tx2); }
+.g3 .gsw { display: flex; border: 1px solid #363049; border-radius: 3px; overflow: hidden; }
+.g3 .gsw button { height: 20px; padding: 0 8px; font: 600 12px/18px var(--cond); color: var(--tx2); background: #1A1624; }
+.g3 .gsw button + button { border-left: 1px solid #363049; }
+.g3 .gsw button.on { background: var(--p-mid); color: #fff; }
+.g3 .gsw button:not(.on):hover { color: var(--tx); background: #231d31; }
+.g3 .gval { font: 600 18px/1.05 var(--mono); letter-spacing: -.01em; margin-top: 1px; }
+.g3 .gval.neu { color: var(--tx2); }
+.g3 .gsub { font-size: 12px; color: var(--tx3); line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 92px; }
+.tl3 .curve { overflow: hidden; }
+.gax { position: absolute; left: 6px; font: 500 12px/12px var(--mono); pointer-events: none; text-shadow: 0 0 3px var(--well), 0 0 3px var(--well), 0 0 2px var(--well); white-space: nowrap; }
+.gax.good { color: #6fd3a2; } .gax.bad { color: #ef8394; }
+.gax.num, .gax.zero { left: auto; right: 6px; }
+.gax.zero { color: var(--tx2); font-family: var(--cond); }
+.gax.side { font: 600 12px/12px var(--cond); letter-spacing: .05em; text-transform: uppercase; }
+.gdot { position: absolute; left: -4px; top: -4px; width: 8px; height: 8px; border-radius: 50%; background: var(--tx2); box-shadow: 0 0 0 2px var(--well); pointer-events: none; will-change: transform; z-index: 3; }
+.gdot.good { background: var(--good); } .gdot.bad { background: var(--bad); }
+.gtag { display: none; position: absolute; left: 0; top: 0; pointer-events: none; z-index: 4; will-change: transform; }
+.gtag.on { display: block; margin: -24px 0 0 8px; padding: 0 6px; font: 600 13px/18px var(--mono); background: #17131F; border: 1px solid var(--line2); border-radius: 2px; white-space: nowrap; }
+.gtag.on.dn { margin-top: 6px; }
+.gtag.on.l { translate: -100% 0; margin-left: -8px; }
+
 /* ---------- right column ---------- */
 .side { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
 .game-head { padding: 12px 16px 12px; border-bottom: 1px solid var(--line); }
@@ -920,6 +983,39 @@ button:focus-visible, .seek:focus-visible, .lr:focus-visible, .tab:focus-visible
 .lv-filter .lnk { margin-left: 4px; }
 .nost-msg:empty { visibility: hidden; }
 
+/* --- Queue / mode tabs (wave 3, W4; Jason: "ARAM mixed in with flex mixed in with solo queue"). dpm.lol's All / Solo /
+   Flex / Aram switch and tracker.gg's queue bar drive everything under them; Warcraft Recorder puts a count on each type;
+   lichess greys a mode with no games instead of hiding it. Raised, bordered segments like the app's other controls. --- */
+.lv-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; padding: 12px 0 2px; }
+.lv-bar .lv-filter { flex-basis: auto; margin-left: auto; order: 0; }
+.lv-modes { display: inline-flex; flex-wrap: wrap; row-gap: 6px; }
+.mtab { display: inline-flex; align-items: center; gap: 9px; height: 34px; padding: 0 14px; margin-left: -1px; font-size: 14px; font-weight: 600; color: var(--tx2);
+  background: #14111C; border: 1px solid #2c2640; box-shadow: inset 0 1px 0 rgba(255,255,255,.05), 0 1px 0 rgba(0,0,0,.5); white-space: nowrap; }
+.mtab:first-child { margin-left: 0; border-radius: 3px 0 0 3px; }
+.mtab:last-child { border-radius: 0 3px 3px 0; }
+.mtab .n { font: 500 12px var(--mono); color: var(--tx3); min-width: 1ch; }
+.mtab:hover:not(:disabled) { background: #1c1828; color: var(--tx); }
+.mtab.on { position: relative; z-index: 1; color: #fff; background: #2B2150; border-color: var(--p); box-shadow: inset 0 1px 0 rgba(255,255,255,.10); }
+.mtab.on .n { color: var(--p-lt); }
+.mtab:disabled { cursor: default; opacity: .5; }
+.mtab:focus-visible { outline: 2px solid var(--p-lt); outline-offset: -2px; z-index: 2; }
+.lv-head .sub b { color: var(--tx); font-weight: 600; }
+.lr .res + div .q { color: var(--tx); font-weight: 500; }
+/* the review rail's game rows: a long queue name ("ARAM Mayhem") ends in … instead of pushing the length off the rail */
+.gr > div:nth-child(2) { min-width: 0; }
+.gr .sub { overflow: hidden; text-overflow: ellipsis; }
+/* the library's selected game: its eyebrow (result · queue · length · kept) wraps instead of pushing the K/D/A off the panel */
+.selg > div:nth-child(2) { min-width: 0; flex: 1 1 auto; }
+.selg .eyebrow { flex-wrap: wrap; row-gap: 3px; white-space: normal; }
+.selg .eyebrow > * { white-space: nowrap; }
+@media (max-width: 1700px) {
+  /* laptop widths: the count note goes under the numbers so they stay beside the title; the result column fits "Ranked Flex · 21:14" */
+  .lv-stats { flex-wrap: wrap; row-gap: 2px; max-width: 460px; }
+  .lv-stats .lv-stat-note { flex-basis: 100%; white-space: normal; padding-bottom: 0; }
+  .libview .lv-cols, .libview .lr { grid-template-columns: 96px 150px 118px 106px 68px 62px minmax(0, 1fr); }
+  .mtab { padding: 0 11px; gap: 7px; }
+}
+
 /* ================= FIX WAVE 4 (2026-12-01): tester round 3 (click3, use3, look3) ================= */
 /* 1. caption buttons sit above the resize strips; e/w strips 3 px; scroll panes keep their scrollbar clear of the strip */
 .tb-win { position: relative; z-index: 101; }
@@ -1021,8 +1117,48 @@ button, .lr, .rail-list > *, .segb, .fchip, .qb, .sv-tab, .tbtn, .btn, .stb, .sw
 .sv-pane .sf-list, .sv-pane .sp-head { animation: rr-view .14s ease-out; }
 .toast { transition: opacity .18s ease, transform .18s cubic-bezier(.2,.8,.2,1); }
 img { transition: opacity .22s ease; }
-img:not(.ld) { opacity: 0; }
+img:not(.ld):not([data-c]) { opacity: 0; }
+img[data-c] { transition: none; }
 .gmodal { animation: rr-fade .14s ease-out; } .gmodal .gbox { animation: rr-pop .16s ease-out; }
 @keyframes rr-fade { from { opacity: 0; } }
 @keyframes rr-pop { from { opacity: 0; transform: scale(.97); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ================= FEEL PASS 2 (2026-12-01, audit feel4) ================= */
+/* rebuilt controls: no replayed hover flash (calm() in app.js) */
+.calm, .calm * { transition: none !important; }
+/* pressed state everywhere (Warcraft Recorder has one per control; we had none) */
+button:active:not(:disabled), .lr:active, .segb:active, .fchip:active, .qb:active { filter: brightness(.88); }
+.btn:active:not(:disabled), .tbtn:active, .stb:active { transform: translateY(1px); }
+/* view switches: opacity only (a 4 px slide made text settle); the player and rail don't animate at all: the old view
+   vanishing while the player faded from 0 dipped to black (feel4 #6) */
+@keyframes rr-view { from { opacity: 0; } to { opacity: 1; } }
+.app.is-review .player, .app.is-review .rail { animation: none; }
+/* the video fades in on its first decoded frame */
+#video { transition: opacity .2s ease; }
+#video:not(.vready) { opacity: 0; }
+/* settings: only a section change animates; toggles, segments and boxes change in place (feel4 #1) */
+.sv-pane .sf-list, .sv-pane .sp-head { animation: none; }
+.sv-pane.enter .sf-list, .sv-pane.enter .sp-head, .sf.enter { animation: rr-view .14s ease-out; }
+.sw { position: relative; width: 78px; min-width: 78px; padding: 0 0 0 32px; justify-content: flex-start; }
+.sw i { position: absolute; left: 4px; top: 4px; transform: translateX(0); }
+.sw.on { flex-direction: row; padding: 0 0 0 14px; }
+.sw.on i { transform: translateX(48px); }
+.sw { transition: background-color .16s ease, border-color .16s ease, color .16s ease, padding .16s ease; }
+.qb .box { transition: background-color .14s ease, border-color .14s ease; }
+/* right panel: tab body takes the space, notes keep a fixed height, so switching tabs never moves the notes (feel4 #2) */
+.tab-body { flex: 1 1 0; }
+.side .notes { flex: 0 0 clamp(150px, 27vh, 280px); min-height: 0; max-height: none; }
+.tab-body.enter > * { animation: rr-view .14s ease-out; }
+/* library side: buttons first; the glance reserves room while match data loads (feel4 #3) */
+.ls-glance .selbtns { margin-top: 2px; }
+/* game list rail: in review it is always the 64 px column; expanded, it floats over the player (feel4 #4) */
+.app.is-review { --railw: 64px; }
+.app.is-review:not(.rail-min) .rail { position: relative; z-index: 40; width: 252px; box-shadow: 10px 0 30px rgba(0,0,0,.55); animation: rr-rail .16s ease-out; }
+@keyframes rr-rail { from { width: 64px; opacity: .6; } }
+/* audio readout: it has its own slot, so toggling a track never moves the buttons (feel4 #8) */
+.audio .aread { order: 0; flex: 0 0 auto; }
+/* note row actions: reserved space, fade in on hover instead of display:none -> flex reflowing the text (feel4 #9) */
+.nact { display: inline-flex; opacity: 0; pointer-events: none; transition: opacity .12s ease; }
+.nrow:hover .nact, .nrow:focus-within .nact { opacity: 1; pointer-events: auto; }
+table.lead td.k { width: 64px; }

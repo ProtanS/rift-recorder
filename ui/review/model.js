@@ -7,7 +7,7 @@
 
   /* ---------- queues ---------- */
   const QUEUES = {
-    420: ["Ranked Solo/Duo", "Ranked"], 440: ["Ranked Flex", "Flex"], 400: ["Normal Draft", "Normal"], 430: ["Normal Blind", "Normal"],
+    420: ["Ranked Solo/Duo", "Ranked Solo"], 440: ["Ranked Flex", "Ranked Flex"], 400: ["Normal Draft", "Normal"], 430: ["Normal Blind", "Normal"],
     490: ["Quickplay", "Quickplay"], 480: ["Swiftplay", "Swiftplay"], 450: ["ARAM", "ARAM"], 1700: ["Arena", "Arena"], 1710: ["Arena", "Arena"], 2400: ["ARAM Mayhem", "ARAM Mayhem"],
     1900: ["URF", "URF"], 900: ["ARURF", "ARURF"], 1020: ["One for All", "OFA"], 3140: ["Practice Tool", "Practice"], 0: ["Custom", "Custom"],
     830: ["Co-op vs AI", "Co-op"], 840: ["Co-op vs AI", "Co-op"], 850: ["Co-op vs AI", "Co-op"], 870: ["Co-op vs AI", "Co-op"],
@@ -17,6 +17,31 @@
   const RIFT_QUEUES = new Set([420, 440, 400, 430, 480, 490]);
   const countsForStats = row => !!(row && row.kda && RIFT_QUEUES.has(row.queueId));
   const queueName = (q, short) => (QUEUES[q] || ["Queue " + q, "Queue " + q])[short ? 1 : 0];
+
+  /* ---------- modes: the library's queue tabs (wave 3, Jason 2026-12-03: "ARAM mixed in with flex mixed in with solo
+     queue ... look at some websites"). dpm.lol / tracker.gg / u.gg split Solo, Flex, ARAM, Arena and the rest; a game
+     whose queue nobody knows (no cached match, no queue in its sidecar) gets its own bucket, never a ranked one. ---------- */
+  const MODES = [
+    { key: "all", tab: "All" },
+    { key: "solo", tab: "Ranked Solo/Duo", core: true },
+    { key: "flex", tab: "Ranked Flex", core: true },
+    { key: "aram", tab: "ARAM", core: true },
+    { key: "normal", tab: "Normal" },                 // draft, blind, quickplay, swiftplay
+    { key: "arena", tab: "Arena" },
+    { key: "other", tab: "Other modes" },             // URF, One for All, co-op vs AI, clash, rotating modes
+    { key: "practice", tab: "Practice & custom" },
+    { key: "unknown", tab: "Unknown queue" },
+  ];
+  const MODE_OF_QUEUE = { 420: "solo", 440: "flex", 400: "normal", 430: "normal", 480: "normal", 490: "normal",
+    450: "aram", 2400: "aram", 100: "aram", 720: "aram", 1700: "arena", 1710: "arena", 3140: "practice", 0: "practice" };
+  // demo rows carry only the short queue name
+  const MODE_OF_SHORT = { "Ranked": "solo", "Ranked Solo": "solo", "Flex": "flex", "Ranked Flex": "flex", "Normal": "normal", "Quickplay": "normal",
+    "Swiftplay": "normal", "ARAM": "aram", "ARAM Mayhem": "aram", "Arena": "arena", "Practice": "practice", "Custom": "practice" };
+  function modeOf(row) {
+    const q = row ? row.queueId : null;
+    if (q != null && q !== "" && isFinite(q)) return MODE_OF_QUEUE[+q] || "other";
+    return (row && MODE_OF_SHORT[row.queue]) || "unknown";
+  }
 
   /* ---------- small helpers ---------- */
   const r1 = x => Math.round(x * 10) / 10;
@@ -92,7 +117,9 @@
 
   /* ---------- the video offset rule (API.md) ---------- */
   function videoOffset(sc) {
-    if (!sc || sc.loading_trimmed) return 0;
+    if (!sc) return 0;
+    if (sc.cut_s != null && sc.offset_s != null) return +(sc.offset_s - sc.cut_s).toFixed(2);  // rift-recorder: 0:00 lies offset_s - cut_s into the file (may be < 0)
+    if (sc.loading_trimmed) return 0;
     const m = (sc.marks || []).find(x => x && x.t != null && x.game_s != null);
     return m ? +(m.t - m.game_s).toFixed(2) : 0;
   }
@@ -114,10 +141,13 @@
     const date = m && m.gameCreation ? localDate(m.gameCreation) : recorded || fn.date || (e.modified ? localDate(Date.parse(e.modified)) : "1970-01-01 00:00");
     // the recording's own length (sidecar) beats the match's gameDuration: a Practice Tool clip is not the 20 min the match data says
     const scLen = sc && +sc.duration_s > 0 ? Math.max(1, Math.round(+sc.duration_s - videoOffset(sc))) : 0;
+    const scQ = sc && sc.queue != null && sc.queue !== "" && isFinite(sc.queue) ? +sc.queue : null;
     const row = {
       id: e.id, matchId: e.matchId || (sc && sc.match_id) || fn.matchId, path: e.path, folder: e.folder, kept: !!e.kept,
       hasStats: !!m, champion: champName, championIcon: cid ? d.champIcon(cid) : "", poster: cid ? d.champSplash(cid) : "",
-      opponent: null, opponentIcon: "", result: null, queueId: m ? m.queueId : null, queue: m ? queueName(m.queueId, true) : (/unranked/i.test(e.folder || "") ? "Unranked" : ""),
+      // the queue: the cached match's, else the one the recorder wrote into the sidecar (new files since wave 3), else unknown
+      opponent: null, opponentIcon: "", result: null, queueId: m ? m.queueId : scQ,
+      queue: m ? queueName(m.queueId, true) : scQ != null ? queueName(scQ, true) : (/unranked/i.test(e.folder || "") ? "Unranked" : ""),
       date, durationS: scLen ? scLen : m ? m.gameDuration : null, kda: null, csPerMin: null,
       marks: ((sc && sc.marks) || []).length, notes: null, sidecar: sc,
     };
@@ -282,6 +312,6 @@
       result: g.result, queueId: g.queueId, queue: g.queueShort, date: g.date, durationS: g.durationS, kda: g.glance.kda.slice(), csPerMin: g.glance.csPerMin });
   }
 
-  const API = { dd, makeDD, buildGame, libRow, rowFromGame, videoOffset, parseName, queueName, localDate, countsForStats, RIFT_QUEUES };
+  const API = { dd, makeDD, buildGame, libRow, rowFromGame, videoOffset, parseName, queueName, localDate, countsForStats, RIFT_QUEUES, MODES, modeOf };
   if (typeof module === "object" && module.exports) module.exports = API; else root.RiftModel = API;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -28,3 +28,7 @@ features = [
 [[example]]
 name = "audio-probe"
 path = "examples/audio-probe.rs"
+
+[[example]]
+name = "audio-sessions"
+path = "examples/audio-sessions.rs"

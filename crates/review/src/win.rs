@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::platform::windows::WindowBuilderExtWindows;
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM};
+use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -21,6 +22,8 @@ pub const REVIEW_PORT: u16 = 47830;
 
 enum UserEvent {
     Action(String),
+    /// WebView2 finished loading the page (NavigationCompleted)
+    Loaded,
 }
 
 /// "resize-ne" -> the tao direction.
@@ -88,13 +91,40 @@ fn kill_on_close_job() {
     }
 }
 
+/// Work area of the monitor nearest to the saved position.
+fn work_area(x: i32, y: i32) -> Option<(i32, i32, u32, u32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    unsafe {
+        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(m, &mut mi).as_bool() {
+            return None;
+        }
+        let r = mi.rcWork;
+        Some((r.left, r.top, (r.right - r.left) as u32, (r.bottom - r.top) as u32))
+    }
+}
+
 fn save_window(w: &Window, normal: &Option<WindowState>, path: &std::path::Path) {
     let maximized = w.is_maximized();
     let cur = || {
         let (p, s) = (w.outer_position().unwrap_or(PhysicalPosition::new(0, 0)), w.inner_size());
         WindowState { x: p.x, y: p.y, w: s.width, h: s.height, maximized }
     };
-    let mut st = normal.unwrap_or_else(cur);
+    // the restored rect from the OS itself (rcNormalPosition), whatever the resize events said
+    let placed = || {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe { GetWindowPlacement(HWND(w.hwnd() as *mut _), &mut wp).ok()? };
+        let r = wp.rcNormalPosition;
+        // rcNormalPosition is the OUTER rect (incl. the invisible resize borders) but the window is built from w/h as its
+        // INNER size, so take the frame off; else the saved size grows by the frame (16x9 px) every session (2026-12-03 check).
+        let (o, i) = (w.outer_size(), w.inner_size());
+        let (fw, fh) = (o.width.saturating_sub(i.width), o.height.saturating_sub(i.height));
+        let st = WindowState { x: r.left, y: r.top, w: ((r.right - r.left).max(0) as u32).saturating_sub(fw), h: ((r.bottom - r.top).max(0) as u32).saturating_sub(fh), maximized };
+        WindowState::parse(&st.to_text())
+    };
+    let mut st = placed().or(*normal).unwrap_or_else(cur);
     st.maximized = maximized;
     let _ = util::write_atomic(path, st.to_text().as_bytes());
 }
@@ -139,7 +169,7 @@ pub fn run() {
         .expect("bind 127.0.0.1");
     let port = listener.local_addr().expect("addr").port();
     let url = format!("http://127.0.0.1:{port}/{token}/review/index.html");
-    app.log(&format!("start pid {} v{}", std::process::id(), env!("CARGO_PKG_VERSION")));
+    app.log(&rift_review::util::start_line(env!("CARGO_PKG_VERSION"), std::process::id(), rift_review::util::local_utc_offset_minutes()));
     app.log(&format!("ffmpeg {} ffprobe {}", ff.ffmpeg.display(), ff.ffprobe.display()));
     app.log(&format!("listening http://127.0.0.1:{port}/<token>/ (token not logged)"));
     {
@@ -148,6 +178,8 @@ pub fn run() {
     }
 
     let saved = std::fs::read_to_string(state.join("window.json")).ok().and_then(|t| WindowState::parse(&t));
+    // a "normal" rect as big as the work area is a maximised size that got saved as normal: use 80 % centred instead
+    let saved = saved.map(|s| work_area(s.x, s.y).map_or(s, |wa| s.clamp_to_work(wa)));
     // window + taskbar icon: the diamond with a red star (assets/icons/app.svg, 64x64 RGBA; 2026-12-01)
     let icon = || Icon::from_rgba(include_bytes!("../../../assets/icons/app-64.rgba").to_vec(), 64, 64).ok();
     let mut wb = WindowBuilder::new()
@@ -164,8 +196,21 @@ pub fn run() {
         None => wb.with_inner_size(LogicalSize::new(DEFAULT_W as f64, DEFAULT_H as f64)),
     };
     let window = wb.build(&event_loop).expect("window");
+    // tao registers its window class with a NULL background brush, so the first frame after set_visible shows whatever
+    // DWM has (the grey veil seen 2026-12-03). A dark class brush (the page's --well #07060B) makes it near-black instead.
+    unsafe {
+        let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x000B_0607)); // 0x00BBGGRR
+        SetClassLongPtrW(HWND(window.hwnd() as *mut _), GCLP_HBRBACKGROUND, brush.0 as isize);
+    }
+    let load_proxy = event_loop.create_proxy();
     let mut ctx = WebContext::new(Some(state.join("webview2")));
-    let webview = WebViewBuilder::new_with_web_context(&mut ctx).with_url(&url).with_background_color((7, 6, 11, 255)).build(&window);
+    let webview = WebViewBuilder::new_with_web_context(&mut ctx).with_url(&url).with_background_color((7, 6, 11, 255))
+        .with_on_page_load_handler(move |ev, _| {
+            if matches!(ev, wry::PageLoadEvent::Finished) {
+                let _ = load_proxy.send_event(UserEvent::Loaded);
+            }
+        })
+        .build(&window);
     let _webview = match webview {
         Ok(w) => w,
         Err(e) => {
@@ -176,11 +221,14 @@ pub fn run() {
 
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(3));
-        let _ = reveal_proxy.send_event(UserEvent::Action("show".into()));
+        let _ = reveal_proxy.send_event(UserEvent::Action("show-now".into()));
     });
     let win_json = state.join("window.json");
-    let mut normal = saved.filter(|s| !s.maximized);
+    let mut normal = saved.map(|s| WindowState { maximized: false, ..s });
     let _keep_mutex = mutex;
+    // "show" (from the page, after its first frames) only counts once WebView2 reported NavigationCompleted;
+    // "show-now" is the 3 s fallback that can never leave the window invisible.
+    let (mut loaded, mut want_show) = (false, false);
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
@@ -192,12 +240,20 @@ pub fn run() {
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 save_window(&window, &normal, &win_json);
-                app.log("closing");
+                app.log("closing (window closed)");
                 *flow = ControlFlow::Exit;
             }
+            Event::UserEvent(UserEvent::Loaded) => {
+                loaded = true;
+                if want_show && !window.is_visible() {
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+            }
             Event::UserEvent(UserEvent::Action(a)) => match a.as_str() {
-                "show" => {
-                    if !window.is_visible() {
+                "show" | "show-now" => {
+                    want_show = true;
+                    if (loaded || a == "show-now") && !window.is_visible() {
                         window.set_visible(true);
                         window.set_focus();
                     }
@@ -217,7 +273,7 @@ pub fn run() {
                 "unfullscreen" => window.set_fullscreen(None),
                 "close" => {
                     save_window(&window, &normal, &win_json);
-                    app.log("closing");
+                    app.log("closing (page close button, /api/window/close)");
                     *flow = ControlFlow::Exit;
                 }
                 other => {

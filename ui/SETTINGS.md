@@ -28,11 +28,14 @@ video (NVENC H.264, applies from the next game):
 - `maxMbps`: 12 → 4..60
 - `fps`: 60 → 30 | 60
 - `keyframeSeconds`: 1 → 1..4
+- `captureCursor`: true (draw the mouse cursor into the recording)
 audio (WASAPI process loopback):
 - `spotifyExe`: "Spotify.exe", `discordExe`: "Discord.exe" (process names for tracks 3 and 4)
 - `micInMix`: true
 integrations:
 All off by default: a first run talks to nothing outside the PC.
+Not in the review window's Settings panel (removed 2026-12-06: one person's setup); set by hand in the file. The panel
+PUTs the whole file it read, so these keys survive its saves.
 - `alertCommand`: "" → a command line (program + arguments, double quotes group). Run once per alert with one JSON line
   on stdin: `{"event":"set","key":"rift-recorder:<key>","text":"rift-recorder: ..."}` or `{"event":"clear","key":...}`;
   exit code 0 = delivered. The same key at most every 6 h. Empty = no alerts. Test: `rift-recorder alert-test`.

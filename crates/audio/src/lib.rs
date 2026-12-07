@@ -21,6 +21,12 @@ pub use engine::AudioCapture;
 pub use timeline::TimelineStats;
 
 pub const SAMPLE_RATE: u32 = 48_000;
+/// The League voice chat source: its name is the track label (the muxer capitalises the first letter; the tree also holds
+/// the League client, so "Voice + client"), the exe that plays
+/// it (vivoxsdk.dll is loaded by RiotClientServices.exe), and its track number.
+pub const VOICE_NAME: &str = "Voice + client";
+pub const VOICE_EXE: &str = "RiotClientServices.exe";
+pub const VOICE_TRACK: u8 = 5;
 pub const CHANNELS: u16 = 2;
 /// Samples per AAC frame.
 pub const AAC_FRAME: i64 = 1024;
@@ -56,7 +62,10 @@ pub enum SourceKind {
     /// Process loopback of an app (process tree). The app is found by exe name (audio sessions on every active
     /// render device, every ~5 s); `window_class` adds a 1 s FindWindowW check (League: RiotWindowClass);
     /// `window_scan` adds a top-level window enumeration (finds an app with no audio session yet, e.g. Discord).
-    App { exe: String, window_class: Option<String>, window_scan: bool },
+    /// `process_scan` adds a lookup of any running process of that exe (Toolhelp snapshot, already taken every ~5 s while
+    /// a slot is unattached): for an app that has neither a window nor a session until it makes a sound (the Riot Client,
+    /// which plays League voice chat).
+    App { exe: String, window_class: Option<String>, window_scan: bool, process_scan: bool },
     /// The default capture endpoint (eCapture, eConsole).
     Mic,
     /// Process loopback of this very process (debug, for the probe's tone).
@@ -80,7 +89,7 @@ pub struct AudioConfig {
 }
 
 impl AudioConfig {
-    /// Tracks: 1 Mix (game + Spotify + Discord + mic), 2 Game, 3 Spotify, 4 Discord.
+    /// Tracks: 1 Mix (game + Spotify + Discord + mic), 2 Game, 3 Spotify, 4 Discord, 5 League voice.
     pub fn standard(start_qpc: u64) -> Self {
         Self::standard_with(start_qpc, "Spotify.exe", "Discord.exe", true)
     }
@@ -89,7 +98,7 @@ impl AudioConfig {
     pub fn standard_with(start_qpc: u64, spotify_exe: &str, discord_exe: &str, mic_in_mix: bool) -> Self {
         let app = |name: &str, exe: &str, track: u8, class: Option<&str>, scan: bool| SourceConfig {
             name: name.into(),
-            kind: SourceKind::App { exe: exe.into(), window_class: class.map(|c| c.into()), window_scan: scan },
+            kind: SourceKind::App { exe: exe.into(), window_class: class.map(|c| c.into()), window_scan: scan, process_scan: false },
             track: Some(track),
             in_mix: true,
         };
@@ -100,6 +109,16 @@ impl AudioConfig {
                 app("spotify", spotify_exe, 3, None, true),
                 app("discord", discord_exe, 4, None, true),
                 SourceConfig { name: "mic".into(), kind: SourceKind::Mic, track: None, in_mix: mic_in_mix },
+                // League voice chat (party + team voice) is played by the Riot Client's Vivox engine, not the game:
+                // docs rift-recorder.html#voice. Found by process name (it has no window and no session before voice starts).
+                SourceConfig {
+                    name: VOICE_NAME.into(),
+                    kind: SourceKind::App { exe: VOICE_EXE.into(), window_class: None, window_scan: false, process_scan: true },
+                    track: Some(VOICE_TRACK),
+                    // its own track only: a process-tree loopback of the Riot Client carried the game only intermittently in the
+                    // first real game (2026-12-03), so it stays out of the Mix until a voice test shows what it holds
+                    in_mix: false,
+                },
             ],
         }
     }
@@ -168,5 +187,13 @@ mod settings_tests {
         assert!(matches!(&c.sources[1].kind, SourceKind::App { exe, .. } if exe == "Spotify.exe"));
         assert!(matches!(&c.sources[2].kind, SourceKind::App { exe, .. } if exe == "Vesktop.exe"));
         assert!(!c.sources[3].in_mix && d.sources[3].in_mix);
+        // League voice: own track 5, NOT in the Mix, found by process name
+        let v = &d.sources[4];
+        assert_eq!((v.name.as_str(), v.track, v.in_mix), ("Voice + client", Some(5), false));
+        assert!(matches!(&v.kind, SourceKind::App { exe, window_class: None, process_scan: true, .. } if exe == "RiotClientServices.exe"));
+        // every track number is used once, and track 1 (the mix) is not one of them
+        let mut t: Vec<u8> = d.sources.iter().filter_map(|s| s.track).collect();
+        t.sort_unstable();
+        assert_eq!(t, vec![2, 3, 4, 5]);
     }
 }

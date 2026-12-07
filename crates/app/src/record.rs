@@ -18,6 +18,8 @@ pub struct Opts {
     pub seconds: f64,
     pub out: String,
     pub audio: bool,
+    /// `--no-cursor`: leave the mouse cursor out (a game takes `video.captureCursor` from the settings)
+    pub no_cursor: bool,
 }
 
 const FPS: i64 = 60; // the `record` command; sessions take video.fps from the settings
@@ -30,8 +32,27 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[(((v.len() - 1) as f64) * p).round() as usize]
 }
 
+/// CPU seconds this recording used: the process total now minus the total at its start (never negative).
+fn cpu_session_s(now: f64, at_start: f64) -> f64 {
+    (now - at_start).max(0.0)
+}
+
 fn jpath(p: &std::path::Path) -> String {
     p.display().to_string().replace('\\', "\\\\")
+}
+
+/// A string as a JSON string body (no quotes): backslash, quote and control characters escaped.
+fn jstr(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '"' => o.push_str("\\\""),
+            c if (c as u32) < 0x20 => o.push(' '),
+            c => o.push(c),
+        }
+    }
+    o
 }
 
 /// Muxes audio at once and holds video back until every audio track has reached that video time, so each fragment
@@ -77,11 +98,13 @@ pub struct SessionOpts {
     pub secs_csv: Option<PathBuf>,
     /// the settings in force for this game (video, audio); None = the built-in defaults (the `record` command)
     pub live: Option<Arc<crate::live::Applied>>,
+    /// draw the mouse cursor (from `video.captureCursor`; read once at recording start)
+    pub cursor: bool,
 }
 
 /// The one place capture is opened (an experiment on WGC frame pacing may change the route here).
-fn open_capture(dev: &windows::Win32::Graphics::Direct3D11::ID3D11Device, dctx: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext, hwnd: windows::Win32::Foundation::HWND) -> Result<Capture, String> {
-    Capture::start(dev, dctx, hwnd)
+fn open_capture(dev: &windows::Win32::Graphics::Direct3D11::ID3D11Device, dctx: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext, hwnd: windows::Win32::Foundation::HWND, cursor: bool) -> Result<Capture, String> {
+    Capture::start_with(dev, dctx, hwnd, cursor)
 }
 
 struct Ctl {
@@ -144,7 +167,7 @@ pub fn run(o: Opts) -> Result<(), String> {
         ready: None,
         ready_sent: AtomicBool::new(false),
     };
-    let so = SessionOpts { class, part: PathBuf::from(format!("{}.part", o.out)), audio: o.audio, self_loopback: o.testsrc, secs_csv: None, live: None };
+    let so = SessionOpts { class, part: PathBuf::from(format!("{}.part", o.out)), audio: o.audio, self_loopback: o.testsrc, secs_csv: None, live: None, cursor: !o.no_cursor };
     session(&so, &ctl, &o.out).map(|_| ())
 }
 
@@ -229,7 +252,7 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let class = so.class.clone();
     let fps: i64 = so.live.as_ref().map_or(FPS, |a| a.fps());
     let frame_ticks: i64 = 90_000 / fps; // 90 kHz ticks per frame
-    let o = Opts { class: class.clone(), testsrc: so.self_loopback, seconds: 0.0, out: out.to_string(), audio: so.audio };
+    let o = Opts { class: class.clone(), testsrc: so.self_loopback, seconds: 0.0, out: out.to_string(), audio: so.audio, no_cursor: !so.cursor };
     let hwnd = find_window_by_class(&class).ok_or_else(|| format!("window class {class}: NOT FOUND"))?;
     // a minimised window is 0x0 or tiny: wait (bounded) for a real size instead of starting NVENC at 2x2
     let t_size = Instant::now();
@@ -253,7 +276,7 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     ctl.note("step: create_device".into());
     let (dev, dctx) = create_device()?;
     ctl.note("step: open_capture".into());
-    let cap = open_capture(&dev, &dctx, hwnd)?;
+    let cap = open_capture(&dev, &dctx, hwnd, so.cursor)?;
     ctl.note(format!("capturing class {class}: encoder size {}x{}", cap.width, cap.height));
     // bounded wait for the first frame so tick 0 is real content
     let t_wait = Instant::now();
@@ -284,11 +307,27 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let first_frame_qpc = cap.shared.qpc.load(Ordering::Relaxed);
     ctl.note("step: audio start".into());
     let audio_t = Instant::now();
+    let mut wanted: Vec<(String, String)> = Vec::new(); // (source name, exe it looks for) for the never-attached lines
+    let mut audio_watch = crate::diag::AudioWatch::default();
     let audio = if o.audio {
         let mut ac = so.live.as_ref().map_or_else(|| AudioConfig::standard(t0 as u64), |a| a.audio(t0 as u64));
         if o.testsrc {
-            ac.sources.push(SourceConfig { name: "self".into(), kind: SourceKind::SelfLoopback, track: Some(5), in_mix: true });
+            ac.sources.push(SourceConfig { name: "self".into(), kind: SourceKind::SelfLoopback, track: Some(6), in_mix: true });
         }
+        wanted = ac
+            .sources
+            .iter()
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    match &c.kind {
+                        SourceKind::App { exe, process_scan: true, .. } => format!("no {exe} process"),
+                        SourceKind::App { exe, .. } => format!("no audio session from {exe}"),
+                        _ => String::new(),
+                    },
+                )
+            })
+            .collect();
         Some(AudioCapture::start(ac)?)
     } else {
         None
@@ -357,12 +396,16 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let (mut sec_repeats, mut sec_bytes, mut sec_seq0) = (0u64, 0u64, last_seq);
     let (mut sec_ms, mut all_ms) = (Vec::<f64>::new(), Vec::<f64>::new());
     let wall = Instant::now();
+    let cpu0 = proc_stats().0; // the process has a life before this recording: report only this session's CPU
     let (mut cpu_prev, mut wall_prev) = (proc_stats().0, Instant::now());
     let mut late_ticks = 0u64;
     let mut sysrel: Vec<(i64, i64)> = Vec::new(); // per tick: SystemRelativeTime of the newest captured frame, ms from tick 0
     let mut peak_ws = 0u64;
     let (mut i, mut secs_done, mut dropped_ticks, mut skips) = (0i64, 0i64, 0u64, 0u64);
     let (mut sec_late, mut sec_dropped, mut sec_ticks) = (0u64, 0u64, 0u64);
+    let mut rate_hist: Vec<f64> = Vec::new(); // frames captured in each recording second (for the step detector)
+    let mut last_step: Option<(usize, f64)> = None;
+    let mut hist_secs = 0i64; // recording seconds already in rate_hist
     let mut secs_csv = so.secs_csv.as_ref().and_then(|p| {
         use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(p).ok()?);
@@ -420,7 +463,7 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
             let (cpu_now, ws_now) = proc_stats();
             if ctl.verbose || secs_done % 30 == 0 {
             ctl.say(format!(
-                "{{\"t\":{},\"captured\":{},\"encoded\":{fps},\"repeats\":{sec_repeats},\"bytes\":{sec_bytes},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"cpu_pct_of_one_core\":{:.1},\"ws_mb\":{:.1}}}",
+                "{{\"t\":{},\"captured_last_s\":{},\"repeats_last_s\":{sec_repeats},\"bytes_last_s\":{sec_bytes},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"cpu_pct_of_one_core\":{:.1},\"ws_mb\":{:.1}}}",
                 secs_done,
                 seq - sec_seq0,
                 pct(&mut sec_ms, 0.5),
@@ -428,6 +471,25 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
                 (cpu_now - cpu_prev) / wall_prev.elapsed().as_secs_f64() * 100.0,
                 ws_now as f64 / 1048576.0
             ));
+            }
+            // a step in the capture rate (the real game: 140 -> 112 frames/s at 7:07, no line said so)
+            // after a pacing skip one pass covers several seconds: one entry per second covered, at the mean rate
+            let covered = (secs_done - hist_secs).max(1);
+            hist_secs = secs_done;
+            for _ in 0..covered {
+                rate_hist.push((seq - sec_seq0) as f64 / covered as f64);
+            }
+            if let Some((old, new)) = crate::diag::rate_step(&rate_hist, last_step) {
+                last_step = Some((rate_hist.len(), new));
+                ctl.note(format!("capture rate stepped from {old:.0} to {new:.0} frames/s ({:+.0} %) at recording t={secs_done} s (mean of the last 20 s against the normal level: the median of the recording so far)", (new - old) / old * 100.0));
+            }
+            // audio sources: one line per attach / distinct attach error (polled every 2 s; the poll is cheap)
+            if secs_done % 2 == 0 {
+                if let Some(a) = &audio {
+                    for l in audio_watch.poll(&a.stats().sources) {
+                        ctl.note(l);
+                    }
+                }
             }
             cpu_prev = cpu_now;
             wall_prev = Instant::now();
@@ -454,10 +516,21 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
         pipe.held.push_back(Packet { pts: p.pts, dts: p.dts, duration: frame_ticks as u32, keyframe: p.keyframe, data });
     }
     let mut audio_json = String::from("[]");
+    let mut sources_json = String::from("[]");
     if let Some(a) = audio {
         // both streams end at the end of the last video frame
         let end_qpc = t0 + i * 10_000_000 / fps;
         let st = a.stop_at(end_qpc as u64);
+        for l in audio_watch.poll_final(&st.sources).into_iter().chain(crate::diag::never_attached(&st.sources, &wanted)) {
+            ctl.note(l);
+        }
+        // attach status per source; a track's own line carries its source's status so a silent track and a failed attach differ
+        // (`attached` itself is false for everybody once the threads are joined, so it is not printed)
+        let status = |sc: &rift_audio::SourceStats| format!("\"ever_attached\":{},\"attach_count\":{},\"attached_at_last_poll\":{},\"last_error\":\"{}\"", sc.attach_count > 0, sc.attach_count, audio_watch.attached_at_last_poll(&sc.name).map_or("null".to_string(), |b| b.to_string()), jstr(&sc.last_error));
+        sources_json = format!(
+            "[{}]",
+            st.sources.iter().map(|sc| format!("{{\"name\":\"{}\",\"track\":{},\"pid\":{},\"exe\":\"{}\",\"device\":\"{}\",{}}}", jstr(&sc.name), sc.track.map_or("null".to_string(), |t| t.to_string()), sc.pid, jstr(&sc.exe), jstr(&sc.device), status(sc))).collect::<Vec<_>>().join(",")
+        );
         for p in st.tail {
             pipe.audio(&mut mux, p)?;
         }
@@ -467,8 +540,10 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
                 .iter()
                 .map(|t| {
                     let rms = if t.pcm_frames > 0 { 10.0 * (t.sum_sq / (t.pcm_frames as f64 * 2.0)).max(1e-12).log10() } else { -120.0 };
+                    // the source feeding this track alone (the Mix, track 1, has none: it is the sum of all)
+                    let src = st.sources.iter().find(|sc| sc.track == Some(t.track)).map_or("\"ever_attached\":null".to_string(), |sc| status(sc));
                     format!(
-                        "{{\"track\":{},\"name\":\"{}\",\"aac_packets\":{},\"rms_dbfs\":{:.1},\"peak\":{:.3}}}",
+                        "{{\"track\":{},\"name\":\"{}\",\"aac_packets\":{},\"rms_dbfs\":{:.1},\"peak\":{:.3},{src}}}",
                         t.track, t.name, t.aac_packets, rms, t.peak
                     )
                 })
@@ -496,8 +571,9 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     };
     let size = std::fs::metadata(&finished).map(|m| m.len()).unwrap_or(0);
     let secs_done_total = (i as f64 / fps as f64).max(1e-9);
+    let cpu_session = cpu_session_s(proc_stats().0, cpu0);
     let summary = format!(
-        "{{\"event\":\"summary\",\"file\":\"{}\",\"requested\":\"{}\",\"file_bytes\":{size},\"ticks\":{i},\"wall_s\":{:.2},\"captured_total\":{captured_total},\"repeats\":{repeats},\"late_ticks_over_1ms\":{late_ticks},\"capture_resizes\":{resizes},\"resize_log\":{resize_json},\"dropped_ticks\":{dropped_ticks},\"pacing_skips\":{skips},\"video_bytes\":{bytes_total},\"avg_mbps\":{:.2},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"enc_ms_max\":{:.2},\"cpu_s_total\":{:.2},\"avg_cpu_pct_of_one_core\":{:.1},\"peak_ws_mb\":{:.1},\"audio\":{audio_json}}}",
+        "{{\"event\":\"summary\",\"file\":\"{}\",\"requested\":\"{}\",\"file_bytes\":{size},\"ticks\":{i},\"wall_s\":{:.2},\"captured_total\":{captured_total},\"repeats\":{repeats},\"late_ticks_over_1ms\":{late_ticks},\"capture_resizes\":{resizes},\"resize_log\":{resize_json},\"dropped_ticks\":{dropped_ticks},\"pacing_skips\":{skips},\"video_bytes\":{bytes_total},\"avg_mbps\":{:.2},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"enc_ms_max\":{:.2},\"cpu_s_total\":{:.2},\"avg_cpu_pct_of_one_core\":{:.1},\"peak_ws_mb\":{:.1},\"audio\":{audio_json},\"audio_sources\":{sources_json}}}",
         jpath(&finished),
         jpath(&out_path),
         wall.elapsed().as_secs_f64(),
@@ -505,10 +581,22 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
         pct(&mut all_ms, 0.5),
         pct(&mut all_ms, 0.99),
         pct(&mut all_ms, 1.0),
-        proc_stats().0,
-        proc_stats().0 / wall.elapsed().as_secs_f64() * 100.0,
+        cpu_session,
+        cpu_session / wall.elapsed().as_secs_f64().max(1e-9) * 100.0,
         peak_ws as f64 / 1048576.0
     );
     ctl.say(summary.clone());
     Ok(summary)
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::cpu_session_s;
+
+    #[test]
+    fn session_cpu_excludes_what_the_process_used_before() {
+        // a process that already used 900 s, 10 s more during a 100 s recording: 10 %, not 910 %
+        assert!((cpu_session_s(910.0, 900.0) - 10.0).abs() < 1e-9);
+        assert_eq!(cpu_session_s(5.0, 9.0), 0.0);
+    }
 }

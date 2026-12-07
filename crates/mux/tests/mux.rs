@@ -192,7 +192,7 @@ fn recover_truncated() {
 }
 
 #[test]
-fn start_at_keeps_the_fragment_that_contains_it() {
+fn start_at_starts_at_the_next_keyframe() {
     let (aus, pts) = load();
     let d = tmpdir("trim");
     let part = d.join("t.mp4.part");
@@ -206,8 +206,8 @@ fn start_at_keeps_the_fragment_that_contains_it() {
         let dec = decode_clean(&out);
         assert!(dec.trim().is_empty(), "{dec}");
         let n = nb_frames_decoded(&out);
-        println!("start_at 1.5 s kept {n} frames (fragment 1.0-2.0 s contains it => 180)");
-        assert_eq!(n, 180);
+        println!("start_at 1.5 s kept {n} frames (first fragment starting at or after it is 2.0 s => 120)");
+        assert_eq!(n, 120);
         let t = run("ffprobe", &["-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", out.to_str().unwrap()]);
         assert!(t.trim().parse::<f64>().unwrap().abs() < 0.001, "start_time {t}");
     }
@@ -291,6 +291,53 @@ fn audio_tracks_final_and_recover() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// (flags, alternate_group) of every tkhd inside the moov of `p` (the .part's init segment or a final file).
+fn tkhds(p: &Path) -> Vec<(u32, u16)> {
+    let b = std::fs::read(p).unwrap();
+    let (_, off, size) = top_boxes(p).into_iter().find(|(t, _, _)| t == "moov").unwrap();
+    let moov = &b[off as usize..(off + size) as usize];
+    let mut out = Vec::new();
+    for i in 4..moov.len().saturating_sub(40) {
+        if &moov[i..i + 4] == b"tkhd" {
+            let flags = u32::from_be_bytes(moov[i + 4..i + 8].try_into().unwrap()) & 0x00FF_FFFF;
+            out.push((flags, u16::from_be_bytes(moov[i + 4 + 34..i + 4 + 36].try_into().unwrap())));
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_first_audio_track_is_enabled_and_all_audio_is_one_alternate_group() {
+    let (aus, pts) = load();
+    let d = tmpdir("tkhd");
+    let asc = [0x11u8, 0x90];
+    let mut tracks = vec![config(&aus)];
+    for n in ["Mix", "Game", "Spotify", "Discord"] {
+        tracks.push(TrackConfig { name: n.into(), priming: 1024, timescale: 48000, kind: TrackKind::Audio(AudioConfig { sample_entry: aac_sample_entry(2, 48000, &asc, 160000) }) });
+    }
+    let part = d.join("m.mp4.part");
+    let mut m = Muxer::create(&part, &tracks).unwrap();
+    for (n, au) in aus.iter().enumerate().take(130) {
+        m.write(0, Packet { pts: pts[n] * FRAME, dts: n as i64 * FRAME, duration: FRAME as u32, keyframe: annexb::has_idr(&au.annexb), data: annexb::to_avcc(&au.annexb) }).unwrap();
+    }
+    for t in 1..=4 {
+        m.write(t, Packet { pts: -1024, dts: 0, duration: 1024, keyframe: true, data: vec![0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c] }).unwrap();
+    }
+    // the .part's init segment, as left on disk
+    let want = vec![(3, 0), (3, 1), (2, 1), (2, 1), (2, 1)];
+    let out = m.finish().unwrap();
+    assert_eq!(tkhds(&out), want, "final file");
+    // an unfinished .part keeps the same flags
+    let part2 = d.join("n.mp4.part");
+    let mut m2 = Muxer::create(&part2, &tracks).unwrap();
+    for (n, au) in aus.iter().enumerate().take(5) {
+        m2.write(0, Packet { pts: pts[n] * FRAME, dts: n as i64 * FRAME, duration: FRAME as u32, keyframe: annexb::has_idr(&au.annexb), data: annexb::to_avcc(&au.annexb) }).unwrap();
+    }
+    assert_eq!(tkhds(&part2), want, ".part init segment");
+    drop(m2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn recover_garbage_tail_and_existing_mp4() {
     let (aus, pts) = load();
@@ -322,6 +369,12 @@ fn recover_garbage_tail_and_existing_mp4() {
     assert_eq!(again, out);
     assert_eq!(std::fs::read(&out).unwrap(), before, "existing complete mp4 must not be overwritten");
     assert!(!p3.exists() && !d.join("h.mp4.tmp").exists());
+    // the cut of a file finalised earlier is unknown (None), not 0
+    std::fs::write(&p3, &good[..good.len() - 100]).unwrap();
+    let (again2, cut_unknown) = rift_mux::recover_cut(&p3, Some(1.0)).unwrap();
+    assert_eq!(again2, out);
+    assert_eq!(cut_unknown, None);
+    assert!(!p3.exists());
     // (5) dropping a Muxer without finish leaves a recoverable .part (pending fragment flushed)
     let p4 = d.join("i.mp4.part");
     {
@@ -352,19 +405,36 @@ fn recover_cut_reports_where_the_kept_video_starts() {
     let d = tmpdir("cut");
     let part = d.join("c.mp4.part");
     write_all_frames(&part, &aus, &pts);
+    // (a) start_at inside a fragment: the kept video starts at the NEXT fragment (a keyframe)
     let (out, cut) = rift_mux::recover_cut(&part, Some(1.5)).unwrap();
+    let cut = cut.unwrap();
     assert!(out.exists() && !part.exists());
-    assert!((cut - 1.0).abs() < 0.02, "the 1.0-2.0 s fragment holds 1.5 s: cut {cut}");
+    assert!((cut - 2.0).abs() < 0.02, "the 1.0-2.0 s fragment holds 1.5 s, so the cut is the next one: cut {cut}");
     // untrimmed: starts at 0
     let part2 = d.join("u.mp4.part");
     write_all_frames(&part2, &aus, &pts);
     let (_, cut0) = rift_mux::recover_cut(&part2, None).unwrap();
+    let cut0 = cut0.unwrap();
     assert_eq!(cut0, 0.0);
-    // a start_at before the first fragment boundary keeps everything
+    // a start_at before the first fragment boundary starts at the first boundary
     let part3 = d.join("e.mp4.part");
     write_all_frames(&part3, &aus, &pts);
     let (_, cut3) = rift_mux::recover_cut(&part3, Some(0.4)).unwrap();
-    assert_eq!(cut3, 0.0);
+    let cut3 = cut3.unwrap();
+    assert!((cut3 - 1.0).abs() < 0.02, "cut {cut3}");
+    // (b) start_at exactly on a fragment start keeps that fragment
+    let part4 = d.join("x.mp4.part");
+    write_all_frames(&part4, &aus, &pts);
+    let (_, cut4) = rift_mux::recover_cut(&part4, Some(1.0)).unwrap();
+    let cut4 = cut4.unwrap();
+    assert!((cut4 - 1.0).abs() < 0.02, "cut {cut4}");
+    // (c) start_at beyond the last fragment start: fallback keeps the last fragment (never an empty file)
+    let part5 = d.join("f.mp4.part");
+    write_all_frames(&part5, &aus, &pts);
+    let (out5, cut5) = rift_mux::recover_cut(&part5, Some(3.5)).unwrap();
+    let cut5 = cut5.unwrap();
+    assert!(cut5 > 0.0 && cut5 <= 3.5, "fallback cut {cut5}");
+    assert!(out5.exists());
     let _ = std::fs::remove_dir_all(&d);
 }
 

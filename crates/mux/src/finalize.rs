@@ -25,8 +25,9 @@ pub fn recover_with(part: &Path, start_at: Option<f64>) -> io::Result<PathBuf> {
 }
 
 /// `recover_with`, also returning where the kept video starts, in seconds of recording time (0 for an untrimmed file;
-/// up to one fragment before `start_at` for a trimmed one; 0 when an existing finished MP4 was kept).
-pub fn recover_cut(part: &Path, start_at: Option<f64>) -> io::Result<(PathBuf, f64)> {
+/// the first keyframe at or after `start_at` for a trimmed one, which can be up to one fragment AFTER it; None when an
+/// existing finished MP4 was kept: that file's cut is unknown, so it is not 0).
+pub fn recover_cut(part: &Path, start_at: Option<f64>) -> io::Result<(PathBuf, Option<f64>)> {
     let out = final_path(part);
     let _ = fs::remove_file(format!("{}.tmp", out.to_string_lossy())); // stale half-written copy
     if is_complete_mp4(&out) {
@@ -34,13 +35,13 @@ pub fn recover_cut(part: &Path, start_at: Option<f64>) -> io::Result<(PathBuf, f
         if let Err(e) = fs::remove_file(part) {
             eprintln!("warning: could not remove {}: {e}", part.display());
         }
-        return Ok((out, 0.0));
+        return Ok((out, None));
     }
     let parsed = parse_part(part)?;
     if parsed.good_end < parsed.file_len {
         OpenOptions::new().write(true).open(part)?.set_len(parsed.good_end)?;
     }
-    finalize_part_cut(part, start_at)
+    finalize_part_cut(part, start_at).map(|(p, c)| (p, Some(c)))
 }
 
 /// Number of complete fragments in a .part (0 for a header-only file); Err if the file is not a recording at all
@@ -49,9 +50,11 @@ pub fn fragment_count(part: &Path) -> io::Result<usize> {
     Ok(parse_part(part)?.frags.len())
 }
 
-/// `start_at` (seconds): drop only the fragments that lie wholly before it. The fragment that contains `start_at` is
-/// kept (its first sample is up to one fragment, ~1 s, before `start_at`), so the moment itself is never cut off
-/// (review item 14; the old rule dropped the partial fragment and lost up to a second of the game's start).
+/// `start_at` (seconds): keep the fragments from the first one that starts at or after it. Every fragment starts with a
+/// video keyframe (the muxer cuts only at keyframes, one per ~1 s), so the file begins on a keyframe and never shows
+/// the loading screen; it loses under 1 s of the game's start (program review 1, F1; the earlier rule, review item 14,
+/// kept the fragment that CONTAINS `start_at`, so frame 0 was up to 1 s of loading screen). Only when no fragment
+/// starts at or after `start_at` (it lies past the last fragment start) is the fragment containing it kept.
 pub fn finalize_part(part: &Path, start_at: Option<f64>) -> io::Result<PathBuf> {
     finalize_part_cut(part, start_at).map(|(p, _)| p)
 }
@@ -85,13 +88,13 @@ fn write_final(part: &Path, out: &Path, parsed: &Parsed, start_at: Option<f64>) 
     let mut first = 0usize;
     if let Some(t) = start_at {
         let want = (t * inits[lead].timescale as f64) as i64;
-        // first fragment that starts AFTER `want`; the one before it contains `want`
-        first = parsed
-            .frags
-            .iter()
-            .position(|f| f.trafs.iter().any(|tr| tr.track == lead && tr.base_dts > want))
-            .unwrap_or(parsed.frags.len())
-            .saturating_sub(1);
+        let starts_at = |f: &crate::frag::Frag, ok: &dyn Fn(i64) -> bool| f.trafs.iter().any(|tr| tr.track == lead && ok(tr.base_dts));
+        first = match parsed.frags.iter().position(|f| starts_at(f, &|d| d >= want)) {
+            Some(i) => i,
+            // Fallback: start_at is past the last fragment start. Dropping every fragment would leave an empty file, so
+            // keep the old behaviour (the last fragment, which contains start_at or ends before it).
+            None => parsed.frags.len().saturating_sub(1),
+        };
         // sanity (recorder.py "trim check failed"): a cut that dropped implausibly much is not believed
         let ts = inits[lead].timescale;
         let full = lead_seconds(&parsed.frags, lead, ts);

@@ -24,9 +24,9 @@ pub fn resolve_ff() -> Ff {
     Ff { ffmpeg: find("ffmpeg"), ffprobe: find("ffprobe") }
 }
 
-/// Track names by position (the OBS/recorder layout): Mix, Game, Spotify, Discord.
+/// Track names by position (the OBS/recorder layout): Mix, Game, Spotify, Discord, Voice + client (Riot Client tree: League voice, client sounds, maybe the game; rift-recorder since wave 3).
 pub fn track_list(count: usize) -> Value {
-    const NAMES: [&str; 4] = ["Mix", "Game", "Spotify", "Discord"];
+    const NAMES: [&str; 5] = ["Mix", "Game", "Spotify", "Discord", "Voice + client"];
     Value::Array((1..=count.max(1)).map(|n| json!({"n": n, "name": NAMES.get(n - 1).map(|s| s.to_string()).unwrap_or_else(|| format!("Track {n}"))})).collect())
 }
 
@@ -88,6 +88,7 @@ mod tests {
         let v = track_list(4);
         assert_eq!(v[0], json!({"n": 1, "name": "Mix"}));
         assert_eq!(v[3], json!({"n": 4, "name": "Discord"}));
+        assert_eq!(track_list(6)[4]["name"], "Voice + client");
         assert_eq!(track_list(6)[5]["name"], "Track 6");
         assert_eq!(track_list(0).as_array().unwrap().len(), 1);
     }

@@ -3,9 +3,9 @@ use crate::lcu::{self, Fetch, LcuResult};
 use crate::library::{self, Entry};
 use crate::summary::{self, Me};
 use crate::tracks::Ff;
-use crate::util::{iso_utc, now_secs, write_atomic};
+use crate::util::{iso_utc, lcu_line, now_secs, track_outcome_line, write_atomic};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,8 @@ pub struct App {
     pub self_ref: std::sync::OnceLock<std::sync::Weak<App>>,
     extract_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     log: Mutex<Option<std::fs::File>>,
+    /// "<match>.<kind>" cache hits already logged (one line per file per run)
+    cache_logged: Mutex<HashSet<String>>,
 }
 
 pub struct GameData {
@@ -48,7 +50,7 @@ impl App {
     pub fn new(home: PathBuf, state: PathBuf, token: String, ff: Ff, fetch: Fetch, window: Box<dyn Fn(&str) -> bool + Send + Sync>) -> App {
         let _ = std::fs::create_dir_all(&state);
         let log = std::fs::OpenOptions::new().create(true).append(true).open(state.join("review.log")).ok();
-        App { home, state, token, ff, fetch, window, notes_lock: Mutex::new(()), keep_lock: Mutex::new(()), settings_lock: Mutex::new(()), summaries: Mutex::new(HashMap::new()), track_counts: Mutex::new(HashMap::new()), probe_locks: Mutex::new(HashMap::new()), lib: Mutex::new(None), self_ref: std::sync::OnceLock::new(), extract_locks: Mutex::new(HashMap::new()), log: Mutex::new(log) }
+        App { home, state, token, ff, fetch, window, notes_lock: Mutex::new(()), keep_lock: Mutex::new(()), settings_lock: Mutex::new(()), summaries: Mutex::new(HashMap::new()), track_counts: Mutex::new(HashMap::new()), probe_locks: Mutex::new(HashMap::new()), lib: Mutex::new(None), self_ref: std::sync::OnceLock::new(), extract_locks: Mutex::new(HashMap::new()), log: Mutex::new(log), cache_logged: Mutex::new(HashSet::new()) }
     }
 
     /// `<state>\..\settings.json` = %USERPROFILE%\.rift-recorder\settings.json (state is ...\.rift-recorder\review).
@@ -82,6 +84,20 @@ impl App {
         }
     }
 
+    /// One League-client GET, timed and logged (path, status, ms; never the lockfile password or auth header).
+    fn lcu_get(&self, path: &str) -> LcuResult {
+        let t = Instant::now();
+        let r = (self.fetch)(path);
+        let ms = t.elapsed().as_millis();
+        let line = match &r {
+            LcuResult::Ok(_) => lcu_line(path, Some(200), "", ms),
+            LcuResult::NotFound(code) => lcu_line(path, Some(*code), "", ms),
+            LcuResult::ClientClosed => lcu_line(path, None, "client closed or did not answer", ms),
+        };
+        self.log(&line);
+        r
+    }
+
     // ---- LCU cache -------------------------------------------------------------------------------------------------
     fn mdir(&self) -> PathBuf {
         self.state.join("matches")
@@ -103,7 +119,7 @@ impl App {
         if !allow_fetch {
             return None;
         }
-        if let LcuResult::Ok(t) = (self.fetch)(lcu::CHAMPIONS_PATH) {
+        if let LcuResult::Ok(t) = self.lcu_get(lcu::CHAMPIONS_PATH) {
             let v: Value = serde_json::from_str(&t).ok()?;
             let _ = write_atomic(&f, t.as_bytes());
             return Some(v);
@@ -118,7 +134,7 @@ impl App {
             return Some(me);
         }
         if allow_fetch {
-            if let LcuResult::Ok(t) = (self.fetch)(lcu::SUMMONER_PATH) {
+            if let LcuResult::Ok(t) = self.lcu_get(lcu::SUMMONER_PATH) {
                 let puuid = serde_json::from_str::<Value>(&t).ok().and_then(|v| v.get("puuid").and_then(Value::as_str).map(str::to_string));
                 if let Some(me) = puuid.and_then(|p| summary::me_by_puuid(game, &p)) {
                     let _ = write_atomic(&self.cache_file(mid, "me"), me.to_json().to_string().as_bytes());
@@ -147,13 +163,21 @@ impl App {
     /// Cached answers, else fetched from the League client (and cached). A closed client gives nulls + "client-closed".
     pub fn load_game(&self, e: &Entry) -> GameData {
         let (Some(mid), Some(gid)) = (e.match_id.as_deref(), e.game_id()) else { return GameData { game: None, timeline: None, me: None, lcu: "not-found" } };
+        // one load per match at a time: concurrent callers wait, then find the first one's cache files (review.log showed
+        // three identical game-timelines fetches of one match)
+        static LOADING: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
+        let gate = LOADING.lock().unwrap_or_else(|er| er.into_inner()).get_or_insert_with(Default::default).entry(mid.to_string()).or_default().clone();
+        let _one = gate.lock().unwrap_or_else(|er| er.into_inner());
         let status = std::cell::Cell::new("ok");
         let get = |kind: &str, path: String| -> Option<Value> {
             let f = self.cache_file(mid, kind);
             if let Some(v) = Self::read_json(&f) {
+                if self.cache_logged.lock().unwrap().insert(format!("{mid}.{kind}")) {
+                    self.log(&format!("LCU {path}: cached ({mid}.{kind}.json), client not asked"));
+                }
                 return Some(v);
             }
-            match (self.fetch)(&path) {
+            match self.lcu_get(&path) {
                 LcuResult::Ok(t) => {
                     let v: Value = serde_json::from_str(&t).ok()?;
                     if let Err(er) = write_atomic(&f, t.as_bytes()) {
@@ -167,8 +191,7 @@ impl App {
                     }
                     None
                 }
-                LcuResult::NotFound(code) => {
-                    self.log(&format!("LCU {path}: HTTP {code}"));
+                LcuResult::NotFound(_) => {
                     if kind == "game" {
                         status.set("not-found");
                     }
@@ -246,10 +269,10 @@ impl App {
             return Ok(dest);
         }
         self.log(&format!("extracting track {n} of {}", e.id));
-        crate::tracks::extract(&self.ff, &e.abs, n, &dest).map_err(|er| {
-            self.log(&er);
-            (500, er)
-        })?;
+        let t = Instant::now();
+        let res = crate::tracks::extract(&self.ff, &e.abs, n, &dest).map(|_| std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0));
+        self.log(&track_outcome_line(n, &e.id, t.elapsed().as_millis(), &res));
+        res.map_err(|er| (500, er))?;
         Ok(dest)
     }
 
@@ -283,10 +306,11 @@ impl App {
         json!({"home": self.home.to_string_lossy(), "games": list, "disk": {"usedBytes": used, "freeBytes": free_bytes(&self.home), "capBytes": CAP_BYTES}})
     }
 
-    /// Queue of a cached game (for the unkeep destination).
+    /// Queue of a game (for the unkeep destination): the cached match's, else the one the recorder wrote into the
+    /// sidecar (new files since wave 3), else unknown (= treated like ranked by `unkeep_folder`).
     pub fn cached_queue(&self, e: &Entry) -> Option<u32> {
-        let g = Self::read_json(&self.cache_file(e.match_id.as_deref()?, "game"))?;
-        g.get("queueId")?.as_u64().map(|q| q as u32)
+        let cached = e.match_id.as_deref().and_then(|m| Self::read_json(&self.cache_file(m, "game"))).and_then(|g| g.get("queueId")?.as_u64());
+        cached.or_else(|| e.sidecar.as_ref()?.get("queue")?.as_u64()).map(|q| q as u32)
     }
 }
 
@@ -345,6 +369,22 @@ pub mod tests {
                 LcuResult::NotFound(404)
             }
         })
+    }
+
+    #[test]
+    fn queue_comes_from_the_cached_match_else_the_sidecar() {
+        let (app, root) = test_app("queue", fake_client(false));
+        sample_files(&app.home);
+        let e = app.find("NA1_4000001310").unwrap();
+        assert_eq!(app.cached_queue(&e), None, "no cache, no queue in the sidecar");
+        std::fs::write(e.abs.with_extension("json"), r#"{"match_id":"NA1_4000001310","champion":"Rengar","queue":2400,"marks":[]}"#).unwrap();
+        let e = app.rescan().iter().find(|g| g.id == "NA1_4000001310").cloned().unwrap();
+        assert_eq!(app.cached_queue(&e), Some(2400), "the sidecar's queue");
+        let f = app.cache_file("NA1_4000001310", "game");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, GAME).unwrap();
+        assert_eq!(app.cached_queue(&e), Some(420), "the cached match wins");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -468,6 +508,31 @@ pub mod tests {
         let g2 = app2.load_game(&e);
         assert_eq!(g2.lcu, "ok");
         assert!(g2.game.is_some() && g2.me.is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_loads_of_one_match_fetch_once() {
+        let open = fake_client(true);
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        let fetch: Fetch = Box::new(move |p| {
+            if p.contains("timeline") {
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            open(p)
+        });
+        let (app, root) = test_app("coalesce", fetch);
+        sample_files(&app.home);
+        let app = Arc::new(app);
+        let e = scan(&app.home).remove(0);
+        let hs: Vec<_> = (0..3).map(|_| { let (a, e) = (app.clone(), e.clone()); std::thread::spawn(move || a.load_game(&e)) }).collect();
+        for h in hs {
+            let g = h.join().unwrap();
+            assert!(g.game.is_some() && g.timeline.is_some());
+        }
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1, "one timeline fetch");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -12,11 +12,14 @@
   const h = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
   const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   const enc = encodeURIComponent;
-  // B23: rows are reachable by keyboard: Tab to them, Enter / Space does what a click does
-  const kbRow = (el, fn) => { el.tabIndex = 0; el.setAttribute("role", "button"); el.addEventListener("keydown", ev => { if (ev.target === el && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); ev.stopPropagation(); (fn || (() => el.click()))(); } }); return el; };
+  // B23: rows are reachable by keyboard: Tab to them, Enter does what a click does; Space too, except in the review view,
+  // where Space is always play / pause (Jason 2026-12-06: a clicked kill marker kept focus and Space replayed the jump)
+  const kbRow = (el, fn) => { el.tabIndex = 0; el.setAttribute("role", "button"); el.addEventListener("keydown", ev => { if (ev.target === el && (ev.key === "Enter" || (ev.key === " " && S.view !== "review"))) { ev.preventDefault(); ev.stopPropagation(); (fn || (() => el.click()))(); } }); return el; };
   // B22: no browser context menu on the chrome (fields keep theirs for copy / paste)
   document.addEventListener("contextmenu", e => { if (!e.target.closest("input, textarea")) e.preventDefault(); });
-  const IMG = (src, attrs) => `<img src="${esc(asset(src))}" alt="" ${attrs || ""} onerror="this.style.visibility='hidden'">`;
+  // a picture fades in only the first time it arrives; re-drawn rows (every library click rebuilds them) show it at once
+  const SEEN_IMG = new Set();
+  const IMG = (src, attrs) => { const u = asset(src); return `<img src="${esc(u)}" alt="" ${SEEN_IMG.has(u) ? "data-c " : ""}${attrs || ""} onerror="this.style.visibility='hidden'">`; };
 
   /* ---------- the API (real mode; all paths relative to /<token>/review/) ---------- */
   const API = {
@@ -33,6 +36,7 @@
   const STATES = {
     "library": { view: "library" },
     "library-kept": { view: "library", sel: 0, keep: true },
+    "library-mode": { view: "library", mode: "solo" },
     "review": {},
     "review-fighting": { tab: "fight" },
     "review-economy": { tab: "econ" },
@@ -60,12 +64,14 @@
     audio: new Set(ST.audio || ["Mix"]),
     speed: 1, playing: false, hoverGs: null,
     selId: null, openId: null, fChamp: "", fMarked: false, fKept: false,
+    mode: REAL ? PREF.mode || "all" : ST.mode || "all", stick: null,   // the library's queue tab (wave 3); stick = a row kept in view after its queue became known
     recording: !!ST.recording, recorder: "idle", version: "",
     notes: [], marks: [], editing: null,
     vol: 0.8, muted: false, max: false,
     libLoading: REAL, libError: null,
     // fix wave 2: library rail collapsed to icons by default (more width for the video), full screen, its timeline toggle
-    railMin: REAL ? PREF.railMin !== false : !ST.rail, fs: false, fsTl: REAL ? !!PREF.fsTl : !!ST.fsTl, resume: false,
+    railMin: REAL ? true : !ST.rail,          // the expanded list is a passing overlay now (feel4 #4): always starts collapsed
+    fs: false, fsTl: REAL ? !!PREF.fsTl : !!ST.fsTl, resume: false,
   };
 
   /* ---------- formatting ---------- */
@@ -196,11 +202,18 @@
     catch (e) { return [{ id: 1, name: "Mix" }]; }
   }
 
+  // the expanded game list floats over the player; a click anywhere else folds it away
+  document.addEventListener("pointerdown", ev => {
+    if (!S.railMin && S.view === "review" && !ev.target.closest(".rail")) { S.railMin = true; rail(); }
+  });
+  // A rebuilt control under the mouse gets its :hover a frame late, and the 140 ms colour easing then replays it as a
+  // flash; transitions are off for the two frames after a rebuild (feel4 #5).
+  function calm(el) { if (!el) return; el.classList.add("calm"); requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove("calm"))); }
   /* ---------- toast ---------- */
   let toastTimer = null;
   function toast(msg, bad) {
     let t = $("#toast"); if (!t) { t = h("div", "toast"); t.id = "toast"; }
-    const host = document.fullscreenElement || document.body; if (t.parentNode !== host) host.appendChild(t);   // visible in full screen too
+    const host = document.fullscreenElement || document.body; if (t.parentNode !== host) { host.appendChild(t); void t.offsetWidth; }   // visible in full screen too; reflow so the first one slides in
     t.className = "toast show" + (bad ? " bad" : ""); t.textContent = msg;
     clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = "toast"; }, 5000);
   }
@@ -251,10 +264,54 @@
     });
   }
 
+  /* ================= QUEUE / MODE TABS (wave 3) ================= */
+  // Jason 2026-12-03: "ARAM mixed in with flex mixed in with solo queue ... look at some websites, see how they do it".
+  // dpm.lol / tracker.gg / u.gg: one queue at a time, the numbers below follow the tab, "All" stays. The tab drives the
+  // list, the summary numbers, the day badges, the deaths chart, the by-champion table and the review rail.
+  const MODES = RiftModel.MODES, modeOf = RiftModel.modeOf;
+  const RIFT3 = new Set(["solo", "flex", "normal"]);
+  const modeInfo = k => MODES.find(m => m.key === k) || MODES[0];
+  const curMode = () => modeInfo(S.mode).key;
+  // which numbers mean something in a mode: rift = W–L, deaths judged against 5, CS/min; loose (ARAM, URF ...) = W–L,
+  // deaths not judged, KDA; arena = no W–L (placements), deaths, KDA; none = Practice Tool / custom / unknown queue
+  const modeKind = k => RIFT3.has(k) || k === "all" ? "rift" : k === "aram" || k === "other" ? "loose" : k === "arena" ? "arena" : "none";
+  const modeCounts = () => { const n = { all: lib.length }; lib.forEach(g => { const k = modeOf(g); n[k] = (n[k] || 0) + 1; }); return n; };
+  const inMode = g => S.mode === "all" || modeOf(g) === S.mode || g.id === S.stick;
+  // games whose numbers go into averages, W–L and charts: in All only Summoner's Rift ranked + normal (a Practice Tool
+  // "Victory 0/0/0" or an ARAM 38/13/12 at 3.9 CS/min made the numbers lie, real library 2026-12-01); in a tab, that tab's games
+  const statRow = g => { const m = curMode(); return !!(g && g.kda) && modeKind(m) !== "none" && (m === "all" ? RIFT3.has(modeOf(g)) : modeOf(g) === m); };
+  // lanes and objectives only mean something on Summoner's Rift: ARAM / Arena / Practice rows don't say "vs <someone>"
+  const laneGame = g => !["aram", "arena", "practice"].includes(modeOf(g));
+  function setMode(k) {
+    if (S.mode === k) return;
+    S.mode = k; S.stick = null; if (REAL) pref("mode", k);
+    if (S.view === "library") { libview(); const b = $("#libview .mtab.on"); if (b && viaKey) b.focus({ preventScroll: true }); } else rail();
+  }
+  function modeBar() {
+    const n = modeCounts(), cur = curMode();
+    const bar = h("div", "lv-modes"); bar.setAttribute("role", "tablist"); bar.setAttribute("aria-label", "Queue");
+    MODES.filter(m => m.key === "all" || m.core || n[m.key] || m.key === cur).forEach(m => {
+      const c = n[m.key] || 0, on = m.key === cur;
+      const b = h("button", "mtab" + (on ? " on" : "") + (c ? "" : " none"), `<span class="t">${m.tab}</span><span class="n">${c}</span>`);
+      b.type = "button"; b.dataset.mode = m.key; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", on); b.tabIndex = on ? 0 : -1;
+      b.title = m.key === "all" ? "Every game; the numbers count Ranked Solo/Duo, Ranked Flex and Normal only"
+        : m.key === "unknown" ? "No match data and no queue in the file: the League client can tell once it's open"
+        : c ? `${m.tab} only` : `No ${m.tab} games yet`;
+      if (!c && !on) b.disabled = true;
+      b.onclick = () => setMode(m.key);
+      bar.appendChild(b);
+    });
+    // Left / Right move along the tabs (a tablist is one Tab stop)
+    bar.addEventListener("keydown", ev => {
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      const bs = [...bar.querySelectorAll(".mtab:not(:disabled)")], i = bs.indexOf(document.activeElement); if (i < 0) return;
+      ev.preventDefault(); ev.stopPropagation();
+      const nb = bs[(i + (ev.key === "ArrowRight" ? 1 : bs.length - 1)) % bs.length]; setMode(nb.dataset.mode);
+    });
+    return bar;
+  }
+
   /* ================= LIBRARY RAIL ================= */
-  // only Summoner's Rift ranked/normal games go into averages, W–L and charts: a Practice Tool "Victory 0/0/0" or an ARAM
-  // 38/13/12 at 3.9 CS/min made the numbers lie (real library, 2026-12-01). Demo rows have no queueId: judge by the short name.
-  const statRow = g => !!(g && g.kda) && (g.queueId == null ? /^(Ranked|Flex|Normal|Quickplay|Swiftplay)$/.test(g.queue || "") : RiftModel.RIFT_QUEUES.has(g.queueId));
   function kdaHTML(k) { return `${k[0]}<span class="s">/</span><span class="d">${k[1]}</span><span class="s">/</span>${k[2]}`; }
   function counts(g) {
     const n = g.notes;
@@ -265,36 +322,37 @@
   // The rail collapses to a 64 px column of champion icons (fix wave 2: at 1920x1080 the video is limited by width, so
   // the rail's 188 px go to the video); « / » toggles it and the choice is remembered.
   function rail() {
-    const r = $("#rail"); r.innerHTML = "";
+    const r = $("#rail"); r.innerHTML = ""; calm(r);
     const min = S.railMin;
     $("#app").classList.toggle("rail-min", min);
-    const st = lib.filter(statRow), w = wins(st);
+    // the rail follows the library's queue tab (the open game stays in it even when it is from another queue)
+    const games = lib.filter(g => inMode(g) || g.id === S.openId), st = games.filter(statRow), w = wins(st), mk = curMode();
     const head = h("div", "rail-head");
     head.innerHTML = min ? `<button class="rtog" title="Show the game list">»</button>`
-      : `<div class="row"><span class="lbl-caps">Library</span><span class="rec">${lib.length} games${st.length ? ` · ${w}W ${st.length - w}L` : ""}</span><button class="rtog" title="Collapse the list: more room for the video">«</button></div>
+      : `<div class="row"><span class="lbl-caps">${mk === "all" ? "Library" : esc(modeInfo(mk).tab)}</span><span class="rec">${plural(games.length, "game")}${st.length && modeKind(mk) !== "arena" ? ` · ${w}W ${st.length - w}L` : ""}</span><button class="rtog" title="Collapse the list: more room for the video">«</button></div>
       <div class="form">${st.slice(0, 11).reverse().map(g => `<i class="${g.result === "Victory" ? "w" : ""}" title="${esc(g.champion)} ${g.result}"></i>`).join("")}</div>`;
-    head.querySelector(".rtog").onclick = () => { S.railMin = !S.railMin; if (REAL) pref("railMin", S.railMin); rail(); afterLayout(); };
+    head.querySelector(".rtog").onclick = ev => { ev.stopPropagation(); S.railMin = !S.railMin; if (REAL) pref("railMin", S.railMin); rail(); };
     r.appendChild(head);
     const list = h("div", "rail-list");
     let day = null;
-    lib.forEach(g => {
+    games.forEach(g => {
       const dk = dayKey(g.date);
       if (dk !== day) {
         day = dk;
-        const same = lib.filter(x => dayKey(x.date) === dk && statRow(x)), w2 = wins(same);
+        const same = modeKind(mk) === "arena" ? [] : games.filter(x => dayKey(x.date) === dk && statRow(x)), w2 = wins(same);
         list.appendChild(min ? h("div", "day", dk) : h("div", "day", `<span>${weekday(g.date)} ${dk}</span><span${same.length > 1 ? ` title="${plural(w2, "win")}, ${plural(same.length - w2, "loss", "losses")}"` : ""}>${same.length > 1 ? `${w2}W ${same.length - w2}L` : ""}</span>`));
       }
       const row = h("div", "gr " + rowTint(g) + (G && g.id === G.id && S.view === "review" ? " sel" : ""));
       if (min) {
-        row.innerHTML = `<div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon ? IMG(g.opponentIcon, 'class="o"') : ""}${g.kept ? `<span class="mstar">${ic("star", COL.mark, 12)}</span>` : ""}</div>`;
-        row.title = `${g.champion}${g.kda ? ` ${g.kda.join(" / ")} vs ${g.opponent || "?"}` : " · no stats yet"} · ${lenTxt(g.durationS)}${g.kept ? " · kept" : ""}`;
+        row.innerHTML = `<div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon && laneGame(g) ? IMG(g.opponentIcon, 'class="o"') : ""}${g.kept ? `<span class="mstar">${ic("star", COL.mark, 12)}</span>` : ""}</div>`;
+        row.title = `${g.champion}${g.kda ? ` ${g.kda.join(" / ")}${laneGame(g) ? ` vs ${g.opponent || "?"}` : ""}` : " · no stats yet"}${g.queue ? " · " + g.queue : ""} · ${lenTxt(g.durationS)}${g.kept ? " · kept" : ""}`;
         row.onclick = () => openGame(g.id); kbRow(row);
         list.appendChild(row);
         return;
       }
       const star = g.kept ? `<span class="star" title="Kept">${ic("star", COL.mark, 12)}</span>` : "";
-      row.innerHTML = `<div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon ? IMG(g.opponentIcon, `class="o" title="vs ${esc(g.opponent)}"`) : ""}</div>
-        ${g.kda ? `<div><div class="kda">${kdaHTML(g.kda)}${star}</div><div class="sub">${g.csPerMin.toFixed(1)} CS/m · vs ${esc(g.opponent || "?")}</div></div>`
+      row.innerHTML = `<div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon && laneGame(g) ? IMG(g.opponentIcon, `class="o" title="vs ${esc(g.opponent)}"`) : ""}</div>
+        ${g.kda ? `<div><div class="kda">${kdaHTML(g.kda)}${star}</div><div class="sub">${g.csPerMin.toFixed(1)} CS/m · ${laneGame(g) ? "vs " + esc(g.opponent || "?") : esc(g.queue)}</div></div>`
           : `<div><div class="kda nm">${esc(g.champion)}${star}</div><div class="sub">No stats yet</div></div>`}
         <div class="meta"><span class="len">${lenTxt(g.durationS)}</span>${counts(g)}</div>`;
       row.onclick = () => openGame(g.id); kbRow(row);
@@ -316,7 +374,7 @@
   function focusIdx(box) { const a = document.activeElement; return viaKey && a && box.contains(a) ? [...box.querySelectorAll("button")].indexOf(a) : -1; }
   function focusBack(box, i) { if (i >= 0) { const b = box.querySelectorAll("button")[i]; if (b) b.focus({ preventScroll: true }); } }
   function transport() {
-    const tr = $("#transport"), fi = focusIdx(tr); tr.innerHTML = "";
+    const tr = $("#transport"), fi = focusIdx(tr); tr.innerHTML = ""; calm(tr);
     $("#app").classList.toggle("playing", S.playing);
     const b = (cl, html, title, fn) => { const x = h("button", "tbtn " + cl, html); x.title = title; x.onclick = fn; tr.appendChild(x); return x; };
     b("play", S.playing ? UI.pause : UI.play, "Play / pause (Space)", togglePlay);
@@ -398,78 +456,112 @@
     requestAnimationFrame(() => { if (S.view !== "review" || !G) return; if (timelineShown()) { try { timeline(); } catch (e) { /* no game */ } } seekPaint(true); });
   }
 
-  /* ================= TIMELINE ================= */
-  const CURVE = { pad: 10 };
+  /* ================= TIMELINE (wave 3 redesign, W5, 2026-12-03) ================= */
+  // Jason, on the old one: "really ugly, hard to read, doesn't really make sense, and the gold part is really confusing"
+  // (two lines on two different scales sharing one plot, a fixed readout box over it, stacked rows with no meaning).
+  // Now every row has one fixed meaning: You (kills + assists on top, deaths under them), objectives as "We took" /
+  // "They took" rows tinted by side, Notes with their text where it fits. The gold plot shows ONE measure at a time
+  // (League of Graphs' team gold advantage: one line, green where we lead, red where they do, a labelled scale whose ends
+  // say who is ahead), switchable to his gold vs the opposing jungler; the value at the playhead / pointer is a signed
+  // number in the label column (dpm.lol's signed diffs), with a dot on the line, instead of a box over the plot.
+  const CURVE = { pad: 7, W: 0, H: 0, y: () => 0 };
+  S.goldView = PREF.goldView === "you" ? "you" : "team";
+  // The S initialiser's "railMin" line ends in a // comment that swallows "fs: false, fsTl: ..., resume: false", so fsTl
+  // started undefined: timelineShown() was false in full screen and the playhead froze at its windowed position until T.
+  // Set them here (W5; the initialiser line itself is left for the merge, other workers edit it).
+  if (S.fs === undefined) S.fs = false;
+  if (S.fsTl === undefined) S.fsTl = REAL ? !!PREF.fsTl : !!ST.fsTl;
+  if (S.resume === undefined) S.resume = false;
+  // his gold vs one opponent only means something when that opponent was found (Smite or same lane), not in ARAM
+  const goldYouOK = () => !!(G && OPP && G.oppRole && !/player$/.test(G.oppRole) && ![450, 2400].includes(G.queueId));
+  const goldKey = () => S.goldView === "you" && goldYouOK() ? "goldDiffVsOpp" : "teamGoldDiff";
+  const LABW = 104;                           // the label column (also the notes strip's)
   function timeline() {
-    const tl = $("#timeline"); tl.innerHTML = "";
-    const NS = !!G.statless;                  // A6: no stats = nothing for the You / Objectives lanes or the gold curve: ruler + Notes only
-    tl.classList.toggle("nost", NS);
+    const tl = $("#timeline"); tl.innerHTML = ""; tickLabs = [];
+    const NS = !!G.statless;                  // A6: no stats = nothing for the You / objective rows or the gold plot: ruler + Notes only
+    tl.classList.add("tl3"); tl.classList.toggle("nost", NS);
     const inDur = e => e.game_s <= DUR + 1;   // A15: markers past the video's real length would pile up at the right edge
     const add = (el, row) => { el.style.gridRow = row; tl.appendChild(el); return el; };
     const mk = (cl, inner, gs, title, t) => {
       const m = h("button", "mk " + cl, inner); m.style.left = pct(gs); m.title = title;
       m.onclick = ev => { ev.stopPropagation(); jump(t, leadOf(cl)); }; return m;
     };
+    const laneW = Math.max(300, tl.clientWidth - LABW);
+    // markers closer than `gap` px in one row are spread apart so none hides another (a few seconds at most): pushed right,
+    // then pulled back left from the lane's end so the last ones (game-end towers) never run past it
+    const spread = (items, gap) => {
+      items.forEach((it, i) => { it.x = Math.max(0, Math.min(DUR, it.gs)) / DUR * laneW; it.p = i ? Math.max(it.x, items[i - 1].p + gap + items[i - 1].w) : it.x; });
+      for (let i = items.length - 1; i >= 0; i--) items[i].p = Math.min(items[i].p, i < items.length - 1 ? items[i + 1].p - gap - items[i].w : laneW - 7 - items[i].w);
+      items.forEach(it => { const n = it.p - it.x; if (Math.abs(n) > 0.4) it.el.style.marginLeft = n.toFixed(1) + "px"; });
+    };
 
-    // ruler
+    // ruler: minute ticks, a label every 5 minutes
     add(h("div", "ln-label", ""), 1);
     const ruler = add(h("div", "lane ruler"), 1);
-    const hasClock = !NS && (!REAL || G.role === "Jungle"), nearClock = 40 / Math.max(300, tl.clientWidth - 104) * DUR;   // A14: the 3:00 label wins over a tick label within 40 px
+    const hasClock = !NS && DUR > 200 && (G.role === "Jungle" || (!REAL && G.role == null)), nearClock = 40 / laneW * DUR;   // A14: the 3:00 label wins over a tick label within 40 px
     for (let m = 0; m * 60 <= DUR; m++) {
       const t = h("i", "tick" + (m % 5 === 0 ? " five" : "")); t.style.left = pct(m * 60); ruler.appendChild(t);
-      if (m % 5 === 0 && m > 0 && !(hasClock && Math.abs(m * 60 - 180) < nearClock)) { const l = h("span", "tlab", mmss(m * 60)); l.style.left = pct(m * 60); ruler.appendChild(l); }
+      if (m % 5 === 0 && m > 0 && !(hasClock && Math.abs(m * 60 - 180) < nearClock)) { const l = h("span", "tlab", mmss(m * 60)); l.style.left = pct(m * 60); ruler.appendChild(l); tickLabs.push([l, m * 60]); }
     }
-    if (hasClock) { const c3 = h("span", "clock", "3:00 CLEAR"); c3.style.left = pct(180); ruler.appendChild(c3); }
+    if (hasClock) { const c3 = h("span", "clock", "3:00 clear"); c3.style.left = pct(180); c3.title = "Full clear by 3:00 = 24 jungle CS"; ruler.appendChild(c3); }
 
-    // YOU lane: kills, deaths, assists
     let you = null, obj = null;
     if (!NS) {
-    add(h("div", "ln-label", "You"), 2);
-    you = add(h("div", "lane"), 2);
-    let last = [-1e9, -1e9];
-    G.events.filter(e => ["kill", "death", "assist"].includes(e.kind) && inDur(e)).forEach(e => {
-      let row = 0; if (e.game_s - last[0] < 26) row = (e.game_s - last[1] < 26) ? 0 : 1;
-      last[row] = e.game_s;
-      const m = mk("em " + e.kind, ic(e.kind, evColor(e), e.kind === "assist" ? 12 : 15), e.game_s, `${m_ss(e.game_s)}  ${e.label}`, e.t - 2);
-      m.style.top = row ? "var(--r2, 15px)" : "2px"; you.appendChild(m);
-    });
+      // YOU: kills and assists on the top row, deaths on the row under them; the label is the K / D / A in the same colours
+      const k = G.glance.kda;
+      add(h("div", "ln-label you", `<span>You</span><span class="kda"><b class="good">${k[0]}</b><i>/</i><b class="bad">${k[1]}</b><i>/</i><b class="neu">${k[2]}</b></span>`), 2);
+      you = add(h("div", "lane you2"), 2);
+      const up = [], down = [];
+      G.events.filter(e => ["kill", "death", "assist"].includes(e.kind) && inDur(e)).forEach(e => {
+        const lo = e.kind === "death";
+        const m = mk("em " + e.kind + (lo ? " lo" : " hi"), ic(e.kind, evColor(e), e.kind === "assist" ? 12 : 14), e.game_s, `${m_ss(e.game_s)}  ${e.label}`, e.t - 2);
+        (lo ? down : up).push({ gs: e.game_s, w: 0, el: m });
+        you.appendChild(m);
+      });
+      spread(up, 13); spread(down, 13);
 
-    // OBJ lane: ours above, theirs below, taker unclear in the middle
-    add(h("div", "ln-label", `Objectives`), 3);
-    obj = add(h("div", "lane"), 3);
-    obj.appendChild(h("div", "midline"));
-    const groups = [];
-    G.events.filter(e => (e.kind === "objective" || e.kind === "building") && inDur(e)).forEach(e => {
-      const g = groups[groups.length - 1];
-      if (g && evKind(g.e) === evKind(e) && objSide(g.e) === objSide(e) && e.game_s - g.last < 30) { g.n++; g.last = e.game_s; }
-      else groups.push({ e, n: 1, last: e.game_s });
-    });
-    const lastObj = { ours: -1e9, theirs: -1e9, unk: -1e9 };
-    groups.forEach(g => {
-      const e = g.e, side = objSide(e);
-      const m = mk("obj " + side, ic(evKind(e), evColor(e), 14) + (g.n > 1 ? `<span class="n">×${g.n}</span>` : ""), e.game_s,
-        `${m_ss(e.game_s)}  ${e.label}${g.n > 1 ? " ×" + g.n : ""} · ${side === "unk" ? "taker unclear in the game data" : side === "ours" ? "our team" : "their team"}${e.mine ? " · you took part" : ""}`, e.t - 3);
-      if (e.game_s - lastObj[side] < 20) m.style.marginLeft = "12px"; lastObj[side] = e.game_s;
-      m.style.top = side === "theirs" ? "14px" : side === "unk" ? "7px" : "0px";
-      obj.appendChild(m);
-    });
+      // OBJECTIVES: "We took" row over "They took" row; epic monsters full size, towers and inhibitors smaller; taker
+      // unclear in the game data (killer 0) sits grey between the rows
+      add(h("div", "ln-label obj", `<span class="ours">We took</span><span class="theirs">They took</span>`), 3);
+      obj = add(h("div", "lane obj2"), 3);
+      const groups = [];
+      G.events.filter(e => (e.kind === "objective" || e.kind === "building") && inDur(e)).forEach(e => {
+        const g = groups[groups.length - 1];
+        if (g && evKind(g.e) === evKind(e) && objSide(g.e) === objSide(e) && e.game_s - g.last < 30) { g.n++; g.last = e.game_s; }
+        else groups.push({ e, n: 1, last: e.game_s });
+      });
+      const rowsP = { ours: [], theirs: [], unk: [] };
+      groups.forEach(g => {
+        const e = g.e, side = objSide(e), small = e.kind === "building";
+        const m = mk("obj " + side + (small ? " bld" : ""), ic(evKind(e), evColor(e), small ? 12 : 14), e.game_s,
+          `${m_ss(e.game_s)}  ${e.label}${g.n > 1 ? " ×" + g.n : ""} · ${side === "unk" ? "taker unclear in the game data" : side === "ours" ? "our team took it" : "their team took it"}${e.mine ? " · you took part" : ""}`, e.t - 3);
+        if (g.n > 1) m.insertAdjacentHTML("beforeend", `<span class="n">×${g.n}</span>`);   // the count takes room to the right
+        rowsP[side].push({ gs: e.game_s, w: g.n > 1 ? 16 : 0, el: m });
+        obj.appendChild(m);
+      });
+      Object.values(rowsP).forEach(r => spread(r, 15));
     }
 
-    // MARKS + NOTES lane
-    add(h("div", "ln-label", `Notes`), NS ? 2 : 4);
-    const nl = add(h("div", "lane"), NS ? 2 : 4);
+    // NOTES + F3 marks: the note's text runs to the right while there is room before the next one
+    add(h("div", "ln-label", `<span>Notes</span>`), NS ? 2 : 4);
+    const nl = add(h("div", "lane notes3"), NS ? 2 : 4);
     nl.id = "notesLane";
-    notesLane(nl, mk);
+    notesLane(nl);
 
-    // CURVE
+    // GOLD: one measure, its own scale
     if (!NS) {
-      add(h("div", "curve-label", `
-        <div class="lbl-caps">Gold diff</div>
-        <div class="k"><i class="sw area"></i>Team</div>
-        <div class="k" title="You v ${esc(G.opponent)}"><i class="sw line"></i>You v opp</div>`), 5);
+      const lab = add(h("div", "curve-label g3"), 5);
+      lab.id = "goldLab";
+      goldLabel(lab);
       const cv = add(h("div", "curve"), 5);
       cv.id = "curve";
       requestAnimationFrame(() => drawCurve(cv));
+      // any later size change (full screen, T, the rail, the window) redraws the plot and re-fits the note texts
+      if (CURVE.ro) CURVE.ro.disconnect();
+      if (window.ResizeObserver) (CURVE.ro = new ResizeObserver(() => {
+        if (!CURVE.W || (Math.abs(cv.clientWidth - CURVE.W) < 1 && Math.abs(cv.clientHeight - CURVE.H) < 1)) return;
+        drawCurve(cv); const n = $("#notesLane"); if (n) notesLane(n);
+      })).observe(cv);
     }
 
     (NS ? [ruler, nl] : [ruler, you, obj, nl]).forEach(lane => {
@@ -495,70 +587,121 @@
     el.addEventListener("pointermove", ev => { if (SCR) return; S.hoverGs = Math.max(0, Math.min(DUR, gsAt(ev.clientX))); readout(); });
     el.addEventListener("pointerleave", () => { if (S.hoverGs != null) { S.hoverGs = null; readout(); } });
   }
-  function notesLane(nl, mk) {
+  // (the second argument, a marker maker, is ignored: notes markers carry their text, so the lane builds its own)
+  function notesLane(nl) {
     nl.querySelectorAll(".mk").forEach(x => x.remove());
-    openMarks().filter(x => gsOf(x.t) <= DUR + 1).forEach(x => nl.appendChild(mk("nt f3", ic("mark", COL.mark, 13), gsOf(x.t), `${m_ss(gsOf(x.t))}  ${MK()} mark, no note yet`, x.t)));
-    S.notes.filter(x => gsOf(x.t) <= DUR + 1).forEach(x => nl.appendChild(mk("nt", ic("note", COL.note, 13), gsOf(x.t), `${m_ss(gsOf(x.t))}  ${x.text}`, x.t)));
+    const W = nl.clientWidth || Math.max(300, $("#timeline").clientWidth - LABW);
+    const items = openMarks().filter(x => gsOf(x.t) <= DUR + 1).map(x => ({ t: x.t, f3: true, text: `${MK()} mark` }))
+      .concat(S.notes.filter(x => gsOf(x.t) <= DUR + 1).map(x => ({ t: x.t, f3: false, text: x.text })))
+      .sort((a, b) => a.t - b.t);
+    items.forEach((x, i) => {
+      const gs = gsOf(x.t), px = Math.max(0, Math.min(DUR, gs)) / DUR * W;
+      const next = items[i + 1] ? Math.max(0, Math.min(DUR, gsOf(items[i + 1].t))) / DUR * W : W;
+      const room = Math.min(next, W) - px - 22;
+      const cl = x.f3 ? "nt f3" : "nt";
+      const m = h("button", "mk " + cl, ic(x.f3 ? "mark" : "note", x.f3 ? COL.mark : COL.note, 12) + (room >= 44 ? `<span class="tx" style="max-width:${Math.min(320, room).toFixed(0)}px">${esc(x.text)}</span>` : ""));
+      m.style.left = pct(gs);
+      m.title = `${m_ss(gs)}  ${x.f3 ? MK() + " mark, no note yet" : x.text}`;
+      m.onclick = ev => { ev.stopPropagation(); jump(x.t, leadOf(cl)); };
+      nl.appendChild(m);
+    });
   }
 
+  // the gold label column: what is measured, the switch, the value at the playhead (or under the pointer)
+  function goldLabel(lab) {
+    const youOK = goldYouOK(), v = goldKey() === "teamGoldDiff" ? "team" : "you";
+    lab.innerHTML = `<div class="lbl">Gold lead <i class="ginfo" title="From the League client's match timeline, which has every player's gold once a minute; between minutes the line is straight and the number is interpolated (rounded to 10). A gold lead, not a win probability.">ⓘ</i></div>`
+      + (youOK ? `<div class="gsw" role="group" aria-label="Which gold lead">
+          <button type="button" data-v="team" class="${v === "team" ? "on" : ""}" title="Our team's gold minus theirs">Team</button>
+          <button type="button" data-v="you" class="${v === "you" ? "on" : ""}" title="Your gold minus ${esc(G.opponent)}'s (${esc(G.oppRole)})">You</button></div>` : "")
+      + `<div class="gval neu" id="goldVal">±0</div>`
+      + (!youOK ? `<div class="gsub">team vs team</div>` : v === "you" ? `<div class="gsub">vs ${esc(G.opponent)}</div>` : "");
+    lab.querySelectorAll(".gsw button").forEach(b => b.onclick = () => {
+      if (S.goldView === b.dataset.v) return;
+      S.goldView = b.dataset.v; pref("goldView", S.goldView);
+      goldLabel(lab); const cv = $("#curve"); if (cv) drawCurve(cv);
+    });
+    calm(lab);
+  }
+  const niceStep = x => [500, 1000, 2000, 3000, 4000, 5000, 10000, 15000, 20000].find(s => s >= x) || 50000;
+  const kGold = v => { const a = Math.abs(v); return (v > 0 ? "+" : v < 0 ? "−" : "") + (a >= 1000 ? (a / 1000).toFixed(a % 1000 ? 1 : 0) + "k" : a); };
   function drawCurve(cv) {
     if (!ser.length) return;
-    const W = cv.clientWidth, H = cv.clientHeight, pad = CURVE.pad;
-    const mid = H / 2, amp = H / 2 - pad;
-    const teamMax = Math.max(1, ...ser.map(s => Math.abs(s.teamGoldDiff)));
-    const youMax = Math.max(1, ...ser.map(s => Math.abs(s.goldDiffVsOpp)));
-    const TS = Math.ceil(teamMax / 2000) * 2000, YS = Math.ceil(youMax / 1000) * 1000;
-    Object.assign(CURVE, { W, H, mid, amp, TS, YS });
+    const W = cv.clientWidth, H = cv.clientHeight, pad = CURVE.pad, key = goldKey(), team = key === "teamGoldDiff";
+    const vals = ser.map(s => s[key]);
+    // the scale fits this game (League of Graphs: zero sits near the top when one side led all game) with 10 % headroom;
+    // each side keeps at least 18 px so "ahead" and "behind" are always there to read; gridlines every round step
+    let hi = Math.max(0, ...vals) * 1.1, lo = Math.min(0, ...vals) * 1.1;
+    if (hi - lo < 1000) { hi = Math.max(hi, 500); lo = Math.min(lo, -500); }
+    const f = Math.min(0.45, 18 / Math.max(40, H - 2 * pad));
+    if (hi / (hi - lo) < f) hi = f * -lo / (1 - f);
+    if (-lo / (hi - lo) < f) lo = -f * hi / (1 - f);
+    const step = niceStep(Math.max(hi, -lo) / Math.max(2.2, (H - 2 * pad) / 45));   // a gridline every ~45 px or more
+    const y = v => pad + (hi - v) / (hi - lo) * (H - 2 * pad), z = y(0);
     const x = m => Math.min(W, m * 60 / DUR * W);
-    const yT = v => mid - v / TS * amp, yY = v => mid - v / YS * amp;
-    const pts = ser.map(s => [x(s.min), s]);
-    pts.push([W, ser[ser.length - 1]]);
-    const area = `M0 ${mid} ` + pts.map(([px, s]) => `L${px.toFixed(1)} ${yT(s.teamGoldDiff).toFixed(1)}`).join(" ") + ` L${W} ${mid} Z`;
-    const line = pts.map(([px, s], i) => `${i ? "L" : "M"}${px.toFixed(1)} ${yY(s.goldDiffVsOpp).toFixed(1)}`).join(" ");
-    let grid = "";
+    Object.assign(CURVE, { W, H, y });
+    const pts = ser.map(s => [x(s.min), y(s[key])]);
+    if (pts[pts.length - 1][0] < W) pts.push([W, pts[pts.length - 1][1]]);
+    const line = pts.map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(1)} ${py.toFixed(1)}`).join(" ");
+    const area = `M0 ${z.toFixed(1)} ` + pts.map(([px, py]) => `L${px.toFixed(1)} ${py.toFixed(1)}`).join(" ") + ` L${W} ${z.toFixed(1)} Z`;
+    let grid = "", labs = "";
     for (let m = 5; m * 60 <= DUR; m += 5) grid += `<line x1="${x(m)}" x2="${x(m)}" y1="0" y2="${H}" stroke="#211D2B" stroke-width="1"/>`;
+    const who = team ? ["our team ahead", "their team ahead"] : ["you ahead", esc(G.opponent) + " ahead"];
+    for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+      if (!v) continue;
+      const gy = y(v); if (gy < 3 || gy > H - 3) continue;
+      grid += `<line x1="0" x2="${W}" y1="${gy.toFixed(1)}" y2="${gy.toFixed(1)}" stroke="#2A2538" stroke-width="1" stroke-dasharray="2 4"/>`;
+      labs += `<span class="gax num ${v > 0 ? "good" : "bad"}" style="top:${(gy - 6).toFixed(0)}px">${kGold(v)}</span>`;
+    }
+    // who is ahead on each side, in the corners (ESPN puts each team at its edge of the chart)
+    labs += `<span class="gax side good" style="top:3px">▲ ${who[0]}</span><span class="gax side bad" style="bottom:3px">▼ ${who[1]}</span>`;
     cv.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-      <defs><clipPath id="cAbove"><rect x="0" y="0" width="${W}" height="${mid}"/></clipPath><clipPath id="cBelow"><rect x="0" y="${mid}" width="${W}" height="${H - mid}"/></clipPath></defs>
+      <defs><clipPath id="cAbove"><rect x="0" y="0" width="${W}" height="${Math.max(0, z)}"/></clipPath><clipPath id="cBelow"><rect x="0" y="${z}" width="${W}" height="${Math.max(0, H - z)}"/></clipPath></defs>
       ${grid}
-      <path d="${area}" fill="rgba(76,195,138,.20)" clip-path="url(#cAbove)"/>
-      <path d="${area}" fill="rgba(232,86,108,.16)" clip-path="url(#cBelow)"/>
-      <path d="${area}" fill="none" stroke="rgba(232,86,108,.45)" stroke-width="1" clip-path="url(#cBelow)"/>
-      <path d="${area}" fill="none" stroke="rgba(76,195,138,.6)" stroke-width="1" clip-path="url(#cAbove)"/>
-      <line x1="0" x2="${W}" y1="${mid}" y2="${mid}" stroke="#4a4360" stroke-width="1"/>
-      <path d="${line}" fill="none" stroke="#C2B6EC" stroke-width="2" stroke-linejoin="round"/>
+      <path d="${area}" fill="rgba(76,195,138,.22)" clip-path="url(#cAbove)"/>
+      <path d="${area}" fill="rgba(232,86,108,.2)" clip-path="url(#cBelow)"/>
+      <line x1="0" x2="${W}" y1="${z.toFixed(1)}" y2="${z.toFixed(1)}" stroke="#6E6684" stroke-width="1"/>
+      <path d="${line}" fill="none" stroke="#4CC38A" stroke-width="2" stroke-linejoin="round" clip-path="url(#cAbove)"/>
+      <path d="${line}" fill="none" stroke="#E8566C" stroke-width="2" stroke-linejoin="round" clip-path="url(#cBelow)"/>
     </svg>
-    <span class="axis" style="left:4px;top:1px;color:#6f9f86">team +${k1(TS)}</span>
-    <span class="axis" style="left:4px;bottom:1px;color:#b07280">team −${k1(TS)}</span>
-    <span class="axis" style="right:4px;top:1px;color:var(--p-lt)">you +${k1(YS)}</span>
-    <span class="axis" style="right:4px;bottom:1px;color:var(--p-lt)">you −${k1(YS)}</span>
-    <span class="axis honest">per-minute frames · not a win probability</span>
-    <div class="readout" id="readout"></div>
-    <div class="hoverline" id="hoverline"></div>`;
-    G.events.filter(e => (e.kind === "kill" || e.kind === "death") && e.game_s <= DUR + 1).forEach(e => {
-      const d = h("button", "cdot " + e.kind); d.style.left = (e.game_s / DUR * W) + "px"; d.style.top = yY(interp(e.game_s, "goldDiffVsOpp")) + "px";
-      d.title = `${m_ss(e.game_s)}  ${e.label}`; d.onclick = ev => { ev.stopPropagation(); jump(e.t, leadOf(e.kind)); };
-      cv.appendChild(d);
-    });
+    ${labs}<span class="gax zero" style="top:${(z - 6).toFixed(0)}px">even</span>
+    <i class="gdot" id="gdot"></i><span class="gtag" id="gtag"></span>`;
     if (!cv._scrub) { cv._scrub = true; laneScrub(cv); }
-    readout();
+    readout(true);
   }
   function interp(gs, k) { const m = Math.max(0, gs / 60), a = Math.min(ser.length - 1, Math.floor(m)), b = Math.min(ser.length - 1, a + 1), f = m - a; const va = at(a, k), vb = at(b, k); return va + (vb - va) * Math.min(1, f); }
+  // a ruler label under the playhead's or the pointer's time chip fades out instead of showing through half covered
+  let tickLabs = [];
+  function tickClear() {
+    if (!tickLabs.length || !curW) return;
+    const a = gsOf(S.t), b = S.hoverGs, lim = 46 / curW * DUR;
+    tickLabs.forEach(([el, gs]) => { const hide = Math.abs(gs - a) < lim || (b != null && Math.abs(gs - b) < lim); if (el._h !== hide) { el._h = hide; el.style.opacity = hide ? "0" : ""; } });
+  }
   function hoverTime() {                    // the time under the pointer over any lane: a line through all of them + a chip
+    tickClear();
     const hv = $("#hv"); if (!hv) return;
     if (S.hoverGs == null) { if (hv.style.display !== "none") hv.style.display = "none"; return; }
     if (!curW) curW = hv.parentElement.clientWidth;
     hv.style.display = "block"; hv.style.transform = `translateX(${Math.round(Math.max(0, Math.min(DUR, S.hoverGs)) / DUR * curW)}px)`;
     const c = hv.firstChild, t = mmss(S.hoverGs); if (c.textContent !== t) c.textContent = t;
   }
-  function readout() {
+  // the gold value at the pointer (while over the timeline) or else at the playhead: the label column's number, a dot on
+  // the line, and while pointing a tag beside the dot. Rounded to 10 gold: between the minute frames it is interpolated.
+  function readout(force) {
     hoverTime();
-    const ro = $("#readout"); if (!ro || G.statless) return;
-    const gs = S.hoverGs != null ? S.hoverGs : gsOf(S.t);
-    const T = Math.round(interp(gs, "teamGoldDiff")), Y = Math.round(interp(gs, "goldDiffVsOpp"));
-    const html = `<b>${mmss(gs)}</b><span>Team <b class="${cls(T)}">${signed(T)}</b></span><span>You v ${esc(G.opponent)} <b class="${cls(Y)}">${signed(Y)}</b></span>`;
-    if (ro._html !== html) { ro._html = html; ro.innerHTML = html; }
-    const hl = $("#hoverline");
-    if (hl) { if (S.hoverGs != null) { hl.style.display = "block"; hl.style.left = (S.hoverGs / DUR * CURVE.W) + "px"; } else hl.style.display = "none"; }
+    if (!G || G.statless) return;
+    const gv = $("#goldVal"); if (!gv) return;
+    const hov = S.hoverGs != null, gs = Math.max(0, Math.min(DUR, hov ? S.hoverGs : gsOf(S.t))), key = goldKey();
+    const raw = interp(gs, key), v = Math.round(raw / 10) * 10, txt = signed(v), c = cls(v);
+    if (force || gv._t !== txt) { gv._t = txt; gv.textContent = txt; gv.className = "gval " + c; }
+    const dot = $("#gdot"), tag = $("#gtag"); if (!dot || !CURVE.W) return;
+    const px = Math.round(gs / DUR * CURVE.W), py = Math.round(CURVE.y(raw));
+    const pos = `translate(${px}px, ${py}px)`;
+    if (dot._p !== pos + c) { dot._p = pos + c; dot.style.transform = pos; dot.className = "gdot " + c; }
+    if (hov) {
+      const tc = "gtag on " + c + (px > CURVE.W - 90 ? " l" : "") + (py < 22 ? " dn" : "");
+      if (tag._p !== pos + tc + txt) { tag._p = pos + tc + txt; tag.style.transform = pos; tag.className = tc; tag.textContent = txt; }
+    } else if (tag._p) { tag._p = ""; tag.className = "gtag"; }
   }
   // Perf (audit wave 1, measured on Jason's PC): moving the playhead with `left` every frame at 165 Hz forced layout +
   // a repaint of the whole timeline (WebView2 GPU process ~125% of a core). Now: a compositor-only transform, written
@@ -576,11 +719,17 @@
     }
     if (txt !== curTxt || force) { curTxt = txt; $("#curChip").textContent = txt; readout(); }
   }
-  // A8: maximised = the window covers the work area (a few px of slack for the invisible borders)
+  // A8: maximised = the viewport covers the work area (a few px of slack for the invisible borders). innerWidth/innerHeight,
+  // not outerWidth: after an OS restore the resize event fires while outerWidth still reads the old size (real-window test:
+  // ev 1920/1384, rAF 1920/1384, +100 ms 1384/1384), so the icon stuck on Restore. The viewport is already the new size, and
+  // a second check ~150 ms later catches anything that still lags. The window is frameless, so viewport = window.
+  let maxTimer = 0;
   function syncMax() {
     if (!REAL) return;
-    const m = outerWidth >= screen.availWidth - 12 && outerHeight >= screen.availHeight - 12;
+    const m = innerWidth >= screen.availWidth - 12 && innerHeight >= screen.availHeight - 12;
     if (m !== S.max) { S.max = m; titlebar(); }
+    clearTimeout(maxTimer);
+    maxTimer = setTimeout(() => { const m2 = innerWidth >= screen.availWidth - 12 && innerHeight >= screen.availHeight - 12; if (m2 !== S.max) { S.max = m2; titlebar(); } }, 150);
   }
   addEventListener("resize", () => { syncMax(); curW = 0; SK.w = 0; updateCursor(true); seekPaint(true); });
 
@@ -735,6 +884,7 @@
     return "No stats for this game yet.";
   }
   function gameHead() {
+    calm($("#gameHead"));
     if (G.statless) {
       $("#gameHead").innerHTML = `
         <div class="eyebrow">${G.queue ? `<span>${esc(G.queue)}</span>` : ""}<span class="eb-date">${dateShort(G.date)}</span>${keepHTML()}</div>
@@ -767,17 +917,20 @@
 
   const TABS = [["glance", "Glance"], ["fight", "Fighting"], ["econ", "Economy"], ["vision", "Vision"], ["obj", "Objectives"], ["board", "Scoreboard"]];
   function tabs() {
-    const n = $("#tabs"), fi = focusIdx(n); n.innerHTML = "";
+    const n = $("#tabs"), fi = focusIdx(n); n.innerHTML = ""; calm(n);
     n.style.display = G.statless ? "none" : "";
     if (G.statless) return;
     TABS.forEach(([id, label]) => { const b = h("button", "tab" + (S.tab === id ? " on" : ""), label); b.onclick = () => { S.tab = id; tabs(); tabBody(); }; n.appendChild(b); });
     focusBack(n, fi);
   }
   function tabBody() {
-    const b = $("#tabBody"); b.innerHTML = ""; b.scrollTop = 0;
+    const b = $("#tabBody"), same = b.dataset.tab === S.tab && b.dataset.game === String(G.id), keep = b.scrollTop;
+    b.innerHTML = ""; b.dataset.tab = S.tab; b.dataset.game = String(G.id);
     if (G.statless) return statlessPanel(b);
     ({ glance, fight, econ, vision, obj: objectives, board })[S.tab](b);
     b.querySelectorAll("[data-t]").forEach(el => el.onclick = () => jump(+el.dataset.t, 6));
+    b.scrollTop = same ? keep : 0;
+    if (!same) { b.classList.remove("enter"); void b.offsetWidth; b.classList.add("enter"); }
   }
   function statlessPanel(b) {
     const s = h("section", "sec nostat");
@@ -793,10 +946,11 @@
     };
   }
 
-  function objBlock() {
+  function objBlock(only) {
     const o = G.glance.objectives;
     const heraldEv = G.events.find(e => e.monster === "RIFTHERALD");
-    const rows = [["HORDE", "Voidgrubs", o.grubs], ["DRAGON", "Dragons", o.dragons], ["BARON_NASHOR", "Baron", o.baron], ["building", "Towers", o.towers], ["RIFTHERALD", "Herald", o.herald]];
+    const rows = [["HORDE", "Voidgrubs", o.grubs], ["DRAGON", "Dragons", o.dragons], ["BARON_NASHOR", "Baron", o.baron], ["building", "Towers", o.towers], ["RIFTHERALD", "Herald", o.herald]]
+      .filter(r => !only || only.includes(r[0]));
     return `<div class="obl">${rows.map(([gk, name, d]) => {
       const v = gk === "RIFTHERALD" ? "neu" : cls(d.ours - d.theirs);
       let mine;
@@ -820,11 +974,13 @@
     }).join("");
     return `<div class="dlab" style="height:${Math.max(1, ends.length) * 24}px">${out}</div>`;
   }
-  function deathsSec() {
+  // rift = false (ARAM, Arena, Practice Tool): the count isn't judged red and the 14:00 split (Rift plates) becomes a rate
+  function deathsSec(rift = true) {
     const gl = G.glance, s1 = h("section", "sec");
     s1.innerHTML = `<h4>Deaths <span>click a time to jump</span></h4>
-      <div class="dz"><span class="big bad">${gl.deaths.total}</span><div class="dz-r">
-        <div class="dz-split"><b>${gl.deaths.before14}</b> before 14:00 <span class="sep">·</span> <b>${after14}</b> after <span class="sep">·</span> ${after14Rate.toFixed(1)} per 10 min after</div>
+      <div class="dz"><span class="big ${rift ? "bad" : ""}">${gl.deaths.total}</span><div class="dz-r">
+        <div class="dz-split">${rift ? `<b>${gl.deaths.before14}</b> before 14:00 <span class="sep">·</span> <b>${after14}</b> after <span class="sep">·</span> ${after14Rate.toFixed(1)} per 10 min after`
+          : `<b>${(gl.deaths.total / Math.max(1, DUR / 600)).toFixed(1)}</b> per 10 min`}</div>
         <div class="strip"><span class="half" style="left:${pct(840)}"></span>${deaths.map(d => `<span class="sk" style="left:${pct(d.game_s)}" data-t="${d.t - 2}" title="${m_ss(d.game_s)} ${esc(d.label)}">${ic("death", COL.bad, 13)}</span>`).join("")}</div>
         ${deathLabels()}
       </div></div>`;
@@ -841,8 +997,13 @@
         <tr><td class="k">XP</td>${cell(at(10, "xpDiffVsOpp"), `lvl ${f10m.level} v ${f10o.level}`)}${cell(v.xp15[0] - v.xp15[1], `${k1(v.xp15[0])} v ${k1(v.xp15[1])}`)}</tr></table>`;
     return s2;
   }
-  function objSec() { return h("section", "sec", `<h4>Objectives <span>ours – theirs · were you there</span></h4>` + objBlock()); }
-  function glance(b) { b.appendChild(deathsSec()); b.appendChild(leadSec()); b.appendChild(objSec()); }
+  function objSec(only) { return h("section", "sec", `<h4>Objectives <span>ours – theirs${only ? "" : " · were you there"}</span></h4>` + objBlock(only)); }
+  // the blocks that mean something in the game's queue (wave 3): ARAM = deaths + towers, Arena / Practice Tool = deaths
+  function glanceSecs(g) {
+    const m = modeOf(g);
+    return laneGame(g) ? [deathsSec(), leadSec(), objSec()] : m === "aram" ? [deathsSec(false), objSec(["building"])] : [deathsSec(false)];
+  }
+  function glance(b) { glanceSecs(G).forEach(sec => b.appendChild(sec)); }
 
   function cmpBlock(rows, names) {
     const [la, lb] = names || ["You", G.opponent];
@@ -990,7 +1151,7 @@
   /* ================= NOTES (a column at the bottom of the right panel, in both modes) ================= */
   let delArm = null;
   function notes() {
-    const n = $("#notes"); n.innerHTML = "";
+    const n = $("#notes"); n.innerHTML = ""; calm(n);
     const om = openMarks();
     const hd = h("div", "notes-hd", `<span class="lbl-caps">Notes</span>
       <span class="c">${S.notes.length} note${S.notes.length === 1 ? "" : "s"}${om.length ? ` · <span class="f3">${om.length} ${esc(MK())} to fill</span>` : ""}</span>`);
@@ -1000,7 +1161,7 @@
     const list = h("div", "nlist");
     const items = [...S.notes.map(x => ({ ...x, kind: "note" })), ...om.map(x => ({ ...x, kind: "mark" }))];
     if (S.editing && S.editing.id == null) items.push({ t: S.editing.t, kind: "edit" });
-    if (!items.length) list.appendChild(h("div", "nempty", `No notes yet. Press <kbd>N</kbd> to write one at the cursor${REAL ? "; ${esc(MK())} marks from the game show up here too" : ""}.`));
+    if (!items.length) list.appendChild(h("div", "nempty", `No notes yet. Press <kbd>N</kbd> to write one at the cursor${REAL ? `; ${esc(MK())} marks from the game show up here too` : ""}.`));
     items.sort((a, b) => a.t - b.t).forEach(it => {
       const editing = it.kind === "edit" || (it.kind === "note" && S.editing && S.editing.id === it.id);
       const r = h("div", "nrow " + (editing ? "edit" : it.kind));
@@ -1176,17 +1337,27 @@
   }
   function setVideo() {
     const v = VID(), src = asset(G.video.src);
-    if (v.getAttribute("src") !== src) { v.pause(); S.playing = false; v.preload = REAL ? "metadata" : "none"; v.setAttribute("src", src); }
+    if (v.getAttribute("src") !== src) {
+      v.pause(); S.playing = false; v.preload = REAL ? "metadata" : "none"; v.classList.remove("vready"); v.setAttribute("src", src);
+      const ready = () => v.classList.add("vready");
+      v.addEventListener("loadeddata", ready, { once: true }); v.addEventListener("seeked", ready, { once: true });
+      setTimeout(() => v.classList.add("vready"), 1200);       // never leave it hidden
+    }
     v.playbackRate = S.speed;
     setPoster(); applyAudio();
   }
+  let seekSkipped = false;   // the app's last seek could not be written to the video (not loaded / out of range): S.t is the truth then
   function togglePlay() {
     const v = VID();
     if (S.playing) { v.pause(); S.playing = false; savePos(); }
     else {
+      // Take the video's own position unless the app has a seek still to apply (vsPend): a seek the app didn't make (media key,
+      // OS media overlay, script) must not be undone by writing the stored S.t back (real-window test: seek to 300 s, Space -> 426 s).
+      if (vsPend == null && !seekSkipped && v.readyState > 0 && isFinite(v.currentTime)) S.t = clipStart() + v.currentTime;
+      seekSkipped = false;
       const off = S.t - clipStart();
       if (off < 0 || (v.duration && off > v.duration)) S.t = clipStart();
-      try { v.currentTime = S.t - clipStart(); } catch (e) { /* not loaded */ }
+      try { if (vsPend != null || Math.abs(v.currentTime - (S.t - clipStart())) > 0.05) v.currentTime = S.t - clipStart(); } catch (e) { /* not loaded */ }
       const p = v.play(); S.playing = true; playLoop();
       // AbortError = a pause or a new seek arrived before play() finished (a mark row seeks, plays, then opens the note box): not a failure (A2)
       if (p && p.catch) p.catch(e => { if (e && e.name === "AbortError") return; S.playing = false; transport(); if (REAL) toast("This video can't play here (no H.264 decoder in this browser?)", true); });
@@ -1214,7 +1385,8 @@
     vsPend = null; S.jumpT = null;
     const v = VID(), vmax = v.duration && isFinite(v.duration) ? clipStart() + v.duration : DUR + OFF;
     S.t = Math.max(REAL ? 0 : OFF, Math.min(REAL ? vmax : DUR + OFF, t));
-    if (v.readyState > 0) { const off = S.t - clipStart(); if (off >= 0 && off <= v.duration) v.currentTime = off; }
+    seekSkipped = true;
+    if (v.readyState > 0) { const off = S.t - clipStart(); if (off >= 0 && off <= v.duration) { v.currentTime = off; seekSkipped = false; } }
     if (!S.playing) setPoster();
     tick(); syncAudio(true);
   }
@@ -1292,11 +1464,13 @@
   const FILTER_FROM = 6;
   const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
   function filtered() {
-    if (lib.length < FILTER_FROM) return lib;
-    return lib.filter(g => (S.fChamp === "" || g.champion === S.fChamp) && (!S.fMarked || g.marks || g.notes) && (!S.fKept || g.kept));
+    const base = lib.filter(inMode);
+    if (lib.length < FILTER_FROM) return base;
+    return base.filter(g => (S.fChamp === "" || g.champion === S.fChamp) && (!S.fMarked || g.marks || g.notes) && (!S.fKept || g.kept));
   }
-  function champCounts() {
-    const n = {}; lib.forEach(g => { n[g.champion] = (n[g.champion] || 0) + 1; });
+  function champCounts() {          // the champions of the queue tab; a picked champion with none in it stays listed (0)
+    const n = {}; lib.filter(inMode).forEach(g => { n[g.champion] = (n[g.champion] || 0) + 1; });
+    if (S.fChamp && !n[S.fChamp]) n[S.fChamp] = 0;
     return Object.entries(n).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }
   function filterRow() {
@@ -1320,21 +1494,36 @@
       $("#app").classList.add("is-empty"); $("#libRetry").onclick = () => initReal(); return;
     }
     if (!lib.length) return emptyView(L);
+    const mk = curMode(), MI = modeInfo(mk), kind = modeKind(mk);
     const rows = filtered(), st = rows.filter(statRow);
     if (!rows.find(g => g.id === S.selId)) S.selId = rows.length ? rows[0].id : S.selId;
     const w = wins(st);
     const avg = (arr, f) => arr.length ? arr.reduce((a, g) => a + f(g), 0) / arr.length : 0;
-    const avgCs = avg(st, g => g.csPerMin), avgD = avg(st, g => g.kda[1]);
-    const statsNote = st.length === rows.length ? plural(st.length, "game") : `counted from ${st.length} of ${plural(rows.length, "game")}: ranked and normal only`;
+    const avgCs = avg(st, g => g.csPerMin), avgD = avg(st, g => g.kda[1]), avgKda = avg(st, g => (g.kda[0] + g.kda[2]) / Math.max(1, g.kda[1]));
+    // the numbers of the tab: W–L except in Arena (placements), deaths judged against 5 only on the Rift, CS/min on the Rift and KDA elsewhere
+    const stat = (v, l, c, t) => `<div class="lv-stat"${t ? ` title="${t}"` : ""}><div class="v ${c || ""}">${v}</div><div class="l">${l}</div></div>`;
+    const nums = !st.length ? "" : [
+      kind === "arena" ? stat(st.length, st.length === 1 ? "Game" : "Games") : stat(`${w}<span style="color:var(--tx3);font-weight:400">–</span>${st.length - w}`, "Wins – losses"),
+      stat(avgD.toFixed(1), "Deaths / game", kind === "rift" ? (avgD <= 5 ? "good" : avgD >= 8 ? "bad" : "") : "", kind === "rift" ? "" : "Not judged against the Rift's 5-death line"),
+      kind === "rift" ? stat(avgCs.toFixed(1), "CS / min") : stat(avgKda.toFixed(2), "KDA", "", "(kills + assists) / deaths, averaged per game"),
+    ].join("");
+    const why = kind === "none" ? (mk === "unknown" ? "these files have no match data and no queue: open the League client and select one to load it" : "Practice Tool and custom games have no result to count")
+      : st.length === rows.length || !rows.length ? "" : mk === "all" ? `counted from ${st.length} of ${plural(rows.length, "game")}: Ranked Solo/Duo, Ranked Flex and Normal only`
+      : `counted from ${st.length} of ${plural(rows.length, "game")}: the rest have no match stats`;
+    const counts0 = modeCounts(), modesUsed = MODES.filter(m => m.key !== "all" && counts0[m.key]).length;
+    const sub = mk === "all" ? `${plural(lib.length, "game")} · newest first · double-click to review`
+      : `<b>${esc(MI.tab)}</b> · ${plural(counts0[mk] || 0, "game")} of ${lib.length} · double-click to review`;
     const head = h("div", "lv-head", `
-      <div><h1>Library</h1><div class="sub">${plural(lib.length, "game")} · newest first · double-click to review</div></div>
-      ${st.length ? `<div class="lv-stats" title="Counted from games with match stats only">
-      <div class="lv-stat"><div class="v">${w}<span style="color:var(--tx3);font-weight:400">–</span>${st.length - w}</div><div class="l">Wins – losses</div></div>
-      <div class="lv-stat"><div class="v ${avgD <= 5 ? "good" : avgD >= 8 ? "bad" : ""}">${avgD.toFixed(1)}</div><div class="l">Deaths / game</div></div>
-      <div class="lv-stat"><div class="v">${avgCs.toFixed(1)}</div><div class="l">CS / min</div></div>
-      ${st.length < rows.length ? `<div class="lv-stat-note">${statsNote}</div>` : ""}</div>` : ""}`);
-    if (lib.length >= FILTER_FROM) head.appendChild(filterRow());
+      <div><h1>Library</h1><div class="sub">${sub}</div></div>
+      ${nums || why ? `<div class="lv-stats" title="Counted from games with match stats only">${nums}${why ? `<div class="lv-stat-note">${why}</div>` : ""}</div>` : ""}`);
     L.appendChild(head);
+    // the filter bar: queue tabs (once there are two queues) + champion / Marked / Kept (from 6 games)
+    if (modesUsed >= 2 || mk !== "all" || lib.length >= FILTER_FROM) {
+      const fb = h("div", "lv-bar");
+      if (modesUsed >= 2 || mk !== "all") fb.appendChild(modeBar());
+      if (lib.length >= FILTER_FROM) fb.appendChild(filterRow());
+      L.appendChild(fb);
+    }
     L.appendChild(h("div", "lv-cols", `<span>Recording</span><span>Champion</span><span>Result</span><span>K / D / A</span><span>CS</span><span>Length</span><span>Marks · notes</span><span></span>`));
     if (S.recording || S.recorder === "recording") {
       L.appendChild(h("div", "lv-day", `<span>Now</span><span></span>`));
@@ -1345,23 +1534,24 @@
         <div><div class="len">${S.recording ? "14:32" : "live"}</div><div>so far</div></div>
         <div>${S.recording ? `<span class="cnt"><span class="has">${ic("mark", COL.mark, 12)}1</span></span>` : ""}<div style="font-size:12px;color:var(--tx2);margin-top:4px">Press ${esc(MK())} in game to mark a moment</div></div><div></div>`));
     }
-    if (!rows.length) L.appendChild(h("div", "na", `<p style="padding:20px 4px;font-size:14px">No games match these filters.</p>`));
+    if (!rows.length) L.appendChild(h("div", "na", `<p style="padding:20px 4px;font-size:14px">${!lib.some(inMode) ? `No ${esc(MI.tab)} games yet.` : "No games match these filters."}</p>`));
     let day = null;
     rows.forEach((g, i) => {
       const dk = dayKey(g.date);
       if (dk !== day) {
-        day = dk; const same = rows.filter(x => dayKey(x.date) === dk && statRow(x)), w2 = wins(same);
+        day = dk; const same = kind === "arena" ? [] : rows.filter(x => dayKey(x.date) === dk && statRow(x)), w2 = wins(same);
         L.appendChild(h("div", "lv-day", `<span>${weekday(g.date)} ${dk}</span><span class="wl">${same.length < 2 ? "" : `${w2 ? `<span class="w" title="${plural(w2, "win")}">${w2}W</span>` : ""}${same.length - w2 ? `<span class="l" title="${plural(same.length - w2, "loss", "losses")}">${same.length - w2}L</span>` : ""}`}</span>`));
       }
-      const r = h("div", "lr " + rowTint(g) + (g.id === S.selId ? " sel" : ""));
+      const r = h("div", "lr " + rowTint(g) + (g.id === S.selId ? " sel" : "")); r.dataset.id = g.id;
       g._drawnStats = g.hasStats;
       const thumb = g.poster ? IMG(g.poster, 'class="thumb"') : `<div class="thumb none"></div>`;
-      const who = `<div class="who"><div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon ? IMG(g.opponentIcon, 'class="o"') : ""}</div><div><div class="nm">${esc(g.champion)}</div><div class="vs">${g.opponent ? "vs " + esc(g.opponent) : ""}</div></div></div>`;
+      const opp = laneGame(g) && g.opponent;
+      const who = `<div class="who"><div class="ch">${IMG(g.championIcon, 'class="c"')}${opp && g.opponentIcon ? IMG(g.opponentIcon, 'class="o"') : ""}</div><div><div class="nm">${esc(g.champion)}</div><div class="vs">${opp ? "vs " + esc(g.opponent) : ""}</div></div></div>`;
       const time = timeOf(g.date);
       if (g.kda) {
         const ratio = ((g.kda[0] + g.kda[2]) / Math.max(1, g.kda[1])).toFixed(2);
         r.innerHTML = `${thumb}${who}
-          <div>${g.queue === "Practice" || g.queue === "Custom" ? `<div class="res neu">${g.queue === "Practice" ? "Practice Tool" : "Custom game"}</div><div>${time}</div>` : `<div class="res ${g.result === "Victory" ? "" : "bad"}" style="${g.result === "Victory" ? "color:#9fb4f0" : ""}">${g.result}</div><div>${esc(g.queue)} · ${time}</div>`}</div>
+          <div>${g.queue === "Practice" || g.queue === "Custom" ? `<div class="res neu">${g.queue === "Practice" ? "Practice Tool" : "Custom game"}</div><div>${time}</div>` : `<div class="res ${g.result === "Victory" ? "" : "bad"}" style="${g.result === "Victory" ? "color:#9fb4f0" : ""}">${g.result}</div><div><span class="q">${esc(g.queue)}</span> · ${time}</div>`}</div>
           <div><div class="kda">${kdaHTML(g.kda)}</div><div>${ratio} KDA</div></div>
           <div class="cs"><span class="v">${g.csPerMin.toFixed(1)}</span> <span class="l">CS/m</span></div>
           <div><div class="len">${lenTxt(g.durationS)}</div><div>${g.durationS ? Math.round(g.durationS / 60) + " min" : ""}</div></div>
@@ -1369,13 +1559,13 @@
           <div class="kc">${keptTag(g)}</div>`;
       } else {
         r.innerHTML = `${thumb}${who}
-          <div><div class="res neu">No match stats</div><div>${g.queue ? esc(g.queue) + " · " : ""}${time}</div></div>
+          <div><div class="res neu">No match stats</div><div>${g.queue ? `<span class="q">${esc(g.queue)}</span> · ` : ""}${time}</div></div>
           <div class="nost-msg"></div>
           <div><div class="len">${g.durationS ? lenTxt(g.durationS) : "–"}</div><div>${g.durationS ? Math.round(g.durationS / 60) + " min" : ""}</div></div>
           <div>${counts(g)}<span class="kc-in">${keptTag(g)}</span></div>
           <div class="kc">${keptTag(g)}</div>`;
       }
-      r.onclick = () => { if (S.selId !== g.id) { S.selId = g.id; libview(); } };
+      r.onclick = () => selectRow(g.id);
       r.ondblclick = () => openGame(g.id);
       kbRow(r, () => openGame(g.id));
       L.appendChild(r);
@@ -1393,10 +1583,18 @@
     const i = rows.findIndex(g => g.id === S.selId);
     const j = k === "Home" ? 0 : k === "End" ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, (i < 0 ? 0 : i) + (k === "ArrowDown" ? 1 : -1)));
     if (rows[j].id === S.selId) return true;
-    S.selId = rows[j].id;
-    const sc = $("#libview"), top = sc.scrollTop; libview(); sc.scrollTop = top;
+    selectRow(rows[j].id);
     const el = $("#libview .lr.sel"); if (el) { el.scrollIntoView({ block: "nearest" }); if (viaKey) el.focus({ preventScroll: true }); }
     return true;
+  }
+  // selecting a row only moves the highlight and refreshes the side panel; rebuilding the whole list on every click reset
+  // hover states, restarted transitions and re-created every picture (feel pass 2026-12-01)
+  function selectRow(id) {
+    if (S.selId === id) return;
+    S.selId = id;
+    document.querySelectorAll("#libview .lr.sel").forEach(x => x.classList.remove("sel"));
+    const el = [...document.querySelectorAll("#libview .lr")].find(x => x.dataset.id === id); if (el) el.classList.add("sel");
+    libside();
   }
   function emptyView(L) {
     L.innerHTML = `<div class="empty">
@@ -1420,69 +1618,82 @@
     sec1.innerHTML = `<h4>Selected game <span>${dateShort(g0.date)}</span></h4>
       <div class="selg">
         ${IMG(g0.championIcon, 'width="52" height="52"')}
-        <div><div style="font-size:19px;font-weight:600">${esc(g0.champion)} ${g0.opponent ? `<span style="color:var(--tx2);font-weight:400;font-size:14px">vs ${esc(g0.opponent)}</span>` : ""}</div>
-          <div class="eyebrow" style="margin-top:4px">${g0.kda && (g0.queue === "Practice" || g0.queue === "Custom") ? `<span class="res neu">${g0.queue === "Practice" ? "Practice Tool" : "Custom game"}</span>` : g0.kda ? `<span class="res ${g0.result === "Victory" ? "" : "bad"}" style="${g0.result === "Victory" ? "color:#9fb4f0" : ""}">${g0.result}</span>` : `<span class="res neu">No match stats</span>`}${g0.durationS ? `<span class="sep">·</span><span class="mono" style="letter-spacing:0;font-weight:500">${lenTxt(g0.durationS)}</span>` : ""}${g0.kept ? `<span class="sep">·</span>${keptTag(g0)}` : ""}</div></div>
+        <div><div style="font-size:19px;font-weight:600">${esc(g0.champion)} ${g0.opponent && laneGame(g0) ? `<span style="color:var(--tx2);font-weight:400;font-size:14px">vs ${esc(g0.opponent)}</span>` : ""}</div>
+          <div class="eyebrow" style="margin-top:4px">${g0.kda && (g0.queue === "Practice" || g0.queue === "Custom") ? `<span class="res neu">${g0.queue === "Practice" ? "Practice Tool" : "Custom game"}</span>` : g0.kda ? `<span class="res ${g0.result === "Victory" ? "" : "bad"}" style="${g0.result === "Victory" ? "color:#9fb4f0" : ""}">${g0.result}</span>` : `<span class="res neu">No match stats</span>`}${g0.queue && !/^(Practice|Custom)$/.test(g0.queue) ? `<span class="sep">·</span><span>${esc(g0.queue)}</span>` : ""}${g0.durationS ? `<span class="sep">·</span><span class="mono" style="letter-spacing:0;font-weight:500">${lenTxt(g0.durationS)}</span>` : ""}${g0.kept ? `<span class="sep">·</span>${keptTag(g0)}` : ""}</div></div>
         ${g0.kda ? `<div style="margin-left:auto;text-align:right"><div class="selkda">${kdaHTML(g0.kda)}</div><div style="font-size:12px;color:var(--tx2);margin-top:4px">${g0.csPerMin.toFixed(2)} CS/min</div></div>` : ""}
       </div>`;
     s.appendChild(sec1);
 
     const sec2 = h("section", "ls-sec ls-glance");
-    sec2.innerHTML = `<h4>At a glance</h4><div class="glbody" id="glBody"></div>
-      <div class="selbtns"><button class="btn pri" id="openReview">Review this game</button>
+    sec2.innerHTML = `<div class="selbtns"><button class="btn pri" id="openReview">Review this game</button>
         <button class="btn ${g0.kept ? "on" : "ghost"}" id="keepBtn" title="Kept games are never deleted automatically">${ic("star", g0.kept ? COL.mark : "#A8A1B8", 14)}${g0.kept ? "Kept" : "Keep"}</button></div>
-      <div class="na" style="margin-top:8px">${g0.kept ? "Kept games are never deleted automatically." : "Keep a game to protect it from automatic clean-up."}</div>`;
+      <div class="na" style="margin-top:8px">${g0.kept ? "Kept games are never deleted automatically." : "Keep a game to protect it from automatic clean-up."}</div>
+      <h4 style="margin-top:18px">At a glance</h4><div class="glbody" id="glBody"></div>`;
     s.appendChild(sec2);
     fillGlance(g0, $("#glBody", sec2));
 
-    const st = filtered().filter(statRow);       // A4: the panel follows the active filter
+    const st = filtered().filter(statRow);       // A4: the panel follows the active filter (and the queue tab)
+    const mk = curMode(), kind = modeKind(mk), MI = modeInfo(mk), judged = kind === "rift";
     const sec3 = h("section", "ls-sec");
     if (st.length >= 5) {                     // a trend needs a few games; one or two bars say nothing (look3)
       const games = st.slice(0, 20).reverse(), W = 440, H = 110, n = games.length, bw = W / Math.max(n, 6);
       const maxD = Math.max(...games.map(g => g.kda[1]), 10);
-      const bars = games.map((g, i) => { const d = g.kda[1], bh = d / maxD * (H - 22); const c = d <= 5 ? "var(--good)" : d >= 8 ? "var(--bad)" : "var(--neu)";
+      // green / red judge deaths against the Rift's 5-death line; ARAM and the other modes get grey bars and no line
+      const bars = games.map((g, i) => { const d = g.kda[1], bh = d / maxD * (H - 22); const c = !judged ? "var(--neu)" : d <= 5 ? "var(--good)" : d >= 8 ? "var(--bad)" : "var(--neu)";
         return `<rect x="${i * bw + 5}" y="${H - 16 - bh}" width="${bw - 10}" height="${bh}" fill="${c}" opacity=".85"/><text x="${i * bw + bw / 2}" y="${H - 20 - bh}" text-anchor="middle" font-size="12" font-family="Plex Mono" fill="#A8A1B8" style="paint-order:stroke;stroke:#07060B;stroke-width:3px;stroke-linejoin:round">${d}</text>
-          <rect x="${i * bw + 5}" y="${H - 10}" width="${bw - 10}" height="4" fill="${g.result === "Victory" ? "var(--ours)" : "var(--bad)"}" opacity=".7"/>`; }).join("");
+          ${kind === "arena" ? "" : `<rect x="${i * bw + 5}" y="${H - 10}" width="${bw - 10}" height="4" fill="${g.result === "Victory" ? "var(--ours)" : "var(--bad)"}" opacity=".7"/>`}`; }).join("");
       const y5 = H - 16 - 5 / maxD * (H - 22);
-      sec3.innerHTML = `<h4>Deaths per game <span>${st.length > 20 ? "last 20 · " : ""}oldest → newest · bar under = result</span></h4>
-        <div class="trend"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${bars}<line x1="0" x2="${W}" y1="${y5}" y2="${y5}" stroke="#4CC38A" stroke-dasharray="3 3" stroke-width="1"/></svg></div>
-        <div class="legend"><span><i style="background:var(--good)"></i>5 or fewer</span><span><i style="background:var(--neu)"></i>6–7</span><span><i style="background:var(--bad)"></i>8 or more</span><span style="color:var(--tx3)">dashed line = 5 deaths</span></div>`;
+      sec3.innerHTML = `<h4>Deaths per game <span>${st.length > 20 ? "last 20 · " : ""}oldest → newest${kind === "arena" ? "" : " · bar under = result"}</span></h4>
+        <div class="trend"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${bars}${judged ? `<line x1="0" x2="${W}" y1="${y5}" y2="${y5}" stroke="#4CC38A" stroke-dasharray="3 3" stroke-width="1"/>` : ""}</svg></div>
+        ${judged ? `<div class="legend"><span><i style="background:var(--good)"></i>5 or fewer</span><span><i style="background:var(--neu)"></i>6–7</span><span><i style="background:var(--bad)"></i>8 or more</span><span style="color:var(--tx3)">dashed line = 5 deaths</span></div>`
+          : `<div class="legend"><span style="color:var(--tx3)">Not judged: the 5-death line is for Summoner's Rift</span></div>`}`;
       s.appendChild(sec3);
     }
     const champs = {};
     st.forEach(g => { const c = champs[g.champion] || (champs[g.champion] = { icon: g.championIcon, n: 0, w: 0, d: 0, cs: 0 }); c.n++; c.w += g.result === "Victory" ? 1 : 0; c.d += g.kda[1]; c.cs += g.csPerMin; });
     if (Object.keys(champs).length >= 2) {
       const sec5 = h("section", "ls-sec");
-      sec5.innerHTML = `<h4>By champion <span>${plural(st.length, "ranked or normal game")}</span></h4><table class="sb">
-        <tr><th>Champion</th><th>Games</th><th>W–L</th><th>Deaths</th><th>CS/m</th></tr>
+      sec5.innerHTML = `<h4>By champion <span>${mk === "all" ? plural(st.length, "ranked or normal game") : plural(st.length, MI.tab + " game")}</span></h4><table class="sb">
+        <tr><th>Champion</th><th>Games</th>${kind === "arena" ? "" : "<th>W–L</th>"}<th>Deaths</th><th>CS/m</th></tr>
         ${Object.entries(champs).sort((a, b) => b[1].n - a[1].n).map(([name, c]) => { const ad = c.d / c.n;
-          return `<tr><td class="pl"><div>${IMG(c.icon)}<span>${esc(name)}</span></div></td><td>${c.n}</td><td>${c.w}–${c.n - c.w}</td><td class="${ad <= 5 ? "good" : ad >= 8 ? "bad" : ""}">${ad.toFixed(1)}</td><td>${(c.cs / c.n).toFixed(1)}</td></tr>`; }).join("")}</table>`;
+          return `<tr><td class="pl"><div>${IMG(c.icon)}<span>${esc(name)}</span></div></td><td>${c.n}</td>${kind === "arena" ? "" : `<td>${c.w}–${c.n - c.w}</td>`}<td class="${!judged ? "" : ad <= 5 ? "good" : ad >= 8 ? "bad" : ""}">${ad.toFixed(1)}</td><td>${(c.cs / c.n).toFixed(1)}</td></tr>`; }).join("")}</table>`;
       s.appendChild(sec5);
     }
     $("#openReview").onclick = () => openGame(g0.id);
     $("#keepBtn").onclick = ev => toggleKeep(g0, ev.currentTarget);
   }
-  // the library's "at a glance" = the Glance tab's three blocks (deaths, lead vs the opposing jungler, objectives)
+  // the library's "at a glance" = the Glance tab's blocks for the game's queue (glanceSecs: ARAM has no lane opponent and
+  // no Rift objectives, so no "Lead vs" table and no 0–0 Voidgrubs/Dragons/Baron/Herald rows)
+  const GL_H = {};                          // last drawn height per glance kind: reserved while the next game's match loads
+  const glanceKind = r => !r || !r.kda ? "none" : laneGame(r) ? "full" : modeOf(r) === "aram" ? "aram" : "deaths";
   function fillGlance(row, box) {
+    const gk = glanceKind(row);
     const put = g => {
       if (S.selId !== row.id || S.view !== "library" || !box.isConnected) return;
-      box.innerHTML = "";
+      box.innerHTML = ""; box.style.minHeight = "";
       if (!g || g.statless) {
         box.appendChild(h("div", "na gl-none", g ? (bindGame(g), statlessLine()) :
           `Deaths <b class="${row.kda && row.kda[1] >= 8 ? "bad" : ""}" style="font-size:16px">${row.kda ? row.kda[1] : "–"}</b>. This demo row has no match data, so there is no lead or objective breakdown.`));
         return;
       }
       bindGame(g);
-      [deathsSec(), leadSec(), objSec()].forEach(sec => box.appendChild(sec));
+      glanceSecs(g).forEach(sec => box.appendChild(sec));
       box.querySelectorAll("[data-t]").forEach(el => el.onclick = () => openGame(row.id, +el.dataset.t));
+      GL_H[glanceKind(row)] = box.offsetHeight;
     };
     if (!REAL) return put(row.id === D.game.matchId ? D.game : null);
+    // the sections under the glance stay put while the match loads: reserve the height the last game of this kind took
+    // (W8 measured them jumping ~472 px 25-112 ms after the first click on a game, CLS 0.038)
+    box.style.minHeight = (GL_H[gk] || { full: 470, aram: 250, deaths: 130, none: 0 }[gk]) + "px";
     box.innerHTML = `<div class="na">Loading the match data…</div>`;
-    getVM(row.id).then(g => { put(g); refreshRowBits(row); }).catch(e => { if (box.isConnected) box.innerHTML = `<div class="na">Couldn't load this game: ${esc(e.message)}</div>`; });
+    getVM(row.id).then(g => { put(g); refreshRowBits(row); }).catch(e => { if (box.isConnected) { box.style.minHeight = ""; box.innerHTML = `<div class="na">Couldn't load this game: ${esc(e.message)}</div>`; } });
   }
-  // a VM can fill in a row that had no match summary: redraw that row's cells once
+  // a VM can fill in a row that had no match summary: redraw that row's cells once. Its queue may be known only now: it
+  // stays in the tab it was clicked in (stick) until the tab changes, instead of vanishing under the pointer
   function refreshRowBits(row) {
     if (row._drawnStats === row.hasStats) return;
     row._drawnStats = row.hasStats;
+    if (S.mode !== "all" && modeOf(row) !== S.mode) S.stick = row.id;
     if (row.hasStats && S.view === "library") libview();
   }
   async function toggleKeep(row, btn) {
@@ -1505,7 +1716,7 @@
     v: 1,
     recording: { home: "", leagueFolder: "", championCapGB: 200, unrankedKeep: 3,
       recordQueues: { rankedSolo: true, rankedFlex: true, normal: true, aram: true, arena: true, other: true }, markKey: "F3", trimLoadingScreen: true },
-    video: { cq: 22, maxMbps: 12, fps: 60, keyframeSeconds: 1 },
+    video: { cq: 22, maxMbps: 12, fps: 60, keyframeSeconds: 1, captureCursor: true },
     audio: { spotifyExe: "Spotify.exe", discordExe: "Discord.exe", micInMix: true },
     integrations: { streamConsolePing: false, fpsLog: false, alertCommand: "" },
     review: { leadDeath: 8, leadKill: 5, leadNote: 3, leadMark: 10, defaultAudio: "Mix", defaultSpeed: 1, timelineInFullscreen: false, openOn: "library" },
@@ -1534,8 +1745,9 @@
       { key: "recording.unrankedKeep", type: "num", label: "Unranked games to keep", unit: "games", min: 0, max: 50, step: 1, why: "Only the newest this many unranked games are kept." },
     ] },
     { id: "video", name: "Video", advNote: "exact quality, bitrate cap, keyframes", about: "How sharp recordings are, and how big the files get.", when: NEXT + " A game that's recording keeps its settings.", rec: true, fields: [
-      { key: "video.cq", type: "quality", label: "Quality", why: "Balanced measured about 10 Mbps at 1440p 60 fps on this PC: roughly 2.3 GB for a 30-minute game." },
+      { key: "video.cq", type: "quality", label: "Quality", why: "Balanced measured about 10 Mbps at 1440p 60 fps: roughly 2.3 GB for a 30-minute game." },
       { key: "video.fps", type: "seg", label: "Frame rate", opts: [[30, "30 fps"], [60, "60 fps"]], why: "60 is smoother when you step through a fight. 30 makes smaller files." },
+      { key: "video.captureCursor", type: "toggle", label: "Show the mouse cursor", why: "Draws your cursor into the recording so you can see where you clicked. Turn off for a clean picture." },
       { key: "video.cq", type: "num", adv: true, label: "Exact quality (CQ)", min: 15, max: 35, step: 1, why: "What the presets set: lower is sharper and bigger. Smaller files = 26, Balanced = 22, Sharper = 18." },
       { key: "video.maxMbps", type: "num", adv: true, label: "Bitrate cap", unit: "Mbps", min: 4, max: 60, step: 1, why: "Limits the busiest moments (team fights) so file sizes stay predictable." },
       { key: "video.keyframeSeconds", type: "num", adv: true, label: "Keyframe every", unit: "s", min: 1, max: 4, step: 1, why: "Shorter makes seeking and scrubbing faster, files slightly bigger. Keep it at 1." },
@@ -1552,11 +1764,9 @@
       { key: "review.timelineInFullscreen", type: "toggle", label: "Big timeline open in full screen", why: "Otherwise it stays hidden until you press T or ▲ Timeline." },
       { key: "review.openOn", type: "seg", label: "When this window opens, show", opts: [["library", "Library"], ["lastGame", "Your last game"]], why: "" },
     ] },
-    { id: "integrations", name: "Connections", about: "Other things the recorder talks to.", when: NEXT, rec: true, fields: [
-      { key: "integrations.alertCommand", type: "text", empty: true, ph: "Off", label: "Command to run when something fails", why: "Runs with one line of JSON on its input ({\"event\":\"set\",\"key\",\"text\"} or {\"event\":\"clear\",\"key\"}), so it can post to a Discord webhook, ntfy or anything else. Empty = no alerts." },
-      { key: "integrations.streamConsolePing", type: "toggle", label: "Send marks over UDP", why: "Each mark press also sends \"clip\" to 127.0.0.1:47811, for a stream tool that listens there." },
-      { key: "integrations.fpsLog", type: "toggle", label: "Hand games to an FPS logger", why: "Writes fps\\current.json and starts the scheduled task \"League FPS Log\" at each game. Only useful if you have that logger set up." },
-    ] },
+    // No Connections section (Jason 2026-12-06: "the connections part you can just remove"): integrations.alertCommand,
+    // streamConsolePing and fpsLog are for one person's setup. They stay settings.json keys that the recorder honours and
+    // this panel keeps untouched when it saves (it PUTs the whole file it read); README "Settings" documents them.
   ];
   SECTIONS.forEach(s => s.fields.forEach(f => { f.sec = s; }));
   const ALLF = SECTIONS.flatMap(s => s.fields);
@@ -1732,7 +1942,8 @@
       mid.appendChild(g);
     } else if (f.type === "toggle") {
       const b = h("button", "sw" + (val ? " on" : ""), `<i></i><span>${val ? "On" : "Off"}</span>`); b.type = "button"; b.setAttribute("role", "switch"); b.setAttribute("aria-checked", !!val); b.setAttribute("aria-label", f.label);
-      b.onclick = () => setVal(f, f.key, !val, { redraw: true }); mid.appendChild(b);
+      b.onclick = () => { const nv = !getp(SET.work, f.key); b.classList.toggle("on", nv); b.setAttribute("aria-checked", nv); $("span", b).textContent = nv ? "On" : "Off"; setVal(f, f.key, nv, {}); };
+      mid.appendChild(b);
     } else if (f.type === "fkey") {
       const s = h("select", "inp sel"); s.setAttribute("aria-label", f.label);
       FKEYS.forEach(k => { const o = h("option", "", k); o.value = k; if (k === val) o.selected = true; s.appendChild(o); });
@@ -1742,14 +1953,14 @@
       const opts = f.type === "quality" ? CQ_PRESETS.concat(CQ_PRESETS.some(o => o[0] === val) ? [] : [[val, "Custom (CQ " + val + ")"]]) : f.opts;
       const g = h("div", "seg"); g.setAttribute("role", "radiogroup"); g.setAttribute("aria-label", f.label);
       opts.forEach(([v, name]) => { const b = h("button", "segb" + (v === val ? " on" : ""), esc(name)); b.type = "button"; b.setAttribute("role", "radio"); b.setAttribute("aria-checked", v === val);
-        b.onclick = () => setVal(f, f.key, v, { redraw: true }); g.appendChild(b); });
+        b.onclick = () => { g.querySelectorAll(".segb").forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", x === b); }); setVal(f, f.key, v, { redraw: f.type === "quality" && !CQ_PRESETS.some(o => o[0] === getp(SET.work, f.key)) }); }; g.appendChild(b); });
       mid.appendChild(g);
     } else if (f.type === "queues") {
       const g = h("div", "qlist");
       QUEUES.forEach(([k, name, ids]) => { const on = !!(val && val[k]);
         const b = h("button", "qb" + (on ? " on" : ""), `<i class="box">${on ? ic("check", "#fff", 11) : ""}</i><span><b>${esc(name)}</b>${k === "other" ? `<small>${esc(ids)}</small>` : ""}</span>`);
         b.type = "button"; b.setAttribute("role", "checkbox"); b.setAttribute("aria-checked", on); b.title = ids;
-        b.onclick = () => { const o = { ...(getp(SET.work, f.key) || {}) }; o[k] = !on; setVal(f, f.key, o, { redraw: true }); }; g.appendChild(b); });
+        b.onclick = () => { const o = { ...(getp(SET.work, f.key) || {}) }; o[k] = !o[k]; b.classList.toggle("on", o[k]); b.setAttribute("aria-checked", o[k]); $(".box", b).innerHTML = o[k] ? ic("check", "#fff", 11) : ""; setVal(f, f.key, o, {}); }; g.appendChild(b); });
       mid.appendChild(g);
     }
     const foot = h("div", "sf-foot");
@@ -1767,15 +1978,16 @@
         <div class="sv-body"><nav class="sv-nav" id="svNav" aria-label="Settings sections"></nav><div class="sv-pane" id="svPane"></div></div>`;
       $("#svDone").onclick = () => toggleSettings(true);
     }
-    const nav = $("#svNav"), pane = $("#svPane"), keep = pane.scrollTop;
-    nav.innerHTML = ""; pane.innerHTML = "";
+    const nav = $("#svNav"), pane = $("#svPane"), keep = pane.scrollTop, entering = SET.painted !== SET.sec;
+    nav.innerHTML = ""; pane.innerHTML = ""; calm(nav); calm(pane);
+    pane.classList.toggle("enter", entering); SET.painted = SET.sec;
     SECTIONS.forEach(sec => {
       const b = h("button", "sv-tab" + (sec.id === SET.sec ? " on" : ""), esc(sec.name));
       if (SET.work && sec.fields.some(f => errOf(f))) b.appendChild(h("i", "errdot", ""));
       b.onclick = () => { SET.sec = sec.id; settingsPaint(); pane.scrollTop = 0; }; nav.appendChild(b);
     });
     nav.appendChild(h("div", "sv-keys", `<div title="${esc(SET.path || "%USERPROFILE%\\.rift-recorder\\settings.json")}">Saved in <span class="mono">settings.json</span></div><div><kbd>Ctrl</kbd> <kbd>,</kbd> or <kbd>Esc</kbd> closes</div>`));
-    if (SET.loading && !SET.work) { pane.innerHTML = `<div class="sv-note">Loading the settings…</div>`; settingsStatus(); return; }
+    if (SET.loading && !SET.work) { SET.painted = null; pane.innerHTML = `<div class="sv-note">Loading the settings…</div>`; settingsStatus(); return; }
     if (!SET.work) { pane.innerHTML = `<div class="sv-note bad">Couldn't read the settings: ${esc(SET.loadErr || "unknown error")}<div style="margin-top:12px"><button class="btn pri" id="svRetry">Try again</button></div></div>`; $("#svRetry").onclick = settingsOpen; settingsStatus(); return; }
     const sec = SECTIONS.find(s => s.id === SET.sec) || SECTIONS[0];
     pane.appendChild(h("div", "sp-head", `<h2>${esc(sec.name)}</h2><div class="sub">${esc(sec.about)}</div><div class="when ${sec.rec ? "" : "now"}">${esc(sec.when)}</div>`));
@@ -1786,9 +1998,10 @@
     const adv = sec.fields.filter(f => f.adv);
     if (adv.length) {
       const t = h("button", "lnk sv-adv", (SET.adv ? "▾ Hide advanced" : "▸ Advanced") + ` <span>${esc(sec.advNote || "")}</span>`); t.type = "button";
-      t.setAttribute("aria-expanded", SET.adv); t.onclick = () => { SET.adv = !SET.adv; settingsPaint(); };
+      t.setAttribute("aria-expanded", SET.adv); t.onclick = () => { SET.adv = !SET.adv; SET.advJust = SET.adv; settingsPaint(); };
       list.appendChild(t);
-      if (SET.adv) adv.forEach(f => list.appendChild(fieldRow(f)));
+      if (SET.adv) adv.forEach(f => { const r = fieldRow(f); if (SET.advJust) r.classList.add("enter"); list.appendChild(r); });
+      SET.advJust = false;
     }
     pane.appendChild(list);
     pane.scrollTop = keep;
@@ -1837,8 +2050,10 @@
     const tg = ev.target;
     if (S.view === "library" && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$(".gmodal") && libKey(ev)) return;
     if (SCR && ev.key !== "Escape") return;                  // no playback keys in the middle of a drag (use2 #4)
-    // A7: Space / Enter on a focused button, select or row presses that control; it is not play / pause
-    if ((ev.key === " " || ev.key === "Enter") && tg.closest && tg.closest("button, select, [role=button], [role=switch]")) return;
+    // A7: Enter on a focused button, select or row presses that control. Space does too outside the review view; in the review
+    // view Space is always play / pause, whatever was clicked last (Jason 2026-12-06). preventDefault below also stops the
+    // focused button's own Space click.
+    if ((ev.key === "Enter" || (ev.key === " " && S.view !== "review")) && tg.closest && tg.closest("button, select, [role=button], [role=switch]")) return;
     if (S.view !== "review" || tg.tagName === "INPUT" || tg.tagName === "TEXTAREA" || tg.isContentEditable || ev.ctrlKey || ev.altKey || ev.metaKey) return;
     const k = ev.key;
     // Regimen parity (fix wave 1b): K play/pause, M mute, [ ] or < > speed, D / Shift+D next / previous death, Backspace = back to before the last jump
@@ -1879,13 +2094,25 @@
   async function initDemo() {
     await loadScript("../demo/data/demo.js");
     D = window.DEMO;
+    // ?fx=<match id>: one of Jason's real 2026-12-02 games (fixtures/raw/wave3) in place of the demo game, so the timeline is
+    // judged on real numbers (ARAM, flex, a lost game); the picture stays the demo poster. &t=<video s>, &gold=team|you.
+    const fx = params.get("fx");
+    if (fx && /^[A-Z0-9]+_\d+$/.test(fx)) {
+      await loadScript("../../fixtures/raw/wave3/" + fx + ".js");
+      const r = window.RR_FX[fx], g = RiftModel.buildGame(r, await RiftModel.dd(r.game.gameVersion));
+      g.video = D.game.video; g.audioTracks = D.game.audioTracks;
+      g.notes = [{ t: 300, text: "MOCK: walked into river with no vision" }, { t: 700, text: "MOCK: good gank, waited for the flash" }, { t: 712, text: "MOCK: second note close by" }, { t: 1100, text: "MOCK: should have based with 1900 gold" }].map(n => ({ ...n, t: n.t + (g.offset || 0) }));
+      g.marks = [{ t: 520 + (g.offset || 0) }, { t: 905 + (g.offset || 0) }];
+      D.game = g; D.game.matchId = fx;
+    }
+    if (params.get("gold")) S.goldView = params.get("gold");
     D.game.id = D.game.matchId;
     lib = ST.empty ? [] : D.library.map(g => ({ ...g, id: g.matchId, hasStats: true }));
     if (ST.keep) lib[ST.sel].kept = true;
     S.selId = lib.length ? lib[ST.sel || 0].id : null;
     S.recorder = D.state.recorder;
     bindGame(D.game); S.openId = D.game.id;
-    S.t = 1080;                             // 17:59 game time (Rengar kills Amumu)
+    S.t = params.get("t") ? +params.get("t") : fx ? 1351 + (D.game.offset || 0) : 1080;   // 17:59 game time (Rengar kills Amumu)
     setVideo();
     setView(S.view);
     if (ST.fs && S.view === "review") setFs(true, true);   // shots: the full-screen layout without the browser's full screen
@@ -1914,6 +2141,9 @@
       DDL = d;
       lib = (L.games || []).map(e => RiftModel.libRow(e, d));
       S.libLoading = false;
+      // a remembered queue tab that has no games any more (and isn't one of the three always shown) falls back to All
+      S.mode = modeInfo(S.mode).key;
+      if (S.mode !== "all" && !modeInfo(S.mode).core && !lib.some(g => modeOf(g) === S.mode)) S.mode = "all";
     } catch (e) { S.libLoading = false; S.libError = e.message; setView("library"); return; }
     S.selId = S.selId && lib.find(g => g.id === S.selId) ? S.selId : lib.length ? lib[0].id : null;
     if (want && lib.find(g => g.id === want)) await openGame(want);
@@ -1939,14 +2169,14 @@
   // visible pictures have loaded (at most ~0.7 s of waiting), the page fades in and asks the exe to show the window.
   // The exe shows it anyway after 3 s, so a failure here can never leave it invisible.
   async function reveal() {
-    const imgs = [...document.querySelectorAll("img")].filter(i => !i.complete && i.getBoundingClientRect().top < innerHeight);
+    const imgs = [...document.querySelectorAll("img")].filter(i => !i.complete && !/^https?:/.test(i.getAttribute("src") || "") && i.getBoundingClientRect().top < innerHeight);
     const loaded = Promise.all(imgs.map(i => new Promise(r => { i.addEventListener("load", r, { once: true }); i.addEventListener("error", r, { once: true }); })));
-    await Promise.race([Promise.all([document.fonts.ready, loaded]), new Promise(r => setTimeout(r, 700))]);
+    await Promise.race([Promise.all([document.fonts.ready, loaded]), new Promise(r => setTimeout(r, 300))]);
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));   // two frames: the page is painted
     document.body.classList.add("shown");
     windowAction("show");
   }
   // pictures fade in when they arrive instead of popping (thumbnails, champion icons)
-  document.addEventListener("load", ev => { if (ev.target.tagName === "IMG") ev.target.classList.add("ld"); }, true);
+  document.addEventListener("load", ev => { if (ev.target.tagName === "IMG") { ev.target.classList.add("ld"); SEEN_IMG.add(ev.target.getAttribute("src")); } }, true);
   (REAL ? initReal() : initDemo()).catch(e => { console.error(e); toast("Start failed: " + e.message, true); }).finally(reveal);
 })();

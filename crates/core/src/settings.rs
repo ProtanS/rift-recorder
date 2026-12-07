@@ -70,6 +70,8 @@ pub struct Video {
     pub max_mbps: i64,
     pub fps: i64,
     pub keyframe_seconds: i64,
+    /// draw the mouse cursor into the recording (default on)
+    pub capture_cursor: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -146,7 +148,7 @@ impl Default for RecordQueues {
 }
 impl Default for Video {
     fn default() -> Self {
-        Video { cq: 22, max_mbps: 12, fps: 60, keyframe_seconds: 1, extra: Map::new() }
+        Video { cq: 22, max_mbps: 12, fps: 60, keyframe_seconds: 1, capture_cursor: true, extra: Map::new() }
     }
 }
 impl Default for Audio {
@@ -356,6 +358,20 @@ mod tests {
 
     fn tempdir(n: &str) -> TempDir {
         TempDir::new(&format!("settings-{n}"))
+    }
+
+    #[test]
+    fn capture_cursor_defaults_on_and_false_is_kept() {
+        let d = tempdir("cur");
+        let p = d.path().join(FILE_NAME);
+        assert!(Settings::default().video.capture_cursor);
+        fs::write(&p, r#"{"video":{"cq":18}}"#).unwrap();
+        assert!(load(&p).video.capture_cursor, "missing key = on");
+        fs::write(&p, r#"{"video":{"captureCursor":false}}"#).unwrap();
+        let s = load(&p);
+        assert!(!s.video.capture_cursor);
+        assert_eq!(serde_json::to_value(&s).unwrap()["video"]["captureCursor"], false);
+        assert!(s.video.extra.is_empty(), "known key, not an unknown extra");
     }
 
     #[test]
