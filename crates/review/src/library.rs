@@ -1,6 +1,6 @@
 //! The recordings library: scan G:\LeagueReview, ids, and keep/unkeep (move into Kept\ and back).
 use crate::util::iso_utc;
-use rift_core::config::{KEPT_DIR_NAME, RANKED_QUEUES, UNRANKED_DIR_NAME};
+use rift_core::config::{FORTNITE_DIR, KEPT_DIR_NAME, RANKED_QUEUES, UNRANKED_DIR_NAME};
 use rift_core::naming::champ_folder;
 use serde_json::{json, Value};
 use std::fs;
@@ -37,13 +37,24 @@ impl Entry {
         champion_from_name(self.abs.file_stem()?.to_str()?)
     }
 
+    /// "fortnite" or "league": the sidecar's `game` (League sidecars have none); a file still in the Fortnite folder
+    /// whose sidecar is not written yet counts as Fortnite too.
+    pub fn game(&self) -> &'static str {
+        let g = self.sidecar.as_ref().and_then(|s| s.get("game")).and_then(Value::as_str);
+        if g == Some(rift_core::naming::GAME_FORTNITE) || (g.is_none() && self.folder == FORTNITE_DIR) {
+            "fortnite"
+        } else {
+            "league"
+        }
+    }
+
     pub fn game_id(&self) -> Option<u64> {
         self.match_id.as_deref().and_then(|m| m.rsplit_once('_')).and_then(|(_, n)| n.parse().ok())
     }
 
     pub fn to_json(&self, summary: Option<Value>) -> Value {
         json!({
-            "id": self.id, "matchId": self.match_id, "path": self.rel, "folder": self.folder, "kept": self.kept(),
+            "id": self.id, "matchId": self.match_id, "game": self.game(), "path": self.rel, "folder": self.folder, "kept": self.kept(),
             "sizeBytes": self.size, "modified": iso_utc(self.modified),
             "sidecar": self.sidecar, "match": summary,
         })
@@ -215,7 +226,13 @@ pub fn set_kept(home: &Path, e: &Entry, kept: bool, queue: Option<u32>, now: i64
     if is_in_flux(&e.abs, now) {
         return Err(KeepError::Busy("that recording is still being written".into()));
     }
-    let dest_dir = if kept { home.join(KEPT_DIR_NAME) } else { unkeep_folder(home, e.champion().as_deref(), queue) };
+    let dest_dir = if kept {
+        home.join(KEPT_DIR_NAME)
+    } else if e.game() == "fortnite" {
+        home.join(FORTNITE_DIR) // a Fortnite recording goes back to its own folder, never to a champion or Unranked
+    } else {
+        unkeep_folder(home, e.champion().as_deref(), queue)
+    };
     let name = e.abs.file_name().ok_or_else(|| KeepError::Io("no file name".into()))?;
     let dest = dest_dir.join(name);
     let (js, jd) = (e.abs.with_extension("json"), dest.with_extension("json"));
@@ -332,6 +349,35 @@ mod tests {
         assert!(back.with_extension("json").exists());
         // already in the wanted state: nothing to do
         assert_eq!(set_kept(&t.0, &find(&t.0, "NA1_4000001310").unwrap(), false, None, 1_000_000).unwrap(), e.abs);
+    }
+
+    #[test]
+    fn fortnite_entries_are_found_marked_and_unkept_into_their_own_folder() {
+        let home = fake_home();
+        let h = &home.0;
+        put(&h.join("Fortnite").join("2026-12-08 20-14 Fortnite.mp4"), "v", 5_000);
+        put(
+            &h.join("Fortnite").join("2026-12-08 20-14 Fortnite.json"),
+            r#"{"match_id":"","champion":"Fortnite","recorded":"2026-12-08 20-14","duration_s":600,"loading_trimmed":false,"queue":0,"game":"fortnite","original":"x.mp4","marks":[],"events":[{"t":61.0,"kind":"death"}]}"#,
+            5_000,
+        );
+        put(&h.join("Fortnite").join("2026-12-08 21-00 Fortnite.mp4"), "v", 6_000); // sidecar not written yet
+        let all = scan(h);
+        let f = all.iter().find(|e| e.rel == "Fortnite/2026-12-08 20-14 Fortnite.mp4").unwrap();
+        assert_eq!((f.game(), f.match_id.clone(), f.champion().as_deref()), ("fortnite", None, Some("Fortnite")));
+        assert_eq!(f.id, "2026-12-08 20-14 Fortnite");
+        assert_eq!(f.to_json(None)["game"], "fortnite");
+        assert_eq!(f.to_json(None)["sidecar"]["events"][0]["kind"], "death");
+        assert_eq!(all.iter().find(|e| e.rel.contains("21-00")).unwrap().game(), "fortnite");
+        assert!(all.iter().filter(|e| e.game() == "league").all(|e| e.to_json(None)["game"] == "league"));
+        // keep, then unkeep: back into Fortnite\ whatever the queue says
+        let kept = set_kept(h, f, true, Some(0), 1_000_000).unwrap();
+        assert_eq!(kept, h.join("Kept").join("2026-12-08 20-14 Fortnite.mp4"));
+        let k = scan(h).into_iter().find(|e| e.abs == kept).unwrap();
+        assert!(k.kept() && k.game() == "fortnite");
+        let back = set_kept(h, &k, false, Some(0), 1_000_000).unwrap();
+        assert_eq!(back, h.join("Fortnite").join("2026-12-08 20-14 Fortnite.mp4"));
+        assert!(back.with_extension("json").exists());
     }
 
     #[test]

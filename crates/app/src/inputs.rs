@@ -71,6 +71,42 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// The lowest pid of a running process with this exe name (case-insensitive), from one Toolhelp snapshot. Used by the
+/// Fortnite watcher at most every few seconds while Fortnite is not known; never per tick.
+pub fn find_process_pid(exe: &str) -> Option<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut found: Option<u32> = None;
+    unsafe {
+        let Ok(h) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return None };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(h, &mut e).is_ok();
+        while ok {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(exe) {
+                found = Some(found.map_or(e.th32ProcessID, |f| f.min(e.th32ProcessID)));
+            }
+            ok = Process32NextW(h, &mut e).is_ok();
+        }
+        let _ = CloseHandle(h);
+    }
+    found
+}
+
+/// When a process started, unix seconds (None if it can't be asked).
+pub fn process_start_unix(pid: u32) -> Option<f64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let r = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        let ticks = (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64; // 100 ns since 1601
+        Some((ticks as f64 - 116_444_736_000_000_000.0) / 1e7)
+    }
+}
+
 pub struct RealInputs {
     class: String,
 }

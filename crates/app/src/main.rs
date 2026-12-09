@@ -2,7 +2,7 @@
 //!   rift-recorder [tray] [--test-root DIR] [--simulate FILE] [--console] [--keep] [--no-audio] [--alerts] [--class C] [--quit-after S]
 //!   rift-recorder ctl quit [--test-root DIR]      press Quit in the running tray instance's menu
 //!   rift-recorder alert-test                      run settings integrations.alertCommand once with a test alert, then clear it
-//!   rift-recorder record [--class RiotWindowClass | --testsrc] --seconds N --out <file.mp4>
+//!   rift-recorder record [--class RiotWindowClass | --testsrc | --exe NAME.exe] --seconds N --out <file.mp4>
 //!   rift-recorder recover <file.mp4.part>
 //!   rift-recorder testsrc --seconds N [--click]
 //!   rift-recorder abi          (check the NVENC FFI layout against the C header values)
@@ -16,6 +16,8 @@ mod clock;
 mod config;
 mod diag;
 mod finalise;
+mod fortnite_replay;
+mod fortnite_watch;
 mod fps;
 mod live;
 mod logic;
@@ -92,6 +94,7 @@ fn main() {
                 out: arg(&args, "--out").unwrap_or_else(|| "out.mp4".into()),
                 audio: !args.iter().any(|a| a == "--no-audio"),
                 no_cursor: args.iter().any(|a| a == "--no-cursor"),
+                exe: arg(&args, "--exe"),
             };
             record::run(o)
         }

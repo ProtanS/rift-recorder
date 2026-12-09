@@ -20,6 +20,9 @@ pub struct Opts {
     pub audio: bool,
     /// `--no-cursor`: leave the mouse cursor out (a game takes `video.captureCursor` from the settings)
     pub no_cursor: bool,
+    /// `--exe NAME.exe`: capture the main window of that running process (not by class); FortniteClient-Win64-Shipping.exe
+    /// also gets Fortnite's audio tracks
+    pub exe: Option<String>,
 }
 
 const FPS: i64 = 60; // the `record` command; sessions take video.fps from the settings
@@ -88,6 +91,10 @@ impl Pipe {
 /// What a recording session needs.
 pub struct SessionOpts {
     pub class: String,
+    /// capture the main window of this process instead of finding one by class (Fortnite: "UnrealWindow" is shared)
+    pub window_pid: Option<u32>,
+    /// Fortnite's audio tracks (Mix, Game, Spotify, Discord) instead of League's
+    pub fortnite: bool,
     /// the `.mp4.part` file; the session leaves it there (flushed and synced) for the finaliser
     pub part: PathBuf,
     pub audio: bool,
@@ -167,7 +174,13 @@ pub fn run(o: Opts) -> Result<(), String> {
         ready: None,
         ready_sent: AtomicBool::new(false),
     };
-    let so = SessionOpts { class, part: PathBuf::from(format!("{}.part", o.out)), audio: o.audio, self_loopback: o.testsrc, secs_csv: None, live: None, cursor: !o.no_cursor };
+    let (mut window_pid, mut fortnite) = (None, false);
+    if let Some(exe) = &o.exe {
+        let pid = crate::inputs::find_process_pid(exe).ok_or_else(|| format!("no running process {exe}"))?;
+        window_pid = Some(pid);
+        fortnite = exe.eq_ignore_ascii_case(rift_audio::FORTNITE_EXE);
+    }
+    let so = SessionOpts { class, window_pid, fortnite, part: PathBuf::from(format!("{}.part", o.out)), audio: o.audio, self_loopback: o.testsrc, secs_csv: None, live: None, cursor: !o.no_cursor };
     session(&so, &ctl, &o.out).map(|_| ())
 }
 
@@ -216,6 +229,11 @@ impl SessionHandle {
         }
     }
 
+    /// QPC (100 ns) of the recording's tick 0 (what media time counts from); 0 until the session has set it.
+    pub fn t0_qpc(&self) -> i64 {
+        self.t0.load(Ordering::Relaxed)
+    }
+
     /// Media time recorded so far, in seconds (negative start-up time counts as 0).
     pub fn media_seconds(&self) -> f64 {
         let t0 = self.t0.load(Ordering::Relaxed);
@@ -252,8 +270,11 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let class = so.class.clone();
     let fps: i64 = so.live.as_ref().map_or(FPS, |a| a.fps());
     let frame_ticks: i64 = 90_000 / fps; // 90 kHz ticks per frame
-    let o = Opts { class: class.clone(), testsrc: so.self_loopback, seconds: 0.0, out: out.to_string(), audio: so.audio, no_cursor: !so.cursor };
-    let hwnd = find_window_by_class(&class).ok_or_else(|| format!("window class {class}: NOT FOUND"))?;
+    let o = Opts { class: class.clone(), testsrc: so.self_loopback, seconds: 0.0, out: out.to_string(), audio: so.audio, no_cursor: !so.cursor, exe: None };
+    let hwnd = match so.window_pid {
+        Some(pid) => rift_capture::find_window_of_pid(pid).ok_or_else(|| format!("window of process {pid}: NOT FOUND"))?,
+        None => find_window_by_class(&class).ok_or_else(|| format!("window class {class}: NOT FOUND"))?,
+    };
     // a minimised window is 0x0 or tiny: wait (bounded) for a real size instead of starting NVENC at 2x2
     let t_size = Instant::now();
     loop {
@@ -277,7 +298,10 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let (dev, dctx) = create_device()?;
     ctl.note("step: open_capture".into());
     let cap = open_capture(&dev, &dctx, hwnd, so.cursor)?;
-    ctl.note(format!("capturing class {class}: encoder size {}x{}", cap.width, cap.height));
+    match so.window_pid {
+        Some(pid) => ctl.note(format!("capturing the window of process {pid}: encoder size {}x{}", cap.width, cap.height)),
+        None => ctl.note(format!("capturing class {class}: encoder size {}x{}", cap.width, cap.height)),
+    }
     // bounded wait for the first frame so tick 0 is real content
     let t_wait = Instant::now();
     while cap.shared.seq.load(Ordering::Acquire) == 0 {
@@ -310,7 +334,12 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let mut wanted: Vec<(String, String)> = Vec::new(); // (source name, exe it looks for) for the never-attached lines
     let mut audio_watch = crate::diag::AudioWatch::default();
     let audio = if o.audio {
-        let mut ac = so.live.as_ref().map_or_else(|| AudioConfig::standard(t0 as u64), |a| a.audio(t0 as u64));
+        let mut ac = match (&so.live, so.fortnite) {
+            (Some(a), true) => a.audio_fortnite(t0 as u64),
+            (Some(a), false) => a.audio(t0 as u64),
+            (None, true) => AudioConfig::fortnite_with(t0 as u64, "Spotify.exe", "Discord.exe", true),
+            (None, false) => AudioConfig::standard(t0 as u64),
+        };
         if o.testsrc {
             ac.sources.push(SourceConfig { name: "self".into(), kind: SourceKind::SelfLoopback, track: Some(6), in_mix: true });
         }

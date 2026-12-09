@@ -6,6 +6,7 @@ pub mod queue;
 pub mod retention;
 pub mod settings;
 pub mod sidecar;
+pub mod status;
 pub mod switch;
 
 /// Writes JSON the way recorder.py does on Windows: json.dumps(indent=1) (ensure_ascii, so non-ASCII is \uXXXX),

@@ -45,15 +45,16 @@ fn stat_all(paths: Vec<PathBuf>) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> 
         .collect()
 }
 
-/// Ranked originals: .mp4 directly in ORIGINALS and one level down in its champion folders. Kept, Unranked and
+/// Ranked originals: .mp4 directly in ORIGINALS and one level down in its champion folders. Kept, Unranked, Fortnite and
 /// every dot-folder (the app's `.recording`, where finalised files wait for their move) are not part of it.
 pub fn original_videos(paths: &Paths) -> io::Result<Vec<PathBuf>> {
     let mut vids = mp4s_in(&paths.originals)?;
     let kept = paths.kept();
     let unranked = paths.unranked();
+    let fortnite = paths.fortnite();
     for d in entries(&paths.originals)? {
         let hidden = d.file_name().map_or(false, |n| n.to_string_lossy().starts_with('.'));
-        if d.is_dir() && d != kept && d != unranked && !hidden {
+        if d.is_dir() && d != kept && d != unranked && d != fortnite && !hidden {
             vids.extend(mp4s_in(&d)?);
         }
     }
@@ -87,6 +88,29 @@ pub fn prune_originals(
             break;
         }
         remove(&old, dry_run)?;
+        total -= size;
+        deleted.push(old);
+    }
+    Ok(deleted)
+}
+
+/// Keep the Fortnite folder under `cap_bytes`, oldest first (its own cap, apart from the League one). Kept is not
+/// inside it, so nothing the user moved to Kept is touched. A file in `keep` is never deleted; a deleted video takes its
+/// .json sidecar with it.
+pub fn prune_fortnite(paths: &Paths, keep: &HashSet<PathBuf>, cap_bytes: u64, dry_run: bool) -> io::Result<Vec<PathBuf>> {
+    let every = stat_all(mp4s_in(&paths.fortnite())?)?;
+    let mut total: u64 = every.iter().map(|(_, size, _)| size).sum();
+    let mut candidates: Vec<_> = every.into_iter().filter(|(p, _, _)| !keep.contains(p)).collect();
+    candidates.sort_by(|a, b| (a.2, &a.0).cmp(&(b.2, &b.0)));
+    let mut deleted = Vec::new();
+    for (old, size, _) in candidates {
+        if total <= cap_bytes {
+            break;
+        }
+        remove(&old, dry_run)?;
+        if !dry_run {
+            let _ = fs::remove_file(old.with_extension("json"));
+        }
         total -= size;
         deleted.push(old);
     }
@@ -193,6 +217,50 @@ mod tests {
         file_at(&c, 100, 3);
         let deleted = prune_originals(&p, &HashSet::new(), 150, false).unwrap();
         assert_eq!(deleted, vec![a, b]);
+        assert!(exists(&c));
+    }
+
+    #[test]
+    fn league_caps_never_count_or_delete_the_fortnite_folder() {
+        let dir = TempDir::new("orig-fortnite");
+        let p = Paths::under(dir.path());
+        let f = p.fortnite().join("2026-12-08 20-00 Fortnite.mp4");
+        let a = p.originals.join("Talon").join("a.mp4");
+        file_at(&f, 500, 1); // oldest of all
+        file_at(&a, 100, 2);
+        assert_eq!(original_videos(&p).unwrap(), vec![a.clone()]);
+        let deleted = prune_originals(&p, &HashSet::new(), 50, false).unwrap();
+        assert_eq!(deleted, vec![a]);
+        assert!(exists(&f), "the League cap leaves Fortnite alone");
+        prune_unranked_keep(&p, &HashSet::new(), 0, false).unwrap();
+        assert!(exists(&f), "unrankedKeep leaves Fortnite alone");
+    }
+
+    #[test]
+    fn fortnite_cap_oldest_first_with_sidecar_and_never_kept() {
+        let dir = TempDir::new("fortnite-cap");
+        let p = Paths::under(dir.path());
+        let a = p.fortnite().join("a.mp4");
+        let b = p.fortnite().join("b.mp4");
+        let c = p.fortnite().join("c.mp4");
+        let kept = p.kept().join("old.mp4");
+        let talon = p.originals.join("Talon").join("t.mp4");
+        file_at(&a, 100, 1);
+        file_at(&b, 100, 2);
+        file_at(&c, 100, 3);
+        file_at(&kept, 1000, 0);
+        file_at(&talon, 1000, 0);
+        file_at(&p.fortnite().join("a.json"), 3, 1);
+        // over the cap by 150: a and b go, a's sidecar goes with it
+        let deleted = prune_fortnite(&p, &HashSet::new(), 150, false).unwrap();
+        assert_eq!(deleted, vec![a.clone(), b]);
+        assert!(!exists(&a) && !exists(&p.fortnite().join("a.json")));
+        assert!(exists(&c) && exists(&kept) && exists(&talon));
+        // a queued file is never deleted
+        let d = p.fortnite().join("d.mp4");
+        file_at(&d, 100, 4);
+        let deleted = prune_fortnite(&p, &set(&[c.clone()]), 100, false).unwrap();
+        assert_eq!(deleted, vec![d]);
         assert!(exists(&c));
     }
 

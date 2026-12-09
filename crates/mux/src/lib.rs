@@ -11,6 +11,7 @@
 
 pub mod annexb;
 mod boxes;
+pub mod demux;
 mod finalize;
 mod frag;
 mod init;

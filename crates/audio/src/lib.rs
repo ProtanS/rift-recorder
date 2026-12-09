@@ -124,6 +124,31 @@ impl AudioConfig {
     }
 }
 
+impl AudioConfig {
+    /// Fortnite: tracks 1 Mix, 2 Game (FortniteClient-Win64-Shipping.exe, found by process name: its party voice is
+    /// in-process so it lands here), 3 Spotify, 4 Discord. No track 5.
+    pub fn fortnite_with(start_qpc: u64, spotify_exe: &str, discord_exe: &str, mic_in_mix: bool) -> Self {
+        let app = |name: &str, exe: &str, track: u8, scan: bool, process: bool| SourceConfig {
+            name: name.into(),
+            kind: SourceKind::App { exe: exe.into(), window_class: None, window_scan: scan, process_scan: process },
+            track: Some(track),
+            in_mix: true,
+        };
+        AudioConfig {
+            start_qpc,
+            sources: vec![
+                app("game", FORTNITE_EXE, 2, false, true),
+                app("spotify", spotify_exe, 3, true, false),
+                app("discord", discord_exe, 4, true, false),
+                SourceConfig { name: "mic".into(), kind: SourceKind::Mic, track: None, in_mix: mic_in_mix },
+            ],
+        }
+    }
+}
+
+/// The Fortnite game process (the launcher and EAC have other names).
+pub const FORTNITE_EXE: &str = "FortniteClient-Win64-Shipping.exe";
+
 #[derive(Clone, Debug, Default)]
 pub struct TrackStats {
     pub track: u8,
@@ -195,5 +220,18 @@ mod settings_tests {
         let mut t: Vec<u8> = d.sources.iter().filter_map(|s| s.track).collect();
         t.sort_unstable();
         assert_eq!(t, vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn fortnite_has_tracks_2_3_4_and_no_voice_track() {
+        let f = AudioConfig::fortnite_with(5, "Spotify.exe", "Discord.exe", true);
+        let mut t: Vec<u8> = f.sources.iter().filter_map(|s| s.track).collect();
+        t.sort_unstable();
+        assert_eq!(t, vec![2, 3, 4]);
+        assert!(matches!(&f.sources[0].kind, SourceKind::App { exe, window_class: None, process_scan: true, .. } if exe == "FortniteClient-Win64-Shipping.exe"));
+        assert!(f.sources.iter().all(|s| s.name != VOICE_NAME));
+        assert!(f.sources[3].in_mix, "mic only in the mix");
+        // League's own list is untouched
+        assert_eq!(AudioConfig::standard(5).sources.len(), 5);
     }
 }

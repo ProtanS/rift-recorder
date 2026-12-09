@@ -168,6 +168,38 @@ pub fn find_window_by_class(class: &str) -> Option<HWND> {
     }
 }
 
+/// The main window of a process: the largest visible top-level window it owns (no owner window, not a tool window).
+/// For a game whose window class is shared with other apps (Fortnite's "UnrealWindow"), where FindWindow by class is no use.
+pub fn find_window_of_pid(pid: u32) -> Option<HWND> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER};
+    struct Search {
+        pid: u32,
+        best: Option<(i64, HWND)>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = &mut *(lparam.0 as *mut Search);
+        let mut p = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut p));
+        if p == s.pid && IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd, GW_OWNER).map_or(true, |o| o.0.is_null()) {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                let area = (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
+                if area > 0 && s.best.map_or(true, |(a, _)| area > a) {
+                    s.best = Some((area, hwnd));
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut s = Search { pid, best: None };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut _ as isize));
+    }
+    s.best.map(|(_, h)| h)
+}
+
 // ---------------------------------------------------------------- capture
 #[derive(Default)]
 pub struct Shared {

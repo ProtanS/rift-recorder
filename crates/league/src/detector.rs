@@ -127,6 +127,13 @@ impl Detector {
         Detector { state: State::Idle, switched_on: true, done_pid: None, cache: None, pending: None }
     }
 
+    /// The caller decided not to record this game (switched off, another game is recording, queue not wanted) or stopped
+    /// it on its own: forget it, so none of this game's later events (GameEnd, clock, process exit) act on anything else.
+    /// The process stays handled (`done_pid`): it is not started again.
+    pub fn abandon(&mut self) {
+        self.state = State::Idle;
+    }
+
     pub fn is_idle(&self) -> bool {
         matches!(self.state, State::Idle)
     }
@@ -382,6 +389,19 @@ mod tests {
         }
         let a = d.feed(14.0, Input::Session(sess(GameflowPhase::InProgress, Some(8), Some(420))));
         assert_eq!(a, vec![Action::StartRecording { game_id: Some(8), queue_id: Some(420), pid: 7 }]);
+    }
+
+    #[test]
+    fn abandon_forgets_the_game_and_its_process_is_not_started_again() {
+        let mut d = Detector::new();
+        assert!(start(&mut d, 0.0, 5).is_empty());
+        let a = d.feed(1.0, Input::Session(sess(GameflowPhase::InProgress, Some(77), Some(420))));
+        assert!(a.iter().any(|x| matches!(x, Action::StartRecording { .. })), "{a:?}");
+        d.abandon();
+        assert!(d.is_idle());
+        assert!(d.feed(2.0, Input::Events(vec![LiveEvent { id: 1, name: "GameEnd".into(), time: 9.0 }])).is_empty(), "no stop for a game nobody records");
+        assert!(d.feed(3.0, Input::GameWindowGone).is_empty());
+        assert!(start(&mut d, 4.0, 5).is_empty(), "done_pid");
     }
 
     #[test]

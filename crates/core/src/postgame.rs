@@ -4,7 +4,7 @@
 //! the tests run a fake.
 //! lookup_game_id (recorder.py reads the League client's match history) is `Tools::lookup_game_id`: the app asks the
 //! client; the default (tests, no client) finds nothing, as recorder.py does when the lookup fails.
-use crate::config::{Paths, BYTES_PER_GB, DEFAULT_CHAMP_NAME, ORIGINALS_MAX_GB, RANKED_QUEUES, REVIEW_MAX_GB, UNRANKED_KEEP, UPLOAD_QUEUES};
+use crate::config::{Paths, BYTES_PER_GB, DEFAULT_CHAMP_NAME, FORTNITE_MAX_GB, ORIGINALS_MAX_GB, RANKED_QUEUES, REVIEW_MAX_GB, UNRANKED_KEEP, UPLOAD_QUEUES};
 use crate::naming;
 use crate::queue::{self, Job};
 use crate::retention;
@@ -26,6 +26,22 @@ pub trait Tools {
     fn lookup_game_id(&self, _started_ts: f64) -> Option<u64> {
         None
     }
+    /// Fortnite only: this match's kills and knocks from the game's own replay file (the video's clock). `original` is the
+    /// finished recording. `Wait` = not readable yet (the match is still being written): the job stays queued and is tried
+    /// again; `Absent` = there will be none (the reason is logged by the implementation): the job finishes without them.
+    fn fortnite_replay(&self, _job: &Job, _original: &std::path::Path) -> FnReplay {
+        FnReplay::Absent("not supported here".into())
+    }
+    /// Called just before the round does real work for a job (moving a file, writing a sidecar). A job that only waits for
+    /// its replay never calls it, so it is not "post-game work in progress" for the tray or the updater.
+    fn work_started(&self) {}
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FnReplay {
+    Found(sidecar::ReplayFacts),
+    Wait(String),
+    Absent(String),
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -72,11 +88,13 @@ pub fn run_round(paths: &Paths, tools: &dyn Tools, busy: &dyn Fn() -> bool) -> R
 pub struct Limits {
     pub originals_max_gb: u64,
     pub unranked_keep: usize,
+    /// the Fortnite folder's own cap (settings `recording.fortniteCapGB`)
+    pub fortnite_max_gb: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { originals_max_gb: ORIGINALS_MAX_GB, unranked_keep: UNRANKED_KEEP }
+        Limits { originals_max_gb: ORIGINALS_MAX_GB, unranked_keep: UNRANKED_KEEP, fortnite_max_gb: FORTNITE_MAX_GB }
     }
 }
 
@@ -99,6 +117,7 @@ pub fn run_round_with(paths: &Paths, limits: &Limits, tools: &dyn Tools, busy: &
         None => return report,
     };
 
+    let mut requeue_last = false;
     let outcome = process(paths, limits, tools, busy, &mut job, &jobs, &mut report.pruned);
     let done = match outcome {
         Ok(()) => {
@@ -106,6 +125,11 @@ pub fn run_round_with(paths: &Paths, limits: &Limits, tools: &dyn Tools, busy: &
             true
         }
         Err(Stop::GameStarted) => false,
+        Err(Stop::Wait) => {
+            // not an error and no try counted; behind the other jobs, so a waiting Fortnite job never holds League's up
+            requeue_last = true;
+            false
+        }
         Err(Stop::Failed) => {
             report.failed = true;
             let tries = job.tries.unwrap_or(0) + 1;
@@ -123,7 +147,11 @@ pub fn run_round_with(paths: &Paths, limits: &Limits, tools: &dyn Tools, busy: &
     };
     jobs.retain(|j| j.src != job.src);
     if !done {
-        jobs.insert(0, job.clone());
+        if requeue_last {
+            jobs.push(job.clone());
+        } else {
+            jobs.insert(0, job.clone());
+        }
     }
     if queue::save(&file, &jobs).is_err() {
         report.failed = true;
@@ -134,6 +162,11 @@ pub fn run_round_with(paths: &Paths, limits: &Limits, tools: &dyn Tools, busy: &
         if let Ok(deleted) = retention::prune_originals(paths, &keep, limits.originals_max_gb * BYTES_PER_GB, false) {
             report.pruned.extend(deleted);
         }
+        if naming::is_fortnite(job.game.as_deref()) {
+            if let Ok(deleted) = retention::prune_fortnite(paths, &keep, limits.fortnite_max_gb * BYTES_PER_GB, false) {
+                report.pruned.extend(deleted);
+            }
+        }
     }
     report
 }
@@ -141,6 +174,8 @@ pub fn run_round_with(paths: &Paths, limits: &Limits, tools: &dyn Tools, busy: &
 /// Why process() stopped early. GameStarted is not a failure (recorder.py GameStarted).
 enum Stop {
     GameStarted,
+    /// a Fortnite job is waiting for its replay file: kept, moved behind the other jobs
+    Wait,
     Failed,
 }
 
@@ -154,7 +189,8 @@ fn process(
     pruned: &mut Vec<PathBuf>,
 ) -> Result<(), Stop> {
     let src = PathBuf::from(&job.src);
-    if job.game_id.filter(|&g| g != 0).is_none() && !job.id_lookup_done.unwrap_or(false) {
+    let fortnite = naming::is_fortnite(job.game.as_deref());
+    if !fortnite && job.game_id.filter(|&g| g != 0).is_none() && !job.id_lookup_done.unwrap_or(false) {
         if let Some(ts) = job.started_ts.filter(|&t| t != 0.0) {
             job.game_id = tools.lookup_game_id(ts);
             job.id_lookup_done = Some(true);
@@ -162,13 +198,17 @@ fn process(
     }
     let mid = job.game_id.filter(|&g| g != 0).map(naming::match_id);
     let champ = job.champ.as_deref().filter(|c| !c.is_empty()).unwrap_or(DEFAULT_CHAMP_NAME);
-    let name = match &mid {
-        Some(m) => format!("{} {} ({})", job.started, champ, m),
-        None => format!("{} {}", job.started, champ),
+    let name = if fortnite {
+        format!("{} {}", job.started, naming::FORTNITE_NAME)
+    } else {
+        match &mid {
+            Some(m) => format!("{} {} ({})", job.started, champ, m),
+            None => format!("{} {}", job.started, champ),
+        }
     };
     let ranked = is_ranked(job.queue);
-    // Ranked originals are grouped in one folder per champion; everything else goes to Unranked.
-    let folder = naming::destination(paths, job.queue, job.champ.as_deref());
+    // Ranked originals are grouped in one folder per champion; everything else goes to Unranked; Fortnite has its own folder.
+    let folder = if fortnite { paths.fortnite() } else { naming::destination(paths, job.queue, job.champ.as_deref()) };
     let suffix = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let dst = match job.original.as_deref().filter(|o| !o.is_empty()) {
         Some(original) => PathBuf::from(original),
@@ -179,6 +219,7 @@ fn process(
     // 1. Original: cut the loading screen (stream copy, no quality loss) or just move it.
     let has_original = job.original.as_deref().map_or(false, |o| !o.is_empty());
     if src.exists() && !has_original {
+        tools.work_started();
         let off = job.offset.unwrap_or(0.0);
         if off > 2.0 {
             let args = ffmpeg_args(&[
@@ -200,31 +241,32 @@ fn process(
         }
         job.original = Some(path_arg(&dst));
     }
-    if !ranked {
+    if !ranked && !fortnite {
         let protect = protected(queue_now, job);
         pruned.extend(retention::prune_unranked_keep(paths, &protect, limits.unranked_keep, false).map_err(|_| Stop::Failed)?);
     }
 
     // 2. Without review copies (Jason 2026-11-30: nothing reads them since Regimen was cut out): the sidecar with the
     //    marks goes next to the original, "<original>.json", for every game, so the review window has them.
+    let mut facts: Option<sidecar::ReplayFacts> = None;
+    if fortnite && dst.exists() {
+        match tools.fortnite_replay(job, &dst) {
+            FnReplay::Found(f) => facts = Some(f),
+            FnReplay::Wait(_) => return Err(Stop::Wait),
+            FnReplay::Absent(_) => {}
+        }
+    }
     if !REVIEW_COPIES && dst.exists() {
-        let sc = Sidecar {
-            match_id: mid.clone().unwrap_or_default(),
-            champion: job.champ.clone(),
-            recorded: job.started.clone(),
-            duration_s: tools.duration(&dst).unwrap_or(0.0).round_ties_even() as u64,
-            loading_trimmed: sidecar::loading_trimmed(job),
-            cut_s: sidecar::cut_fields(job).0,
-            offset_s: sidecar::cut_fields(job).1,
-            queue: job.queue,
-            original: dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            marks: sidecar::review_marks(job),
-            events: None,
-        };
+        tools.work_started();
+        let mut sc = sidecar_for(job, mid.clone().unwrap_or_default(), &dst, tools.duration(&dst).unwrap_or(0.0));
+        if let Some(f) = &facts {
+            sc.events = sidecar::events_for(job, Some(f));
+            sc.fortnite = Some(sidecar::FortniteInfo { elims: f.elims, placement: f.placement });
+        }
         sc.write(&dst.with_extension("json")).map_err(|_| Stop::Failed)?;
     }
     // 2b. Review copy (1080p30 NVENC, named by match id; was for Regimen's Games page). Off in the app, kept tested.
-    if let Some(mid) = mid.as_deref() {
+    if let Some(mid) = mid.as_deref().filter(|_| !fortnite) {
         if REVIEW_COPIES && is_upload(job.queue) && dst.exists() {
             fs::create_dir_all(&paths.review).map_err(|_| Stop::Failed)?;
             let final_path = paths.review.join(format!("{}.mp4", mid));
@@ -233,19 +275,7 @@ fn process(
                 // a part left by an interrupted or killed earlier encode must not be appended to or shared with a new ffmpeg
                 let _ = fs::remove_file(&part);
                 run_ffmpeg(tools, busy, review_copy_args(&dst, &part), &part)?;
-                let sc = Sidecar {
-                    match_id: mid.to_string(),
-                    champion: job.champ.clone(),
-                    recorded: job.started.clone(),
-                    duration_s: tools.duration(&part).unwrap_or(0.0).round_ties_even() as u64,
-                    loading_trimmed: sidecar::loading_trimmed(job),
-                    cut_s: sidecar::cut_fields(job).0,
-                    offset_s: sidecar::cut_fields(job).1,
-                    queue: job.queue,
-                    original: dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                    marks: sidecar::review_marks(job),
-                    events: None,
-                };
+                let sc = sidecar_for(job, mid.to_string(), &dst, tools.duration(&part).unwrap_or(0.0));
                 sc.write(&paths.review.join(format!("{}.json", mid))).map_err(|_| Stop::Failed)?;
                 move_new(&part, &final_path)?;
             }
@@ -253,6 +283,25 @@ fn process(
         }
     }
     Ok(())
+}
+
+/// The sidecar of a job's original (League and Fortnite alike; League's fields are unchanged, Fortnite adds `game` + deaths).
+fn sidecar_for(job: &Job, match_id: String, dst: &Path, duration_s: f64) -> Sidecar {
+    Sidecar {
+        match_id,
+        champion: job.champ.clone(),
+        recorded: job.started.clone(),
+        duration_s: duration_s.round_ties_even() as u64,
+        loading_trimmed: sidecar::loading_trimmed(job),
+        cut_s: sidecar::cut_fields(job).0,
+        offset_s: sidecar::cut_fields(job).1,
+        queue: job.queue,
+        game: job.game.clone(),
+        fortnite: None,
+        original: dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        marks: sidecar::review_marks(job),
+        events: sidecar::events_for(job, None),
+    }
 }
 
 /// recorder.py ffmpeg(): runs ffmpeg, and on any failure deletes the partial output. Does not start ffmpeg when a
@@ -336,6 +385,7 @@ mod tests {
         mode: Cell<Mode>,
         durations: HashMap<String, f64>,
         lookup: Option<u64>,
+        replay: RefCell<Option<FnReplay>>,
     }
 
     impl FakeTools {
@@ -345,6 +395,7 @@ mod tests {
                 mode: Cell::new(Mode::Ok),
                 durations: durations.iter().map(|(n, d)| (n.to_string(), *d)).collect(),
                 lookup: None,
+                replay: RefCell::new(None),
             }
         }
     }
@@ -371,6 +422,10 @@ mod tests {
 
         fn duration(&self, path: &Path) -> Option<f64> {
             self.durations.get(path.file_name()?.to_str()?).copied()
+        }
+
+        fn fortnite_replay(&self, _job: &Job, _original: &Path) -> FnReplay {
+            self.replay.borrow().clone().unwrap_or(FnReplay::Absent("none".into()))
         }
     }
 
@@ -401,6 +456,9 @@ mod tests {
             original: None,
             tries: None,
             id_lookup_done: None,
+            game: None,
+            deaths: Vec::new(),
+            fn_anchor: None,
             extra: Default::default(),
         }
     }
@@ -411,6 +469,105 @@ mod tests {
 
     fn queue_of(paths: &Paths) -> Vec<Job> {
         queue::load(&paths.queue_file())
+    }
+
+    fn queue_job_for_test(_dst: &Path) -> Job {
+        let mut j = job(Path::new("x.mp4"), None, Some(0), Some("Fortnite"), None);
+        j.game = Some("fortnite".into());
+        j.deaths = vec![61.04, 700.0];
+        j.marks = vec![30.0];
+        j
+    }
+
+    #[test]
+    fn fortnite_job_goes_to_its_folder_with_game_and_deaths_and_no_lookup() {
+        let root = TempDir::new("pg-fortnite");
+        let paths = setup(&root);
+        let src = replay(&paths, "2026-11-26 21-17.mp4", 1000);
+        let mut j = job(&src, None, Some(0), Some("Fortnite"), None);
+        j.game = Some("fortnite".into());
+        j.started_ts = Some(1795735020.5); // would trigger a League match-history lookup
+        j.deaths = vec![61.04, 700.0];
+        j.marks = vec![30.0];
+        queue::save(&paths.queue_file(), &[j]).unwrap();
+        let mut tools = FakeTools::new(&[("2026-11-26 21-17 Fortnite.mp4", 900.4)]);
+        tools.lookup = Some(42);
+
+        let report = run_round(&paths, &tools, &no_game);
+
+        let dst = paths.fortnite().join("2026-11-26 21-17 Fortnite.mp4");
+        assert_eq!(report.processed, Some(dst.clone()));
+        assert!(dst.exists() && !src.exists() && !paths.review.exists());
+        assert!(!paths.unranked().exists(), "no Unranked prune or folder for Fortnite");
+        let sc = serde_json::to_value(sidecar_for(&queue_job_for_test(&dst), String::new(), &dst, 900.4)).unwrap();
+        assert_eq!(sc["game"], "fortnite");
+        assert_eq!(sc["match_id"], "");
+        assert_eq!(sc["champion"], "Fortnite");
+        assert_eq!(sc["queue"], 0);
+        assert_eq!(sc["duration_s"], 900);
+        assert_eq!(sc["events"], serde_json::json!([{"t": 61.0, "kind": "death"}, {"t": 700.0, "kind": "death"}]));
+        assert_eq!(sc["marks"], serde_json::json!([{"t": 30.0, "game_s": 30.0}]));
+    }
+
+    #[test]
+    fn fortnite_replay_waits_then_merges_and_absent_keeps_the_log_deaths() {
+        let root = TempDir::new("pg-fn-replay");
+        let paths = setup(&root);
+        let src = replay(&paths, "2026-11-26 21-17.mp4", 1000);
+        let mut j = job(&src, None, Some(0), Some("Fortnite"), None);
+        j.game = Some("fortnite".into());
+        j.deaths = vec![700.0];
+        queue::save(&paths.queue_file(), &[j]).unwrap();
+        let tools = FakeTools::new(&[("2026-11-26 21-17 Fortnite.mp4", 900.0)]);
+        // the replay is still being written: the round is not a failure, the job stays queued (original already moved)
+        *tools.replay.borrow_mut() = Some(FnReplay::Wait("still writing".into()));
+        let r = run_round(&paths, &tools, &no_game);
+        assert!(!r.failed && r.processed.is_none());
+        let q = queue_of(&paths);
+        assert_eq!(q.len(), 1);
+        assert!(q[0].original.is_some() && q[0].tries.is_none());
+        // a waiting Fortnite job goes behind a League job queued after it, which is processed first
+        let src2 = replay(&paths, "Replay 2.mp4", 2000);
+        let league = job(&src2, Some(9), Some(420), Some("Rengar"), None);
+        let mut both = queue_of(&paths);
+        both.push(league);
+        queue::save(&paths.queue_file(), &both).unwrap();
+        let r = run_round(&paths, &tools, &no_game);
+        assert!(r.processed.is_none(), "the Fortnite job is first in the queue and waits again");
+        let order: Vec<Option<u64>> = queue_of(&paths).iter().map(|j| j.game_id).collect();
+        assert_eq!(order, vec![Some(9), None], "League first now");
+        let r = run_round(&paths, &tools, &no_game);
+        assert!(r.processed.is_some(), "the League job is done next round");
+        // ready: events from the replay replace the log's death
+        let facts = sidecar::ReplayFacts {
+            events: vec![
+                serde_json::json!({"t": 100.5, "kind": "kill", "weapon": "AR", "credited": true}),
+                serde_json::json!({"t": 650.0, "kind": "death"}),
+            ],
+            elims: 1,
+            placement: Some(7),
+        };
+        *tools.replay.borrow_mut() = Some(FnReplay::Found(facts.clone()));
+        let dst = paths.fortnite().join("2026-11-26 21-17 Fortnite.mp4");
+        let r = run_round(&paths, &tools, &no_game);
+        assert_eq!(r.processed, Some(dst.clone()));
+        let sc = sidecar_for_test(&queue_job_for_test(&dst), &facts);
+        assert_eq!(sc["fortnite"], serde_json::json!({"elims": 1, "placement": 7}));
+        assert_eq!(sc["events"], serde_json::json!([{"t": 100.5, "kind": "kill", "weapon": "AR", "credited": true}, {"t": 650.0, "kind": "death"}]));
+        // no death in the replay events: the log's death stays; absent: log deaths only and no `fortnite` key
+        let only_kill = sidecar::ReplayFacts { events: vec![serde_json::json!({"t": 10.0, "kind": "kill"})], elims: 1, placement: None };
+        let sc = sidecar_for_test(&queue_job_for_test(&dst), &only_kill);
+        assert_eq!(sc["events"], serde_json::json!([{"t": 10.0, "kind": "kill"}, {"t": 61.0, "kind": "death"}, {"t": 700.0, "kind": "death"}]));
+        assert_eq!(sc["fortnite"], serde_json::json!({"elims": 1, "placement": null}));
+        assert_eq!(sidecar::events_for(&queue_job_for_test(&dst), None), sidecar::death_events(&queue_job_for_test(&dst)));
+        assert!(serde_json::to_value(sidecar_for(&queue_job_for_test(&dst), String::new(), &dst, 1.0)).unwrap().get("fortnite").is_none());
+    }
+
+    fn sidecar_for_test(job: &Job, f: &sidecar::ReplayFacts) -> serde_json::Value {
+        let mut sc = sidecar_for(job, String::new(), Path::new("x.mp4"), 900.0);
+        sc.events = sidecar::events_for(job, Some(f));
+        sc.fortnite = Some(sidecar::FortniteInfo { elims: f.elims, placement: f.placement });
+        serde_json::to_value(sc).unwrap()
     }
 
     #[test]

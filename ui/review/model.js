@@ -38,6 +38,7 @@
   const MODE_OF_SHORT = { "Ranked": "solo", "Ranked Solo": "solo", "Flex": "flex", "Ranked Flex": "flex", "Normal": "normal", "Quickplay": "normal",
     "Swiftplay": "normal", "ARAM": "aram", "ARAM Mayhem": "aram", "Arena": "arena", "Practice": "practice", "Custom": "practice" };
   function modeOf(row) {
+    if (row && row.game === "fortnite") return "fortnite";     // not a League queue: never in a queue tab's numbers
     const q = row ? row.queueId : null;
     if (q != null && q !== "" && isFinite(q)) return MODE_OF_QUEUE[+q] || "other";
     return (row && MODE_OF_SHORT[row.queue]) || "unknown";
@@ -131,8 +132,61 @@
     return m ? { date: `${m[1]} ${m[2]}:${m[3]}`, champion: m[4], matchId: m[5] || null } : { date: null, champion: null, matchId: null };
   }
 
+  /* ---------- Fortnite (contract 2026-12-08): sidecar "game":"fortnite" (the library entry may carry "game" too), file
+     "<started> Fortnite.mp4" in <home>\Fortnite (or Kept\), match_id "", champion "Fortnite", queue 0. Its events are
+     [{t: seconds from video start, kind: death|kill|knock|knocked, weapon?}]: kill / knock = by the player (Fortnite's replay
+     file, parsed after the match), knocked = the player got knocked. Marks: t = game_s = seconds since start, so offset 0. */
+  const FN_KINDS = { death: "Died", kill: "Eliminated a player", knock: "Knocked a player", knocked: "Got knocked" };
+  function isFortnite(e) {
+    if (!e) return false;
+    const sc = e.sidecar || null;
+    if (String(e.game || (sc && sc.game) || "").toLowerCase() === "fortnite") return true;
+    if (sc && sc.game) return false;
+    // a Fortnite file without a sidecar: the name says it (no League champion is called Fortnite)
+    return /(^|\/)\d{4}-\d\d-\d\d \d\d-\d\d Fortnite\.mp4$/i.test(String(e.path || "")) || (!!sc && sc.champion === "Fortnite" && !sc.match_id);
+  }
+  function fnEvents(sc) {
+    return ((sc && sc.events) || []).filter(x => x && isFinite(x.t) && FN_KINDS[x.kind]).map(x => ({ t: +x.t, kind: x.kind, weapon: x.weapon ? String(x.weapon) : "", credited: x.credited }))
+      .sort((a, b) => a.t - b.t);
+  }
+  function fnSummary(sc, ev) {
+    const sum = sc && sc.fortnite && typeof sc.fortnite === "object" ? sc.fortnite : null, n = k => ev.filter(x => x.kind === k).length;
+    const pl = sum && isFinite(sum.placement) && sum.placement != null && +sum.placement > 0 ? Math.round(+sum.placement) : null;
+    return { kills: sum && isFinite(sum.elims) && sum.elims != null ? Math.round(+sum.elims) : n("kill"), knocks: n("knock"), knocked: n("knocked"),
+      deaths: ev.filter(x => x.kind === "death").map(x => x.t), elims: !!sum || ev.some(x => x.kind !== "death"), placement: pl };
+  }
+  function fnRow(e) {
+    const sc = e.sidecar || null, fn = parseName(e.path), ev = fnEvents(sc);
+    const recorded = sc && sc.recorded ? sc.recorded.replace(/ (\d\d)-(\d\d)$/, " $1:$2") : null;
+    const n = k => ev.filter(x => x.kind === k).length;
+    return {
+      id: e.id, matchId: null, path: e.path, folder: e.folder, kept: !!e.kept, game: "fortnite",
+      hasStats: false, champion: "Fortnite", championIcon: "", poster: "", opponent: null, opponentIcon: "", result: null,
+      queueId: null, queue: "", date: recorded || fn.date || (e.modified ? localDate(Date.parse(e.modified)) : "1970-01-01 00:00"),
+      durationS: sc && +sc.duration_s > 0 ? Math.round(+sc.duration_s) : null, kda: null, csPerMin: null,
+      marks: ((sc && sc.marks) || []).length, notes: null, sidecar: sc,
+      // kills / knocks exist only when the replay was read; without them the row shows deaths alone. The elim number is the
+      // sidecar's "fortnite".elims (= the game's own count; contract 2026-12-08 00:30), else the kill events; placement or null
+      fn: fnSummary(sc, ev),
+    };
+  }
+  function fortniteGame(r) {
+    const L = r.library || {}, sc = L.sidecar || null, row = fnRow(L);
+    return {
+      statless: true, fortnite: true, reason: "fortnite", lcu: null, id: L.id, matchId: null, game: "fortnite",
+      champion: "Fortnite", championIcon: "", opponent: null, date: row.date, durationS: row.durationS, queue: "",
+      offset: 0, video: { src: "../media/" + encodeURIComponent(L.id || ""), clipStartS: 0, posters: {} },
+      audioTracks: [{ id: 1, name: "Mix" }], series: [], frames: [], players: [], kept: !!L.kept, fn: row.fn,
+      events: fnEvents(sc).map(x => ({ t: x.t, game_s: x.t, kind: x.kind, weapon: x.weapon, credited: x.credited,
+        label: FN_KINDS[x.kind] + (x.kind === "kill" && x.credited === false ? " (not in the game's elim count)" : "") + (x.weapon ? " · " + x.weapon : "") })),
+      marks: ((sc && sc.marks) || []).filter(m => m && m.t != null).map(m => ({ t: +m.t, game_s: +m.t })),
+      notes: (r.notes || []).map(n => ({ id: n.id, t: +n.t, text: n.text, created: n.created })),
+    };
+  }
+
   /* ---------- a library row from an /api/library entry ---------- */
   function libRow(e, d) {
+    if (isFortnite(e)) return fnRow(e);
     const sc = e.sidecar || null, m = e.match || null, fn = parseName(e.path);
     const folderChamp = e.folder && !/^(unranked|kept)$/i.test(e.folder) ? e.folder : null;
     const champName = m ? d.champName(m.championId) : (sc && sc.champion) || fn.champion || folderChamp || "Unknown champion";
@@ -163,6 +217,7 @@
 
   /* ---------- the review view model from GET /api/game/<id> (port of build_demo_data.py) ---------- */
   function buildGame(r, d) {
+    if (isFortnite(r.library)) return fortniteGame(r);
     const L = r.library || {}, sc = L.sidecar || null, fn = parseName(L.path);
     const OFFSET = videoOffset(sc);
     const marks = ((sc && sc.marks) || []).filter(m => m && m.t != null).map(m => ({ t: +m.t, game_s: m.game_s != null ? +m.game_s : +m.t - OFFSET }));
@@ -312,6 +367,6 @@
       result: g.result, queueId: g.queueId, queue: g.queueShort, date: g.date, durationS: g.durationS, kda: g.glance.kda.slice(), csPerMin: g.glance.csPerMin });
   }
 
-  const API = { dd, makeDD, buildGame, libRow, rowFromGame, videoOffset, parseName, queueName, localDate, countsForStats, RIFT_QUEUES, MODES, modeOf };
+  const API = { dd, makeDD, buildGame, libRow, isFortnite, fortniteGame, fnRow, fnSummary, FN_KINDS, rowFromGame, videoOffset, parseName, queueName, localDate, countsForStats, RIFT_QUEUES, MODES, modeOf };
   if (typeof module === "object" && module.exports) module.exports = API; else root.RiftModel = API;
 })(typeof window !== "undefined" ? window : globalThis);

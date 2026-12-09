@@ -7,6 +7,21 @@ use std::path::Path;
 /// Planned addition: optional event list. Shape not defined yet; Regimen ignores it. Absent when empty.
 pub type Event = serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FortniteInfo {
+    pub elims: u32,
+    pub placement: Option<u32>,
+}
+
+/// What Fortnite's own replay file told about a match (kills, knocks, ...), already placed on the video's clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayFacts {
+    /// `[{"t": video seconds, "kind": "kill"|"knock"|"death"|"knocked", "weapon"?: str, "credited"?: true}]`
+    pub events: Vec<Event>,
+    pub elims: u32,
+    pub placement: Option<u32>,
+}
+
 /// One hotkey mark: `t` is seconds into the review copy, `game_s` is the in-game clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
@@ -32,6 +47,13 @@ pub struct Sidecar {
     /// mode separation uses it when the client's cached match has no queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<u32>,
+    /// "fortnite" for a Fortnite recording; absent for League (so League sidecars stay byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
+    /// Fortnite only, from the game's own replay file: eliminations credited to the player and the final placement
+    /// (null when unknown). Absent for League and when no replay could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fortnite: Option<FortniteInfo>,
     pub original: String,
     pub marks: Vec<Mark>,
     #[serde(default, skip_serializing_if = "events_absent")]
@@ -79,6 +101,33 @@ pub fn cut_fields(job: &Job) -> (Option<f64>, Option<f64>) {
     }
 }
 
+/// The sidecar `events` of a job, the ONE place they are built: the deaths the recorder saw in the log, replaced/extended
+/// by the events of Fortnite's own replay file when there is one (a death from the replay replaces the log's death).
+pub fn events_for(job: &Job, replay: Option<&ReplayFacts>) -> Option<Vec<Event>> {
+    let mut out: Vec<Event> = Vec::new();
+    if let Some(r) = replay {
+        out.extend(r.events.iter().cloned());
+    }
+    let has_death = out.iter().any(|e| e.get("kind").and_then(|k| k.as_str()) == Some("death"));
+    if !has_death {
+        out.extend(death_events(job).unwrap_or_default());
+    }
+    out.sort_by(|a, b| a.get("t").and_then(|t| t.as_f64()).unwrap_or(0.0).total_cmp(&b.get("t").and_then(|t| t.as_f64()).unwrap_or(0.0)));
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Deaths as sidecar events: `[{"t": <seconds from video start>, "kind": "death"}]` (Fortnite). None when there are none.
+pub fn death_events(job: &Job) -> Option<Vec<Event>> {
+    if job.deaths.is_empty() {
+        return None;
+    }
+    Some(job.deaths.iter().map(|&d| serde_json::json!({"t": round1(d.max(0.0)), "kind": "death"})).collect())
+}
+
 /// Hotkey marks as seconds into the review copy. Trimmed copies start at 0:00 (recorder.py: cut snaps up to 2 s
 /// early); rift-recorder's trim records where the kept video starts (`cut_s`), so 0:00 lies `offset - cut_s` into the
 /// file. Untrimmed ones still have the loading screen in front, so they are shifted by the offset.
@@ -111,6 +160,9 @@ mod tests {
             original: None,
             tries: None,
             id_lookup_done: None,
+            game: None,
+            deaths: Vec::new(),
+            fn_anchor: None,
             extra: Default::default(),
         }
     }

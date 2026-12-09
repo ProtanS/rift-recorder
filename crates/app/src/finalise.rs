@@ -138,6 +138,10 @@ pub enum Outcome {
 
 /// Where the original of this job goes: `<Champion>\` or `Unranked\`, under its final name.
 fn target_of(paths: &Paths, pj: &PendingJob) -> (PathBuf, PathBuf) {
+    if naming::is_fortnite(pj.job.game.as_deref()) {
+        let folder = paths.fortnite();
+        return (folder.clone(), folder.join(naming::fortnite_name(&pj.job.started)));
+    }
     let folder = naming::destination(paths, pj.job.queue, pj.job.champ.as_deref());
     let name = naming::original_name(&pj.job.started, pj.job.champ.as_deref(), pj.job.game_id);
     (folder.clone(), folder.join(name))
@@ -191,7 +195,7 @@ pub fn finalise(paths: &Paths, job_file: &Path, lookup: &mut dyn FnMut(f64) -> O
         }
         // 2. the game id, if the client never told us (recorder.py process() lines 597-600). Found nothing (the client
         // may not list the game yet): leave id_lookup_done unset so the post-game round asks again later.
-        if pj.job.game_id.filter(|&g| g != 0).is_none() && !pj.job.id_lookup_done.unwrap_or(false) {
+        if !naming::is_fortnite(pj.job.game.as_deref()) && pj.job.game_id.filter(|&g| g != 0).is_none() && !pj.job.id_lookup_done.unwrap_or(false) {
             if let Some(ts) = pj.job.started_ts.filter(|&t| t != 0.0) {
                 pj.job.game_id = lookup(ts);
                 pj.job.id_lookup_done = pj.job.game_id.map(|_| true);
@@ -273,6 +277,9 @@ mod tests {
                 original: None,
                 tries: None,
                 id_lookup_done: None,
+                game: None,
+                deaths: Vec::new(),
+                fn_anchor: None,
                 extra: Default::default(),
             },
             stopped: true,
@@ -302,6 +309,32 @@ mod tests {
         assert_eq!(q[0].original.as_deref(), Some(dst.to_string_lossy().as_ref()));
         assert_eq!(q[0].src, q[0].original.clone().unwrap());
         assert_eq!(q[0].queue, Some(420));
+    }
+
+    #[test]
+    fn fortnite_goes_to_its_folder_keeps_game_and_deaths_through_a_job_file_and_never_asks_league() {
+        let t = Tmp::new("fortnite");
+        let paths = Paths::under(&t.0);
+        let rec = recording_dir(&paths);
+        fs::create_dir_all(&rec).unwrap();
+        let (mut pj, jf) = job(&rec, "f1", Some(0), Some("Fortnite"), None);
+        pj.job.game = Some("fortnite".into());
+        pj.job.deaths = vec![61.5];
+        write_job(&jf, &pj).unwrap();
+        // the crash-recovery path: the job is read back from its file (game and deaths survive)
+        let back = read_job(&jf).unwrap();
+        assert_eq!((back.job.game.as_deref(), back.job.deaths.clone()), (Some("fortnite"), vec![61.5]));
+        fs::write(rec.join("f1.mp4"), b"video").unwrap();
+        let lock = Mutex::new(());
+        let dst = saved(finalise(&paths, &jf, &mut |_| panic!("no League lookup for Fortnite"), &lock).unwrap());
+        assert_eq!(dst, paths.fortnite().join("2026-11-30 14-05 Fortnite.mp4"));
+        let q = queue::load(&paths.queue_file());
+        assert_eq!((q[0].game.as_deref(), q[0].deaths.clone(), q[0].queue), (Some("fortnite"), vec![61.5], Some(0)));
+        // a League job file written before this version has no game: it still reads, and still goes to League folders
+        let old = r#"{"part":"a.mp4.part","job":{"src":"a.mp4","game_id":5,"queue":420,"champ":"Nidalee","offset":null,"started":"s","started_ts":null,"marks":[]}}"#;
+        let pj: PendingJob = serde_json::from_str(old).unwrap();
+        assert_eq!(pj.job.game, None);
+        assert!(!serde_json::to_string(&pj).unwrap().contains("game\":"), "League job files stay as they were");
     }
 
     #[test]

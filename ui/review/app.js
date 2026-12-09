@@ -50,6 +50,31 @@
     "settings": { view: "settings" },
     "settings-review": { view: "settings", section: "review" },
     "settings-video": { view: "settings", section: "video", adv: true },
+    // recorder menu (2026-12-08, Jason: "enable and disable the recorder ... for both games separately ... a whole menu").
+    // rec = the mocked GET /api/recorder state; fnf = fortniteFound; set = settings overrides
+    "recorder-menu": { view: "library", menu: true, rec: "idle" },
+    "recorder-menu-off": { view: "library", menu: true, rec: "idle", set: { "recording.enabled": false } },
+    "recorder-menu-recording-league": { view: "library", menu: true, rec: "recording-league" },
+    "recorder-menu-recording-fortnite": { view: "library", menu: true, rec: "recording-fortnite", fn: true },
+    "recorder-menu-finishing": { view: "library", menu: true, rec: "finishing" },
+    "recorder-menu-notrunning": { view: "library", menu: true, rec: "notrunning" },
+    "recorder-menu-league-off": { view: "library", menu: true, rec: "idle", fnf: false, set: { "recording.games.league": false } },
+    "recorder-menu-review": { menu: true, rec: "recording-league" },
+    "library-mixed": { view: "library", fn: true },
+    "library-fortnite": { view: "library", fn: true, game: "fortnite", sel: 0 },
+    "review-fortnite": { fn: true, open: "fn" },
+    "settings-pointer": { view: "settings", section: "recording" },
+    // updates (contract "Auto-update"): the green arrow only when there is something to do
+    "update-none": { view: "library", upd: "none" },
+    "update-ready-manual": { view: "library", upd: "ready-manual", set: { "updates.auto": false } },
+    "update-restart": { view: "library", upd: "restart" },
+    "update-applied-toast": { view: "library", upd: "applied", updSeq: Date.now() },
+    "update-whatsnew": { view: "library", upd: "applied", updSeq: Date.now(), whatsnew: true },
+    "settings-updates": { view: "settings", section: "updates", upd: "ready-manual", set: { "updates.auto": false } },
+    // feedback box (contract "Feedback box")
+    "feedback-open": { view: "library", fbOpen: { kind: "bug", text: "The Fortnite match from last night has no audio on the Discord track, the other three tracks are fine.", name: "Lukas", diag: true, peek: true, state: "" } },
+    "feedback-sent": { view: "library", fbOpen: { kind: "suggestion", text: "Could the library show my Fortnite placement?", name: "", diag: false, peek: false, state: "" }, fb: "ok" },
+    "feedback-failed": { view: "library", fbOpen: { kind: "bug", text: "Review window freezes when I scrub fast in full screen.", name: "", diag: true, peek: false, state: "" }, fb: "failed" },
   };
   // UI preferences that survive a reload (localStorage is per origin: the exe's port changes per run, so not across restarts)
   const PREF = (() => { try { return JSON.parse(localStorage.getItem("rr.ui") || "{}"); } catch (e) { return {}; } })();
@@ -66,6 +91,7 @@
     selId: null, openId: null, fChamp: "", fMarked: false, fKept: false,
     mode: REAL ? PREF.mode || "all" : ST.mode || "all", stick: null,   // the library's queue tab (wave 3); stick = a row kept in view after its queue became known
     recording: !!ST.recording, recorder: "idle", version: "",
+    game: REAL ? PREF.game || "all" : ST.game || "all",   // the library's game filter (All / League / Fortnite), only shown with Fortnite games
     notes: [], marks: [], editing: null,
     vol: 0.8, muted: false, max: false,
     libLoading: REAL, libError: null,
@@ -111,12 +137,24 @@
     speaker: c => `<path d="M2 6h2.6L8 3v10L4.6 10H2z" fill="${c}"/><path d="M10.4 5.4a3.6 3.6 0 0 1 0 5.2M12.3 3.6a6 6 0 0 1 0 8.8" fill="none" stroke="${c}" stroke-width="1.3"/>`,
     edit: c => `<path d="M3 13l.6-2.8L10.8 3l2.2 2.2-7.2 7.2z" fill="none" stroke="${c}" stroke-width="1.4"/>`,
     del: c => `<path d="M4 4l8 8M12 4l-8 8" stroke="${c}" stroke-width="1.6"/>`,
+    bug: c => `<ellipse cx="8" cy="9.4" rx="3.6" ry="4.4" fill="none" stroke="${c}" stroke-width="1.5"/><path d="M5.6 5.6 4 3.6M10.4 5.6 12 3.6M4.4 9H1.8M14.2 9h-2.6M4.8 12.4 2.8 14M11.2 12.4l2 1.6M8 6v7.4" stroke="${c}" stroke-width="1.3"/>`,
+    idea: c => `<path d="M8 1.8a4.6 4.6 0 0 0-2.6 8.4c.5.4.8 1 .8 1.6v.6h3.6v-.6c0-.6.3-1.2.8-1.6A4.6 4.6 0 0 0 8 1.8z" fill="none" stroke="${c}" stroke-width="1.4"/><path d="M6.2 14.2h3.6" stroke="${c}" stroke-width="1.4"/>`,
+    // Fortnite: a knock (he downed someone) / knocked (he was downed): a chevron pointing down, quieter than a kill or death
+    knock: c => `<path d="M3.2 5.2 8 10l4.8-4.8" fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="square"/>`,
+    knocked: c => `<path d="M3.2 5.2 8 10l4.8-4.8" fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="square"/>`,
   };
+  // game glyphs, drawn here (no publisher logos): League = a sword, Fortnite = a glider / parachute drop
+  const GG = {
+    league: c => `<path d="M8 .8 9.5 3v7.2h-3V3z" fill="${c}"/><path d="M3.8 10.2h8.4v1.5H3.8z" fill="${c}"/><path d="M7.2 11.7h1.6v2.4H7.2z" fill="${c}"/><circle cx="8" cy="14.6" r="1.1" fill="${c}"/>`,
+    fortnite: c => `<path d="M1.6 7.4C2.2 3.8 4.8 1.6 8 1.6s5.8 2.2 6.4 5.8c-.9-.8-2-.8-2.9 0-.9-.8-2.1-.8-3 0h-1c-.9-.8-2.1-.8-3 0-.9-.8-2-.8-2.9 0z" fill="${c}"/><path d="M2 7.6 6.9 12.4M14 7.6 9.1 12.4M6 7.4l1.3 5M10 7.4l-1.3 5" stroke="${c}" stroke-width=".9"/><rect x="6.5" y="12.2" width="3" height="2.6" rx=".4" fill="${c}"/>`,
+  };
+  const gg = (game, c, size = 16) => `<svg viewBox="0 0 16 16" width="${size}" height="${size}" aria-hidden="true">${GG[game](c)}</svg>`;
+  const isFn = g => !!g && g.game === "fortnite";
   const ic = (kind, c, size = 16) => `<svg viewBox="0 0 16 16" width="${size}" height="${size}">${(EG[kind] || EG.note)(c)}</svg>`;
   const COL = { good: "#4CC38A", bad: "#E8566C", neu: "#8D879B", ours: "#7393E6", theirs: "#D7677A", mark: "#D9A84E", note: "#C2B6EC", p: "#9584CC" };
   const evKind = e => e.kind === "objective" ? e.monster : e.kind === "building" ? (/inhib/i.test(e.label) ? "inhib" : "building") : e.kind;
   const objSide = e => e.ours == null ? "unk" : (e.ours ? "ours" : "theirs");
-  const evColor = e => e.kind === "kill" ? COL.good : e.kind === "death" ? COL.bad : e.kind === "assist" ? COL.neu : COL[objSide(e) === "unk" ? "neu" : objSide(e)];
+  const evColor = e => e.kind === "kill" || e.kind === "knock" ? COL.good : e.kind === "death" || e.kind === "knocked" ? COL.bad : e.kind === "assist" ? COL.neu : COL[objSide(e) === "unk" ? "neu" : objSide(e)];
   const evText = e => {
     if ((e.kind === "objective" || e.kind === "building") && e.ours == null) return `${esc(e.label)} <span class="tag">· taker unclear</span>`;
     if (e.kind === "objective") return e.ours ? `${esc(e.label)} <span class="tag">· ${e.mine ? "you took part" : "without you"}</span>` : `${esc(e.label)} <span class="tag">· enemy took it</span>`;
@@ -193,12 +231,14 @@
       const g = RiftModel.buildGame(r, d);
       const row = lib.find(x => x.id === id);
       if (row) { RiftModel.rowFromGame(row, g); row.notes = g.notes.length; }
-      if (g.statless) setTimeout(() => { if (VM[id] && S.view === "library") delete VM[id]; }, 0); // ask again next time: the client may be open by then
+      if (g.statless && !g.fortnite) setTimeout(() => { if (VM[id] && S.view === "library") delete VM[id]; }, 0); // ask again next time: the client may be open by then
       return g;
     })().catch(e => { delete VM[id]; throw e; }));
   }
   async function getTracks(id) {
-    try { const t = await API.get("tracks/" + enc(id)); return t && t.length ? t.map(x => ({ id: x.n, name: x.name })) : [{ id: 1, name: "Mix" }]; }
+    // tracks silent for the whole recording (no Discord call, no music) are left out of the picker; Mix always stays
+    // (Jason 2026-12-09). The file keeps them; ids stay the file's track numbers.
+    try { const t = await API.get("tracks/" + enc(id)); const keep = (t || []).filter(x => x.n === 1 || !x.silent); return keep.length ? keep.map(x => ({ id: x.n, name: x.name })) : [{ id: 1, name: "Mix" }]; }
     catch (e) { return [{ id: 1, name: "Mix" }]; }
   }
 
@@ -211,11 +251,12 @@
   function calm(el) { if (!el) return; el.classList.add("calm"); requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove("calm"))); }
   /* ---------- toast ---------- */
   let toastTimer = null;
-  function toast(msg, bad) {
+  function toast(msg, bad, act, ms) {
     let t = $("#toast"); if (!t) { t = h("div", "toast"); t.id = "toast"; }
     const host = document.fullscreenElement || document.body; if (t.parentNode !== host) { host.appendChild(t); void t.offsetWidth; }   // visible in full screen too; reflow so the first one slides in
     t.className = "toast show" + (bad ? " bad" : ""); t.textContent = msg;
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = "toast"; }, 5000);
+    if (act) { const b = h("button", "lnk toast-act", esc(act.label)); b.type = "button"; b.onclick = () => { t.className = "toast"; act.fn(); }; t.appendChild(b); }   // e.g. "What's new"
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = "toast"; }, ms || 5000);
   }
 
   /* ================= TITLE BAR ================= */
@@ -226,12 +267,10 @@
     $("#tbCrumb").innerHTML = S.view === "settings" ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Settings` : S.view === "review" && G
       ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Review<span class="sep">/</span>${crumb}${G.matchId && !G.statless ? `<span class="sep">/</span><span class="mono" style="font-size:12px">${esc(G.matchId)}</span>` : ""}`
       : `<span class="sep">/</span>Library`;
-    let st;
-    if (S.recording) st = `<span class="rec-pill"><i class="recdot"></i>Recording · <span class="mono">14:32</span></span><span>${esc(MK())} marks a moment</span>`;
-    else if (S.recorder === "recording") st = `<span class="rec-pill"><i class="recdot"></i>Recording a game</span><span>${esc(MK())} marks a moment</span>`;
-    else if (S.recorder === "idle") st = `<span><i class="sdot ok"></i>Recorder idle · records the next game by itself</span>`;
-    else st = S.version ? `<span class="tb-ver">rift-review ${esc(S.version)}</span>` : "";
-    $("#tbStatus").innerHTML = st;
+    // the recorder's state lives on the Recorder button next to the gear (recButton); while it records, the mark key is named here
+    const st = recState() === "recording" ? `<span>${esc(MK())} marks a moment</span>` : "";
+    if ($("#tbStatus").innerHTML !== st) $("#tbStatus").innerHTML = st;
+    recButton(); updButton();
     document.body.classList.toggle("maxed", S.max);
     $("#tbMax").innerHTML = S.max ? UI.restore : UI.maximize;
     $("#tbMax").title = S.max ? "Restore" : "Maximise";
@@ -271,12 +310,41 @@
   const MODES = RiftModel.MODES, modeOf = RiftModel.modeOf;
   const RIFT3 = new Set(["solo", "flex", "normal"]);
   const modeInfo = k => MODES.find(m => m.key === k) || MODES[0];
-  const curMode = () => modeInfo(S.mode).key;
+  // with Fortnite games in the library the queue tabs belong to League: they show (and filter) only under League
+  const curMode = () => fnCount() && S.game !== "league" ? "all" : modeInfo(S.mode).key;
   // which numbers mean something in a mode: rift = W–L, deaths judged against 5, CS/min; loose (ARAM, URF ...) = W–L,
   // deaths not judged, KDA; arena = no W–L (placements), deaths, KDA; none = Practice Tool / custom / unknown queue
   const modeKind = k => RIFT3.has(k) || k === "all" ? "rift" : k === "aram" || k === "other" ? "loose" : k === "arena" ? "arena" : "none";
-  const modeCounts = () => { const n = { all: lib.length }; lib.forEach(g => { const k = modeOf(g); n[k] = (n[k] || 0) + 1; }); return n; };
-  const inMode = g => S.mode === "all" || modeOf(g) === S.mode || g.id === S.stick;
+  // the game filter (2026-12-08): All / League / Fortnite, shown only once there is a Fortnite game. Fortnite rows never count
+  // in League's numbers (statRow needs a K/D/A from match data) and never sit in a queue tab other than All.
+  const fnCount = () => lib.filter(isFn).length;
+  const curGame = () => fnCount() ? S.game : "all";
+  const inGame = g => { const k = curGame(); return k === "all" || (k === "fortnite") === isFn(g); };
+  const modeCounts = () => { const L = lib.filter(inGame), n = { all: L.length }; L.forEach(g => { const k = modeOf(g); n[k] = (n[k] || 0) + 1; }); return n; };
+  const inMode = g => { if (!inGame(g)) return false; const m = curMode(); return m === "all" || modeOf(g) === m || g.id === S.stick; };
+  function setGame(k) {
+    if (S.game === k) return;
+    S.game = k; S.stick = null; if (REAL) pref("game", k);
+    if (k === "fortnite") S.fChamp = "";
+    if (S.view === "library") { libview(); const b = $("#libview .lv-games .mtab.on"); if (b && viaKey) b.focus({ preventScroll: true }); } else rail();
+  }
+  function gameBar() {
+    const all = lib.length, fn = fnCount(), cur = curGame();
+    const bar = h("div", "lv-modes lv-games"); bar.setAttribute("role", "tablist"); bar.setAttribute("aria-label", "Game");
+    [["all", "All games", all, ""], ["league", "League", all - fn, "league"], ["fortnite", "Fortnite", fn, "fortnite"]].forEach(([k, label, c, glyph]) => {
+      const on = k === cur, b = h("button", "mtab" + (on ? " on" : "") + (c ? "" : " none"), `${glyph ? gg(glyph, on ? "#C2B6EC" : "#8C85A0", 14) : ""}<span class="t">${label}</span><span class="n">${c}</span>`);
+      b.type = "button"; b.dataset.game = k; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", on); b.tabIndex = on ? 0 : -1;
+      if (!c && !on) b.disabled = true;
+      b.onclick = () => setGame(k); bar.appendChild(b);
+    });
+    bar.addEventListener("keydown", ev => {
+      if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+      const bs = [...bar.querySelectorAll(".mtab:not(:disabled)")], i = bs.indexOf(document.activeElement); if (i < 0) return;
+      ev.preventDefault(); ev.stopPropagation();
+      setGame(bs[(i + (ev.key === "ArrowRight" ? 1 : bs.length - 1)) % bs.length].dataset.game);
+    });
+    return bar;
+  }
   // games whose numbers go into averages, W–L and charts: in All only Summoner's Rift ranked + normal (a Practice Tool
   // "Victory 0/0/0" or an ARAM 38/13/12 at 3.9 CS/min made the numbers lie, real library 2026-12-01); in a tab, that tab's games
   const statRow = g => { const m = curMode(); return !!(g && g.kda) && modeKind(m) !== "none" && (m === "all" ? RIFT3.has(modeOf(g)) : modeOf(g) === m); };
@@ -311,6 +379,33 @@
     return bar;
   }
 
+  /* ================= FORTNITE ROWS (2026-12-08) ================= */
+  // No match data: the row says what the recorder knows. Kills (eliminations) and knocks come from Fortnite's replay file,
+  // deaths from its log; a row without kill data shows deaths only.
+  const nWord = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
+  function fnDeathTxt(f) { const d = f.deaths; return !d.length ? (f.elims ? "survived (no death recorded)" : "no death recorded") : d.length === 1 ? "died " + m_ss(d[0]) : nWord(d.length, "death"); }
+  const fnShort = g => { const f = g.fn; return f.elims ? `${nWord(f.kills, "elim")}${f.placement ? " · #" + f.placement : ""} · ${fnDeathTxt(f)}` : fnDeathTxt(f); };
+  const fnIcon = (size, cls) => `<span class="fnico${cls ? " " + cls : ""}" style="width:${size}px;height:${size}px">${gg("fortnite", "#C2B6EC", Math.round(size * .56))}</span>`;
+  // the at-a-glance block for a Fortnite game (library panel and the review's right column): counts + jumpable times
+  function fnGlanceHTML(f, events) {
+    const ev = events || [].concat(f.deaths.map(t => ({ t, kind: "death" })));
+    // Elims = the events the game credited (one per elim: his kill, or his knock when someone else finished it), so the
+    // chips agree with the count; kills the game didn't credit to him (finishing someone else's knock) sit quieter under
+    // Finished. Without credited flags (older sidecars) every kill is an elim.
+    const hasCred = ev.some(e => typeof e.credited === "boolean");
+    const groups = { elim: hasCred ? ev.filter(e => e.credited === true) : ev.filter(e => e.kind === "kill"), finished: hasCred ? ev.filter(e => e.kind === "kill" && e.credited !== true) : [] };
+    const pick = kind => groups[kind] || ev.filter(e => e.kind === kind);
+    const chips = kind => pick(kind).map(e => `<button class="tchip ${kind === "death" || kind === "knocked" ? "bad" : kind === "finished" ? "mute" : "good"}" data-t="${e.t}" data-k="${e.kind}" title="${esc((e.label || e.kind) + " · " + m_ss(e.t))}">${m_ss(e.t)}</button>`).join("");
+    const stat = (v, l, c) => `<div class="fn-st"><div class="v ${c || ""}">${v}</div><div class="l">${l}</div></div>`;
+    const kd = f.elims ? [...(f.placement ? [stat("#" + f.placement, "Place")] : []), stat(f.kills, f.kills === 1 ? "Elim" : "Elims", "good"), stat(f.knocks, f.knocks === 1 ? "Knock" : "Knocks"), stat(f.deaths.length, f.deaths.length === 1 ? "Death" : "Deaths", f.deaths.length ? "bad" : "")]
+      : [stat(f.deaths.length, f.deaths.length === 1 ? "Death" : "Deaths", f.deaths.length ? "bad" : "")];
+    const row = (lab, kind, tip) => pick(kind).length ? `<div class="fn-times${kind === "finished" ? " quiet" : ""}"${tip ? ` title="${tip}"` : ""}><span class="lbl-caps">${lab}</span><div class="chips">${chips(kind)}</div></div>` : "";
+    return `<section class="sec fn-glance"><h4>This match <span>click a time to jump</span></h4>
+      <div class="fn-stats">${kd.join("")}</div>
+      ${row("Elims", "elim", "The elims the game counted for you")}${row("Finished", "finished", "Kills the game credited to someone else (you finished their knock): not in your elim count")}${row("Knocks", "knock")}${row("Knocked", "knocked")}${row("Deaths", "death")}
+      <p class="na fn-why">${f.elims ? "Elims and placement are the game's own numbers, from its replay file; every kill and knock is marked on the timeline." : "Deaths come from Fortnite's log. Kills come from its replay file, and this match has none saved."} Fortnite has no match stats like League's, so there is no result, damage or gold here.</p></section>`;
+  }
+
   /* ================= LIBRARY RAIL ================= */
   function kdaHTML(k) { return `${k[0]}<span class="s">/</span><span class="d">${k[1]}</span><span class="s">/</span>${k[2]}`; }
   function counts(g) {
@@ -318,7 +413,7 @@
     return `<span class="cnt"><span class="${g.marks ? "has" : "zero"}">${ic("mark", g.marks ? COL.mark : "#5a546b", 12)}${g.marks}</span>${n == null ? "" : `<span class="${n ? "hasn" : "zero"}">${ic("note", n ? COL.note : "#5a546b", 12)}${n}</span>`}</span>`;
   }
   const keptTag = g => g.kept ? `<span class="kept-tag" title="Kept: never deleted automatically">${ic("star", COL.mark, 12)}Kept</span>` : "";
-  const rowTint = g => !g.kda ? "nost" : g.result === "Victory" ? "win" : "loss";
+  const rowTint = g => isFn(g) ? "nost fn" : !g.kda ? "nost" : g.result === "Victory" ? "win" : "loss";
   // The rail collapses to a 64 px column of champion icons (fix wave 2: at 1920x1080 the video is limited by width, so
   // the rail's 188 px go to the video); « / » toggles it and the choice is remembered.
   function rail() {
@@ -343,6 +438,15 @@
         list.appendChild(min ? h("div", "day", dk) : h("div", "day", `<span>${weekday(g.date)} ${dk}</span><span${same.length > 1 ? ` title="${plural(w2, "win")}, ${plural(same.length - w2, "loss", "losses")}"` : ""}>${same.length > 1 ? `${w2}W ${same.length - w2}L` : ""}</span>`));
       }
       const row = h("div", "gr " + rowTint(g) + (G && g.id === G.id && S.view === "review" ? " sel" : ""));
+      if (isFn(g)) {
+        row.innerHTML = min ? `<div class="ch">${fnIcon(42)}${g.kept ? `<span class="mstar">${ic("star", COL.mark, 12)}</span>` : ""}</div>`
+          : `<div class="ch">${fnIcon(42)}</div><div><div class="kda nm">Fortnite${g.kept ? `<span class="star" title="Kept">${ic("star", COL.mark, 12)}</span>` : ""}</div><div class="sub">${esc(fnShort(g))}</div></div>
+            <div class="meta"><span class="len">${lenTxt(g.durationS)}</span>${counts(g)}</div>`;
+        row.title = `Fortnite · ${fnShort(g)} · ${lenTxt(g.durationS)}${g.kept ? " · kept" : ""}`;
+        row.onclick = () => openGame(g.id); kbRow(row);
+        list.appendChild(row);
+        return;
+      }
       if (min) {
         row.innerHTML = `<div class="ch">${IMG(g.championIcon, 'class="c"')}${g.opponentIcon && laneGame(g) ? IMG(g.opponentIcon, 'class="o"') : ""}${g.kept ? `<span class="mstar">${ic("star", COL.mark, 12)}</span>` : ""}</div>`;
         row.title = `${g.champion}${g.kda ? ` ${g.kda.join(" / ")}${laneGame(g) ? ` vs ${g.opponent || "?"}` : ""}` : " · no stats yet"}${g.queue ? " · " + g.queue : ""} · ${lenTxt(g.durationS)}${g.kept ? " · kept" : ""}`;
@@ -479,7 +583,8 @@
   function timeline() {
     const tl = $("#timeline"); tl.innerHTML = ""; tickLabs = [];
     const NS = !!G.statless;                  // A6: no stats = nothing for the You / objective rows or the gold plot: ruler + Notes only
-    tl.classList.add("tl3"); tl.classList.toggle("nost", NS);
+    const FN = !!G.fortnite;                  // Fortnite: ruler, You (elims + knocks over deaths + knocked), Notes
+    tl.classList.add("tl3"); tl.classList.toggle("nost", NS); tl.classList.toggle("fn", FN);
     const inDur = e => e.game_s <= DUR + 1;   // A15: markers past the video's real length would pile up at the right edge
     const add = (el, row) => { el.style.gridRow = row; tl.appendChild(el); return el; };
     const mk = (cl, inner, gs, title, t) => {
@@ -506,6 +611,19 @@
     if (hasClock) { const c3 = h("span", "clock", "3:00 clear"); c3.style.left = pct(180); c3.title = "Full clear by 3:00 = 24 jungle CS"; ruler.appendChild(c3); }
 
     let you = null, obj = null;
+    if (FN) {
+      const f = G.fn;
+      add(h("div", "ln-label you", `<span>You</span><span class="kda">${f.elims ? `<b class="good">${f.kills}</b><i>/</i>` : ""}<b class="bad">${f.deaths.length}</b></span>`), 2);
+      you = add(h("div", "lane you2"), 2);
+      const up = [], down = [];
+      G.events.filter(e => e.game_s <= DUR + 1).forEach(e => {
+        const lo = e.kind === "death" || e.kind === "knocked", quiet = e.kind === "knock" || e.kind === "knocked" || (e.kind === "kill" && e.credited === false);
+        const m = mk("em " + e.kind + (lo ? " lo" : " hi") + (quiet ? " quiet" : ""), ic(e.kind, evColor(e), quiet ? 12 : 14), e.game_s, `${m_ss(e.game_s)}  ${e.label}`, e.t);
+        (lo ? down : up).push({ gs: e.game_s, w: 0, el: m });
+        you.appendChild(m);
+      });
+      spread(up, 13); spread(down, 13);
+    }
     if (!NS) {
       // YOU: kills and assists on the top row, deaths on the row under them; the label is the K / D / A in the same colours
       const k = G.glance.kda;
@@ -543,8 +661,8 @@
     }
 
     // NOTES + F3 marks: the note's text runs to the right while there is room before the next one
-    add(h("div", "ln-label", `<span>Notes</span>`), NS ? 2 : 4);
-    const nl = add(h("div", "lane notes3"), NS ? 2 : 4);
+    add(h("div", "ln-label", `<span>Notes</span>`), FN ? 3 : NS ? 2 : 4);
+    const nl = add(h("div", "lane notes3"), FN ? 3 : NS ? 2 : 4);
     nl.id = "notesLane";
     notesLane(nl);
 
@@ -564,7 +682,7 @@
       })).observe(cv);
     }
 
-    (NS ? [ruler, nl] : [ruler, you, obj, nl]).forEach(lane => {
+    (FN ? [ruler, you, nl] : NS ? [ruler, nl] : [ruler, you, obj, nl]).forEach(lane => {
       for (let m = 5; m * 60 <= DUR; m += 5) { const v = h("i", "vgrid"); v.style.left = pct(m * 60); lane.appendChild(v); }
       laneScrub(lane);
     });
@@ -761,9 +879,9 @@
       const side = objSide(e), lab = `${m_ss(e.game_s)}  ${e.label} · ${side === "unk" ? "taker unclear" : side === "ours" ? "our team" : "their team"}`;
       html += `<b class="sk-e obj" data-t="${e.t}" data-k="objective" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(e.t)}">${ic(evKind(e), evColor(e), 10)}</b>`;
     });
-    G.events.filter(e => (e.kind === "kill" || e.kind === "death") && inSpan(e.t)).forEach(e => {
+    G.events.filter(e => ["kill", "death", "knock", "knocked"].includes(e.kind) && inSpan(e.t)).forEach(e => {
       const lab = `${m_ss(e.game_s)}  ${e.label}`;
-      html += `<b class="sk-e ${e.kind}" data-t="${e.t}" data-k="${e.kind}" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(e.t)}">${ic(e.kind, evColor(e), 12)}</b>`;
+      html += `<b class="sk-e ${e.kind}" data-t="${e.t}" data-k="${e.kind}" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(e.t)}">${ic(e.kind, evColor(e), /knock/.test(e.kind) ? 10 : 12)}</b>`;
     });
     openMarks().filter(x => inSpan(x.t)).forEach(x => {
       const lab = `${m_ss(gsOf(x.t))}  ${esc(MK())} mark: no note yet`;
@@ -885,6 +1003,15 @@
   }
   function gameHead() {
     calm($("#gameHead"));
+    if (G.fortnite) {
+      const f = G.fn, n = (v, l, c) => `<div><div class="v ${c || ""}">${v}</div><div class="l">${l}</div></div>`;
+      $("#gameHead").innerHTML = `
+        <div class="eyebrow"><span>Fortnite</span><span class="sep">·</span><span>${f.placement ? "Placed #" + f.placement : "Match"}</span><span class="eb-date">${dateShort(G.date)}</span>${keepHTML()}</div>
+        <div class="gh-main"><div class="gh-ch">${fnIcon(48)}</div><div class="gh-names"><div class="n">Fortnite</div><div class="gh-sub">${m_ss(DUR)} recording</div></div>
+          <div class="gh-nums">${f.placement ? n("#" + f.placement, "Place") : ""}${f.elims ? n(f.kills, f.kills === 1 ? "Elim" : "Elims", "") : ""}${n(f.deaths.length, f.deaths.length === 1 ? "Death" : "Deaths", f.deaths.length ? "bad" : "")}</div></div>`;
+      keepWire();
+      return;
+    }
     if (G.statless) {
       $("#gameHead").innerHTML = `
         <div class="eyebrow">${G.queue ? `<span>${esc(G.queue)}</span>` : ""}<span class="eb-date">${dateShort(G.date)}</span>${keepHTML()}</div>
@@ -926,6 +1053,11 @@
   function tabBody() {
     const b = $("#tabBody"), same = b.dataset.tab === S.tab && b.dataset.game === String(G.id), keep = b.scrollTop;
     b.innerHTML = ""; b.dataset.tab = S.tab; b.dataset.game = String(G.id);
+    if (G.fortnite) {
+      b.innerHTML = fnGlanceHTML(G.fn, G.events);
+      b.querySelectorAll("[data-t]").forEach(el => el.onclick = () => jump(+el.dataset.t, leadOf(el.dataset.k)));
+      return;
+    }
     if (G.statless) return statlessPanel(b);
     ({ glance, fight, econ, vision, obj: objectives, board })[S.tab](b);
     b.querySelectorAll("[data-t]").forEach(el => el.onclick = () => jump(+el.dataset.t, 6));
@@ -1369,7 +1501,7 @@
   // kill/assist/objective 5 s, note 3 s, F3 mark 10 s (a press comes after the moment). Fix wave 1b, 2026-11-30.
   function leadOf(kind) {
     const k = String(kind || "");
-    return /death/.test(k) ? CFG.leadDeath : /\bf3\b|^mark$/.test(k) ? CFG.leadMark : /\bnt\b|note/.test(k) ? CFG.leadNote : CFG.leadKill;
+    return /death|knocked/.test(k) ? CFG.leadDeath : /\bf3\b|^mark$/.test(k) ? CFG.leadMark : /\bnt\b|note/.test(k) ? CFG.leadNote : CFG.leadKill;
   }
   // S.jumpT / S.jumpLead: where the last jump was aimed; a note added while the playhead is still in that lead-in is stamped there (A5). Any seek or scrub clears it.
   function jump(t, lead) { const L = lead == null ? CFG.leadNote : lead; S.backT = S.t; seek(t - L); S.jumpT = t; S.jumpLead = L; if (!S.playing) togglePlay(); }
@@ -1465,11 +1597,11 @@
   const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
   function filtered() {
     const base = lib.filter(inMode);
-    if (lib.length < FILTER_FROM) return base;
+    if (lib.length < FILTER_FROM || curGame() === "fortnite") return base;
     return base.filter(g => (S.fChamp === "" || g.champion === S.fChamp) && (!S.fMarked || g.marks || g.notes) && (!S.fKept || g.kept));
   }
   function champCounts() {          // the champions of the queue tab; a picked champion with none in it stays listed (0)
-    const n = {}; lib.filter(inMode).forEach(g => { n[g.champion] = (n[g.champion] || 0) + 1; });
+    const n = {}; lib.filter(g => inMode(g) && !isFn(g)).forEach(g => { n[g.champion] = (n[g.champion] || 0) + 1; });
     if (S.fChamp && !n[S.fChamp]) n[S.fChamp] = 0;
     return Object.entries(n).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }
@@ -1507,32 +1639,41 @@
       stat(avgD.toFixed(1), "Deaths / game", kind === "rift" ? (avgD <= 5 ? "good" : avgD >= 8 ? "bad" : "") : "", kind === "rift" ? "" : "Not judged against the Rift's 5-death line"),
       kind === "rift" ? stat(avgCs.toFixed(1), "CS / min") : stat(avgKda.toFixed(2), "KDA", "", "(kills + assists) / deaths, averaged per game"),
     ].join("");
-    const why = kind === "none" ? (mk === "unknown" ? "these files have no match data and no queue: open the League client and select one to load it" : "Practice Tool and custom games have no result to count")
-      : st.length === rows.length || !rows.length ? "" : mk === "all" ? `counted from ${st.length} of ${plural(rows.length, "game")}: Ranked Solo/Duo, Ranked Flex and Normal only`
+    const gk = curGame(), anyFn = gk === "all" && rows.some(isFn);
+    const why = gk === "fortnite" ? "Fortnite has no match stats to count: each game shows its elims and deaths"
+      : kind === "none" ? (mk === "unknown" ? "these files have no match data and no queue: open the League client and select one to load it" : "Practice Tool and custom games have no result to count")
+      : st.length === rows.length || !rows.length ? "" : mk === "all" ? `counted from ${st.length} of ${plural(rows.length, "game")}: ${anyFn ? "League " : ""}Ranked Solo/Duo, Ranked Flex and Normal only`
       : `counted from ${st.length} of ${plural(rows.length, "game")}: the rest have no match stats`;
     const counts0 = modeCounts(), modesUsed = MODES.filter(m => m.key !== "all" && counts0[m.key]).length;
-    const sub = mk === "all" ? `${plural(lib.length, "game")} · newest first · double-click to review`
+    const nGame = lib.filter(inGame).length, gWord = gk === "fortnite" ? "Fortnite game" : gk === "league" ? "League game" : "game";
+    const sub = mk === "all" || gk === "fortnite" ? `${plural(nGame, gWord)}${gk !== "all" ? ` of ${lib.length}` : ""} · newest first · double-click to review`
       : `<b>${esc(MI.tab)}</b> · ${plural(counts0[mk] || 0, "game")} of ${lib.length} · double-click to review`;
     const head = h("div", "lv-head", `
       <div><h1>Library</h1><div class="sub">${sub}</div></div>
       ${nums || why ? `<div class="lv-stats" title="Counted from games with match stats only">${nums}${why ? `<div class="lv-stat-note">${why}</div>` : ""}</div>` : ""}`);
     L.appendChild(head);
     // the filter bar: queue tabs (once there are two queues) + champion / Marked / Kept (from 6 games)
-    if (modesUsed >= 2 || mk !== "all" || lib.length >= FILTER_FROM) {
+    const showFn = fnCount() > 0, showModes = (!showFn || gk === "league") && (modesUsed >= 2 || mk !== "all"), showFilter = gk !== "fortnite" && lib.length >= FILTER_FROM;
+    if (showFn || showModes || showFilter) {
       const fb = h("div", "lv-bar");
-      if (modesUsed >= 2 || mk !== "all") fb.appendChild(modeBar());
-      if (lib.length >= FILTER_FROM) fb.appendChild(filterRow());
+      if (showFn) fb.appendChild(gameBar());
+      if (showModes) fb.appendChild(modeBar());
+      if (showFilter) fb.appendChild(filterRow());
       L.appendChild(fb);
     }
-    L.appendChild(h("div", "lv-cols", `<span>Recording</span><span>Champion</span><span>Result</span><span>K / D / A</span><span>CS</span><span>Length</span><span>Marks · notes</span><span></span>`));
-    if (S.recording || S.recorder === "recording") {
+    L.appendChild(h("div", "lv-cols", gk === "fortnite" ? `<span>Recording</span><span>Game</span><span>Result</span><span>Elims · deaths</span><span>Knocks</span><span>Length</span><span>Marks · notes</span><span></span>`
+      : `<span>Recording</span><span>${anyFn ? "Champion / game" : "Champion"}</span><span>Result</span><span>K / D / A</span><span>CS</span><span>Length</span><span>Marks · notes</span><span></span>`));
+    // the game being recorded right now (GET /api/recorder): League or Fortnite, with its running clock
+    const rs = recState(), live = REC.st || {};
+    if ((rs === "recording" || rs === "finishing") && (gk === "all" || gk === (live.game === "fortnite" ? "fortnite" : "league"))) {
+      const gname = GAME_NAME[live.game] || "Game", fnLive = live.game === "fortnite", fin = rs === "finishing";
       L.appendChild(h("div", "lv-day", `<span>Now</span><span></span>`));
-      L.appendChild(h("div", "lr live", `<div class="live-thumb"><i class="recdot"></i>REC</div>
-        <div class="who"><div><div class="nm">Recording now</div><div class="vs">League game in progress</div></div></div>
-        <div><div class="res" style="color:var(--bad)">Live</div><div>${S.recording ? "Ranked · started 21:58" : "in game"}</div></div>
-        <div class="na">Stats after the game</div><div></div>
-        <div><div class="len">${S.recording ? "14:32" : "live"}</div><div>so far</div></div>
-        <div>${S.recording ? `<span class="cnt"><span class="has">${ic("mark", COL.mark, 12)}1</span></span>` : ""}<div style="font-size:12px;color:var(--tx2);margin-top:4px">Press ${esc(MK())} in game to mark a moment</div></div><div></div>`));
+      L.appendChild(h("div", "lr live" + (fin ? " fin" : ""), `<div class="live-thumb">${fin ? "SAVING" : `<i class="recdot"></i>REC`}</div>
+        <div class="who">${fnLive ? `<div class="ch">${fnIcon(48)}</div>` : ""}<div><div class="nm">${fin ? "Saving" : "Recording now"}</div><div class="vs">${gname} ${fnLive ? "match" : "game"} ${fin ? "just ended" : "in progress"}</div></div></div>
+        <div><div class="res" style="color:${fin ? "var(--mark)" : "var(--bad)"}">${fin ? "Finishing" : "Live"}</div><div>${fin ? "the video is being saved" : fnLive ? "Fortnite" : "in game"}</div></div>
+        <div class="na">${fin ? "" : fnLive ? "Elims after the match" : "Stats after the game"}</div><div></div>
+        <div><div class="len" ${fin ? "" : "data-el"}>${fin ? "–" : clockTxt(recSince())}</div><div>${fin ? "" : "so far"}</div></div>
+        <div><div style="font-size:12px;color:var(--tx2);margin-top:4px">${fin ? "Shows up below when it's done" : `Press ${esc(MK())} in game to mark a moment`}</div></div><div></div>`));
     }
     if (!rows.length) L.appendChild(h("div", "na", `<p style="padding:20px 4px;font-size:14px">${!lib.some(inMode) ? `No ${esc(MI.tab)} games yet.` : "No games match these filters."}</p>`));
     let day = null;
@@ -1544,6 +1685,21 @@
       }
       const r = h("div", "lr " + rowTint(g) + (g.id === S.selId ? " sel" : "")); r.dataset.id = g.id;
       g._drawnStats = g.hasStats;
+      if (isFn(g)) {
+        const f = g.fn;
+        r.innerHTML = `<div class="thumb none fnthumb">${gg("fortnite", "#5E5870", 30)}</div>
+          <div class="who"><div class="ch">${fnIcon(48)}</div><div><div class="nm">Fortnite</div><div class="vs"></div></div></div>
+          <div><div class="res neu">${f.placement ? "Placed #" + f.placement : "Match"}</div><div>${timeOf(g.date)}</div></div>
+          <div>${f.elims ? `<div class="kda">${f.kills}<span class="u">${f.kills === 1 ? "elim" : "elims"}</span>${f.placement ? `<span class="u fnpl">#${f.placement}</span>` : ""}</div><div>${esc(fnDeathTxt(f))}</div>`
+            : `<div class="kda"><span class="d">${f.deaths.length}</span><span class="u">${f.deaths.length === 1 ? "death" : "deaths"}</span></div><div>${f.deaths.length === 1 ? "at " + m_ss(f.deaths[0]) : f.deaths.length ? f.deaths.map(m_ss).join(", ") : "no death recorded"}</div>`}</div>
+          <div class="cs">${f.elims ? `<span class="v">${f.knocks}</span> <span class="l">${f.knocks === 1 ? "knock" : "knocks"}</span>` : ""}</div>
+          <div><div class="len">${lenTxt(g.durationS)}</div><div>${g.durationS ? Math.round(g.durationS / 60) + " min" : ""}</div></div>
+          <div>${counts(g)}<span class="kc-in">${keptTag(g)}</span></div>
+          <div class="kc">${keptTag(g)}</div>`;
+        r.onclick = () => selectRow(g.id); r.ondblclick = () => openGame(g.id); kbRow(r, () => openGame(g.id));
+        L.appendChild(r);
+        return;
+      }
       const thumb = g.poster ? IMG(g.poster, 'class="thumb"') : `<div class="thumb none"></div>`;
       const opp = laneGame(g) && g.opponent;
       const who = `<div class="who"><div class="ch">${IMG(g.championIcon, 'class="c"')}${opp && g.opponentIcon ? IMG(g.opponentIcon, 'class="o"') : ""}</div><div><div class="nm">${esc(g.champion)}</div><div class="vs">${opp ? "vs " + esc(g.opponent) : ""}</div></div></div>`;
@@ -1600,21 +1756,41 @@
     L.innerHTML = `<div class="empty">
       <div class="empty-mark"><svg viewBox="0 0 20 20" width="56" height="56"><path d="M10 1.5 18.5 10 10 18.5 1.5 10Z" fill="none" stroke="#9584CC" stroke-width="1"/><path d="M6.5 13.5 13.5 6.5" stroke="#C2B6EC" stroke-width="1"/><circle cx="10" cy="10" r="1.6" fill="#C2B6EC"/></svg></div>
       <h1>No games yet</h1>
-      <p>Play a League game. rift-recorder records it by itself: nothing to press, nothing to start.</p>
+      <p>Play a League game or a Fortnite match. rift-recorder records it by itself: nothing to press, nothing to start.</p>
       <ol>
         <li><b>1</b><span>The recorder waits in the tray and starts when the game loads.</span></li>
         <li><b>2</b><span>Press <kbd>${esc(MK())}</kbd> in game to mark a moment you want to look at later.</span></li>
         <li><b>3</b><span>About 40 s after the game ends it shows up here with your stats, ready to review.</span></li>
       </ol>
-      <div class="empty-status"><i class="sdot ${S.recorder === "unknown" ? "" : "ok"}"></i>${S.recorder === "unknown" ? "Recorder status unknown" : `Recorder ${S.recorder}`} · waiting for your next game</div>
+      <div class="empty-status"><i class="sdot ${["idle", "recording"].includes(S.recorder) ? "ok" : ""}"></i>${S.recorder === "unknown" ? "Recorder status unknown" : S.recorder === "idle" ? "Recorder on · waiting for your next game" : `Recorder ${esc(S.recorder)}`}</div>
     </div>`;
     $("#app").classList.add("is-empty");
     $(".empty").insertAdjacentHTML("beforeend", `<p class="na" style="font-size:13px;margin-top:18px">Each game then appears as a row with champion and opponent, result, K / D / A, CS per minute, length, and your ${esc(MK())} marks and notes. Select one for the at-a-glance numbers and a Keep button; open it to review the video with the timeline and stats.</p>`);
   }
   function libside() {
     const s = $("#libside"); s.innerHTML = "";
-    const g0 = selRow(); if (!g0) return;
+    const g0 = (S.selId && lib.find(g => g.id === S.selId && inMode(g))) || filtered()[0] || selRow(); if (!g0) return;
     const sec1 = h("section", "ls-sec");
+    if (isFn(g0)) {
+      sec1.innerHTML = `<h4>Selected game <span>${dateShort(g0.date)}</span></h4>
+        <div class="selg">${fnIcon(52)}
+          <div><div style="font-size:19px;font-weight:600">Fortnite</div>
+            <div class="eyebrow" style="margin-top:4px"><span class="res neu">${g0.fn.placement ? "Placed #" + g0.fn.placement : "Match"}</span>${g0.durationS ? `<span class="sep">·</span><span class="mono" style="letter-spacing:0;font-weight:500">${lenTxt(g0.durationS)}</span>` : ""}${g0.kept ? `<span class="sep">·</span>${keptTag(g0)}` : ""}</div></div>
+          <div style="margin-left:auto;text-align:right"><div class="selkda">${g0.fn.elims ? `${g0.fn.kills}<span class="s"> </span><span style="font-size:14px;color:var(--tx2);font-weight:500">${g0.fn.kills === 1 ? "elim" : "elims"}${g0.fn.placement ? " · #" + g0.fn.placement : ""}</span>` : `<span class="d">${g0.fn.deaths.length}</span><span style="font-size:14px;color:var(--tx2);font-weight:500"> ${g0.fn.deaths.length === 1 ? "death" : "deaths"}</span>`}</div>
+            <div style="font-size:12px;color:var(--tx2);margin-top:4px">${esc(g0.fn.elims ? fnDeathTxt(g0.fn) : "")}</div></div>
+        </div>`;
+      s.appendChild(sec1);
+      const sec2 = h("section", "ls-sec ls-glance");
+      sec2.innerHTML = `<div class="selbtns"><button class="btn pri" id="openReview">Review this game</button>
+          <button class="btn ${g0.kept ? "on" : "ghost"}" id="keepBtn" title="Kept games are never deleted automatically">${ic("star", g0.kept ? COL.mark : "#A8A1B8", 14)}${g0.kept ? "Kept" : "Keep"}</button></div>
+        <div class="na" style="margin-top:8px">${g0.kept ? "Kept games are never deleted automatically." : "Keep a game to protect it from automatic clean-up."}</div>
+        <h4 style="margin-top:18px">At a glance</h4><div class="glbody" id="glBody"></div>`;
+      s.appendChild(sec2);
+      fillGlance(g0, $("#glBody", sec2));
+      $("#openReview").onclick = () => openGame(g0.id);
+      $("#keepBtn").onclick = ev => toggleKeep(g0, ev.currentTarget);
+      return;
+    }
     sec1.innerHTML = `<h4>Selected game <span>${dateShort(g0.date)}</span></h4>
       <div class="selg">
         ${IMG(g0.championIcon, 'width="52" height="52"')}
@@ -1667,6 +1843,12 @@
   const GL_H = {};                          // last drawn height per glance kind: reserved while the next game's match loads
   const glanceKind = r => !r || !r.kda ? "none" : laneGame(r) ? "full" : modeOf(r) === "aram" ? "aram" : "deaths";
   function fillGlance(row, box) {
+    if (isFn(row)) {           // everything is in the library row already (the sidecar's events): no match to load
+      const ev = (row.sidecar && row.sidecar.events || []).filter(e => e && isFinite(e.t) && RiftModel.FN_KINDS[e.kind]).map(e => ({ t: +e.t, kind: e.kind, credited: e.credited, label: RiftModel.FN_KINDS[e.kind] + (e.weapon ? " · " + e.weapon : "") }));
+      box.innerHTML = fnGlanceHTML(row.fn, ev);
+      box.querySelectorAll("[data-t]").forEach(el => el.onclick = () => openGame(row.id, Math.max(0, +el.dataset.t - leadOf(el.dataset.k))));
+      return;
+    }
     const gk = glanceKind(row);
     const put = g => {
       if (S.selId !== row.id || S.view !== "library" || !box.isConnected) return;
@@ -1714,12 +1896,13 @@
   // One file for the recorder and this app. The panel edits a working copy of GET /api/settings and PUTs the whole object.
   const DEF_SETTINGS = {
     v: 1,
-    recording: { home: "", leagueFolder: "", championCapGB: 200, unrankedKeep: 3,
+    recording: { home: "", leagueFolder: "", championCapGB: 200, unrankedKeep: 3, enabled: true, games: { league: true, fortnite: true }, fortniteCapGB: 100,
       recordQueues: { rankedSolo: true, rankedFlex: true, normal: true, aram: true, arena: true, other: true }, markKey: "F3", trimLoadingScreen: true },
     video: { cq: 22, maxMbps: 12, fps: 60, keyframeSeconds: 1, captureCursor: true },
     audio: { spotifyExe: "Spotify.exe", discordExe: "Discord.exe", micInMix: true },
     integrations: { streamConsolePing: false, fpsLog: false, alertCommand: "" },
     review: { leadDeath: 8, leadKill: 5, leadNote: 3, leadMark: 10, defaultAudio: "Mix", defaultSpeed: 1, timelineInFullscreen: false, openOn: "library" },
+    updates: { auto: true },
   };
   const CFG = { ...DEF_SETTINGS.review };      // the review settings in force right now (leadOf, defaults at game open, startup)
   const FKEYS = Array.from({ length: 12 }, (_, i) => "F" + (i + 1));
@@ -1734,7 +1917,8 @@
   const NEXT = "Applies from your next game.", NOW = "Applies right away.";
   const SECTIONS = [
     { id: "recording", name: "Recording", advNote: "League install folder", about: "What gets recorded, and how you mark a moment in game.", when: NEXT, rec: true, fields: [
-      { key: "recording.recordQueues", type: "queues", label: "Game modes to record", why: "Replays and spectated games are never recorded." },
+      // one source of truth (2026-12-08): on / off, the two games and League's game modes live in the Recorder menu
+      { key: "recording.recordQueues", type: "pointer", label: "What to record", why: "Recording on or off, League and Fortnite, and which League game modes: all in the Recorder menu, the button left of the gear in the title bar. Those apply within a second." },
       { key: "recording.markKey", type: "fkey", label: "Mark key", why: "Press it in game to flag a moment. It shows up as a gold marker when you review. Other programs can't use this key while the recorder runs." },
       { key: "recording.trimLoadingScreen", type: "toggle", label: "Skip the loading screen", why: "The video starts when the game starts, not at the loading screen." },
       { key: "recording.leagueFolder", type: "path", empty: true, adv: true, ph: "Found by itself", label: "League install folder", why: "Only if League is installed somewhere unusual and the recorder can't see the client. Leave it empty: it checks C:\\Riot Games\\League of Legends, then where the Riot Client says League is." },
@@ -1743,6 +1927,7 @@
       { key: "recording.home", type: "path", empty: true, ph: "Videos\\Rift Recorder in your user folder", label: "Recordings folder", why: "Each champion gets a folder in here, plus Unranked and Kept. Leave it empty for Videos\\Rift Recorder in your user folder; a folder that doesn't exist falls back to that." },
       { key: "recording.championCapGB", type: "num", label: "Space for ranked games", unit: "GB", min: 20, max: 4000, step: 10, why: "When ranked recordings take more than this, the oldest are deleted first." },
       { key: "recording.unrankedKeep", type: "num", label: "Unranked games to keep", unit: "games", min: 0, max: 50, step: 1, why: "Only the newest this many unranked games are kept." },
+      { key: "recording.fortniteCapGB", type: "num", label: "Space for Fortnite games", unit: "GB", min: 10, max: 4000, step: 10, why: "Fortnite has its own folder and its own limit: above it, the oldest Fortnite recordings are deleted first. League's limits never count them." },
     ] },
     { id: "video", name: "Video", advNote: "exact quality, bitrate cap, keyframes", about: "How sharp recordings are, and how big the files get.", when: NEXT + " A game that's recording keeps its settings.", rec: true, fields: [
       { key: "video.cq", type: "quality", label: "Quality", why: "Balanced measured about 10 Mbps at 1440p 60 fps: roughly 2.3 GB for a 30-minute game." },
@@ -1763,6 +1948,10 @@
       { key: "review.defaultSpeed", type: "seg", label: "Speed when a game opens", opts: [0.25, 0.5, 1, 1.5, 2].map(x => [x, x + "×"]), why: "" },
       { key: "review.timelineInFullscreen", type: "toggle", label: "Big timeline open in full screen", why: "Otherwise it stays hidden until you press T or ▲ Timeline." },
       { key: "review.openOn", type: "seg", label: "When this window opens, show", opts: [["library", "Library"], ["lastGame", "Your last game"]], why: "" },
+    ] },
+    { id: "updates", name: "Updates", about: "rift-recorder updates itself from its GitHub releases. It checks when it starts and once a day, and installs only while nothing is recording and League and Fortnite are closed. Your settings and recordings are never touched.", when: NOW, rec: false, fields: [
+      { key: "updates.auto", type: "toggle", label: "Update automatically", why: "Off: a new version is still downloaded, and a small green arrow in the title bar installs it when you click it." },
+      { key: "updates.version", type: "updinfo", label: "Version", why: "" },
     ] },
     // No Connections section (Jason 2026-12-06: "the connections part you can just remove"): integrations.alertCommand,
     // streamConsolePing and fpsLog are for one person's setup. They stay settings.json keys that the recorder honours and
@@ -1852,11 +2041,17 @@
     if (Object.keys(SET.err).length) { SET.status = "invalid"; settingsStatus(); return false; }
     if (SET.saving) { SET.again = true; return false; }
     SET.saving = true; SET.msg = ""; SET.status = "saving"; settingsStatus();
-    const sent = clone(SET.work);
+    const sent = clone(SET.work), changed = diffKeys(SET.saved, sent);
     try {
-      const r = REAL ? await API.call("PUT", "settings", sent) : { settings: sent, defaults: DEF_SETTINGS };
-      const s = fill(clone((r && r.settings) || sent), SET.defaults);
-      SET.saved = s;                                    // the working copy stays as it is: the person may still be typing
+      // read-modify-write (2026-12-08): the tray menu writes the same file, so only the keys edited here go onto what is on
+      // disk now; a switch flipped in the tray a moment ago survives
+      let body = sent;
+      if (REAL) { try { const fresh = await API.get("settings"); body = fill(clone((fresh && fresh.settings) || {}), SET.defaults); changed.forEach(k => setp(body, k, clone(getp(sent, k)))); } catch (e) { body = sent; } }
+      const r = REAL ? await API.call("PUT", "settings", body) : { settings: body, defaults: DEF_SETTINGS };
+      const s = fill(clone((r && r.settings) || body), SET.defaults);
+      SET.saved = s;
+      // the working copy keeps what the person typed since it was sent; everything else follows the file
+      const typed = diffKeys(sent, SET.work), w = clone(s); typed.forEach(k => setp(w, k, clone(getp(SET.work, k)))); SET.work = w;
       if (r && Array.isArray(r.recorderReads)) SET.reads = r.recorderReads;
       applyReview(s.review, false);
       SET.status = "saved";
@@ -1955,6 +2150,11 @@
       opts.forEach(([v, name]) => { const b = h("button", "segb" + (v === val ? " on" : ""), esc(name)); b.type = "button"; b.setAttribute("role", "radio"); b.setAttribute("aria-checked", v === val);
         b.onclick = () => { g.querySelectorAll(".segb").forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", x === b); }); setVal(f, f.key, v, { redraw: f.type === "quality" && !CQ_PRESETS.some(o => o[0] === getp(SET.work, f.key)) }); }; g.appendChild(b); });
       mid.appendChild(g);
+    } else if (f.type === "updinfo") {
+      mid.innerHTML = updInfoHTML(); const nb = $("#updNotes", mid); if (nb) nb.onclick = whatsNew;
+    } else if (f.type === "pointer") {
+      const b = h("button", "btn ghost", `<i class="rdot-mini st-${recState()}"></i>Open the Recorder menu`); b.type = "button";
+      b.onclick = ev => { ev.stopPropagation(); recOpen(viaKey); }; mid.appendChild(b);
     } else if (f.type === "queues") {
       const g = h("div", "qlist");
       QUEUES.forEach(([k, name, ids]) => { const on = !!(val && val[k]);
@@ -1965,7 +2165,7 @@
     }
     const foot = h("div", "sf-foot");
     foot.appendChild(h("div", "ferr", esc(err)));
-    const rs = h("button", "lnk sf-reset", "Reset to default"); rs.type = "button"; rs.hidden = !notDefault(f) || f.adv && f.key === "video.cq";
+    const rs = h("button", "lnk sf-reset", "Reset to default"); rs.type = "button"; rs.hidden = !notDefault(f) || f.adv && f.key === "video.cq" || f.type === "pointer" || f.type === "updinfo";
     rs.title = "Default: " + fKeys(f).map(k => String(getp(SET.defaults, k))).join(" / "); rs.onclick = () => resetField(f);
     foot.appendChild(rs); mid.appendChild(foot);
     row.appendChild(mid);
@@ -2006,6 +2206,489 @@
     pane.appendChild(list);
     pane.scrollTop = keep;
     settingsStatus();
+  }
+
+  /* ================= RECORDER MENU (2026-12-08) ================= */
+  // Jason: "we need to be able to enable and disable the recorder, because right now it's just always on ... for both games
+  // separately ... not in the settings ... just like a whole menu for that". A menu that drops from the Recorder button
+  // next to the gear: it says what the recorder is doing right now (GET /api/recorder, contract CONTRACT-fortnite-onoff.md)
+  // and holds the master switch, League (with its game modes, moved here from Settings) and Fortnite. A popover rather than
+  // a view: it opens over the library, a review or Settings without losing your place, and the title-bar button that opens
+  // it is also the status light. Each change is written at once: read the file, change that one key, write it back
+  // (the tray menu writes the same file), so neither clobbers the other.
+  const REC = { st: null, err: "", open: false, poll: 0, clock: 0, key: "", writing: 0, lastWrite: 0, mismatch: 0, saveSt: "", saveMsg: "", back: null, demo: null };
+  const GAME_NAME = { league: "League", fortnite: "Fortnite" };
+  function recState() {
+    const s = REC.st;
+    if (!s) return "unknown";
+    if (s.running === false) return "down";
+    return ["off", "idle", "recording", "finishing"].includes(s.state) ? s.state : "unknown";
+  }
+  const recSince = () => REC.st && REC.st.since ? Math.max(0, (Date.now() - REC.st.since) / 1000) : null;
+  const clockTxt = s => s == null ? "" : s >= 3600 ? Math.floor(s / 3600) + ":" + mmss(s % 3600) : mmss(s);
+  const savedOr = (k, d) => { const v = SET.saved ? getp(SET.saved, k) : undefined; return v === undefined ? d : v; };
+  // the games that would record now, from the file (what the switches show), else from the recorder's own status
+  function gamesOn() {
+    const s = REC.st || {}, en = savedOr("recording.enabled", s.enabled !== false), g = (s.games || {});
+    return en ? ["league", "fortnite"].filter(k => savedOr("recording.games." + k, g[k] !== false)) : [];
+  }
+  function recButton() {
+    const b = $("#tbRec"); if (!b) return;
+    const st = recState(), s = REC.st || {}, game = GAME_NAME[s.game] || "";
+    const on = gamesOn();
+    const lab = st === "recording" ? `Recording${game ? " " + game : ""}` : st === "finishing" ? "Saving the game" : st === "off" ? "Recording off"
+      : st === "idle" ? (on.length ? "Waiting for a game" : "Both games off") : st === "down" ? "Recorder not running" : "Recorder";
+    const cl = "tb-rec st-" + (st === "idle" && !on.length ? "off" : st) + (REC.open ? " open" : "");
+    if (b.className !== cl) b.className = cl;
+    const html = `<i class="rdot"></i><span class="rlab">${lab}</span>${st === "recording" ? `<span class="mono rel" data-el>${clockTxt(recSince())}</span>` : ""}<svg class="car" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.6 5 6.6l3-3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`;
+    if (b._h !== html) { b._h = html; b.innerHTML = html; }
+    b.setAttribute("aria-expanded", REC.open);
+    b.title = (st === "recording" ? `Recording ${game || "a game"}. ` : "") + "Recorder: turn recording on or off, per game";
+  }
+  // the elapsed clocks (title bar, menu, the library's live row) tick once a second, only while recording and visible
+  function recClock() {
+    const want = recState() === "recording" && document.visibilityState === "visible";
+    if (want && !REC.clock) REC.clock = setInterval(() => { const t = clockTxt(recSince()); document.querySelectorAll("[data-el]").forEach(e => { if (e.textContent !== t) e.textContent = t; }); }, 1000);
+    else if (!want && REC.clock) { clearInterval(REC.clock); REC.clock = 0; }
+  }
+  function applyRec(st) {
+    REC.st = st;
+    const rs = recState();
+    S.recorder = { recording: "recording", idle: "idle", off: "off", finishing: "finishing", down: "not running" }[rs] || "unknown";
+    titlebar(); recClock();
+    if (REC.open) { recNowPaint(); recSync(); }
+    const key = rs + ":" + ((st && st.game) || "");
+    if (key !== REC.key) { const was = REC.key; REC.key = key; if (was && S.view === "library" && !S.libLoading && !S.libError) libview(); }
+    // the tray (or a hand edit) changed the file: the recorder's view differs from ours for two polls in a row -> re-read it
+    if (REAL && REC.open && st && st.running !== false && SET.saved && !REC.writing && Date.now() - REC.lastWrite > 2500 && !SET.timer && !SET.saving) {
+      const g = st.games || {}, differs = st.enabled !== savedOr("recording.enabled", true) || ["league", "fortnite"].some(k => g[k] !== undefined && g[k] !== savedOr("recording.games." + k, true));
+      REC.mismatch = differs ? REC.mismatch + 1 : 0;
+      if (REC.mismatch >= 2) { REC.mismatch = 0; settingsLoad(true).then(() => { if (REC.open) { recSync(); recNowPaint(); } titlebar(); }); }
+    }
+  }
+  // demo mode: the recorder follows the in-memory settings like the real one (contract: off when disabled, a game switched
+  // off mid-recording is stopped and saved = finishing)
+  function demoRec() {
+    const d = REC.demo || (REC.demo = { base: ST.rec || (ST.recording ? "recording-league" : "idle"), since: Date.now() - 872e3 });
+    if (d.base === "notrunning") return { running: false };
+    const en = savedOr("recording.enabled", true), g = { league: savedOr("recording.games.league", true), fortnite: savedOr("recording.games.fortnite", true) };
+    let state = d.base, game = null, since = d.since;
+    if (d.base.startsWith("recording-")) { state = "recording"; game = d.base.slice(10); if (!en || !g[game]) { state = "finishing"; since = Date.now() - 2e3; } }
+    else if (d.base === "finishing") { game = "league"; since = Date.now() - 6e3; }
+    if (!en && state !== "finishing") state = "off";
+    return { v: 1, pid: 4242, updated: Date.now(), state, game, since, enabled: en, games: g, fortniteFound: ST.fnf !== false, running: true };
+  }
+  async function recFetch() {
+    if (!REAL) { applyRec(demoRec()); return; }
+    try { const r = await API.get("recorder"); REC.err = ""; applyRec(r); }
+    catch (e) { REC.err = e.status === 404 ? "old" : e.message || "error"; applyRec(null); }
+  }
+  // cheap refresh of the title-bar light: at open, when the window comes back into view, and every 15 s while it is visible
+  let recTimer = 0;
+  function recWatch() {
+    recFetch();
+    if (!REAL || recTimer) return;
+    recTimer = setInterval(() => { if (document.visibilityState === "visible" && !REC.open) recFetch(); }, 15000);
+    document.addEventListener("visibilitychange", () => { recClock(); if (document.visibilityState === "visible") recFetch(); });
+  }
+
+  // ---- the menu
+  const SWH = (id, label) => `<button type="button" class="sw" role="switch" id="${id}" aria-label="${esc(label)}" aria-checked="false"><i></i><span>Off</span></button>`;
+  function recBuild() {
+    const m = h("div", "recmenu"); m.id = "recMenu"; m.setAttribute("role", "dialog"); m.setAttribute("aria-label", "Recorder");
+    m.innerHTML = `
+      <div class="rm-now" id="rmNow" role="status" aria-live="polite"></div>
+      <div class="rm-sec rm-master">
+        <div class="rm-row"><div class="rm-txt"><div class="rm-lbl">Recording</div><div class="rm-why">The master switch. Off records nothing, whatever the games below say.</div></div>${SWH("rmAll", "Recording")}</div>
+      </div>
+      <div class="rm-sec rm-games" id="rmGames">
+        <div class="rm-cap"><span class="lbl-caps">Games</span><span class="rm-offnote" id="rmOffNote">Recording is off: these are kept for when you turn it on</span></div>
+        <div class="rm-game" id="rmLeague">
+          <div class="rm-row"><span class="rm-gi">${gg("league", "#C2B6EC", 18)}</span><div class="rm-txt"><div class="rm-lbl">League of Legends</div><div class="rm-why">Records the game modes ticked here. Replays and spectated games never.</div></div>${SWH("rmLg", "Record League")}</div>
+          <div class="qlist rm-q" id="rmQ" role="group" aria-label="League game modes to record"></div>
+        </div>
+        <div class="rm-game" id="rmFortnite">
+          <div class="rm-row"><span class="rm-gi">${gg("fortnite", "#C2B6EC", 18)}</span><div class="rm-txt"><div class="rm-lbl">Fortnite</div><div class="rm-why">Records each match from the drop to the end, with your kills and deaths marked.</div></div>${SWH("rmFn", "Record Fortnite")}</div>
+          <div class="rm-warn" id="rmFnWarn" hidden>Fortnite wasn't found on this PC (there is no Fortnite log folder yet). The switch still works: matches are recorded once Fortnite is installed and played here.</div>
+        </div>
+      </div>
+      <div class="rm-foot"><span>Changes apply within a second. Switching a game off while it is recording stops and saves that recording.</span><span class="rm-saved" id="rmSaved" role="status" aria-live="polite"></span></div>`;
+    const q = $("#rmQ", m);
+    QUEUES.forEach(([k, name, ids]) => {
+      const b = h("button", "qb", `<i class="box"></i><span><b>${esc(name)}</b>${k === "other" ? `<small>Practice, customs, events</small>` : ""}</span>`);
+      b.type = "button"; b.dataset.q = k; b.setAttribute("role", "checkbox"); b.title = ids;
+      b.onclick = () => recWrite("recording.recordQueues." + k, !savedOr("recording.recordQueues." + k, true));
+      q.appendChild(b);
+    });
+    $("#rmAll", m).onclick = () => recWrite("recording.enabled", !savedOr("recording.enabled", true));
+    $("#rmLg", m).onclick = () => recWrite("recording.games.league", !savedOr("recording.games.league", true));
+    $("#rmFn", m).onclick = () => recWrite("recording.games.fortnite", !savedOr("recording.games.fortnite", true));
+    return m;
+  }
+  function recPlace() {
+    const m = $("#recMenu"), b = $("#tbRec"); if (!m || !b) return;
+    const r = b.getBoundingClientRect();
+    m.style.right = Math.max(8, Math.round(innerWidth - r.right)) + "px"; m.style.top = Math.round(r.bottom + 6) + "px";
+    m.style.maxHeight = (innerHeight - r.bottom - 16) + "px";
+  }
+  // the status block: what the recorder is doing right now, in one line plus one line of what that means
+  function recNowPaint() {
+    const el = $("#rmNow"); if (!el) return;
+    const st = recState(), s = REC.st || {}, game = GAME_NAME[s.game] || "", on = gamesOn().map(k => GAME_NAME[k]);
+    let title, sub, cls = st;
+    if (st === "recording") { title = `Recording ${game || "a game"} <span class="mono rel" data-el>${clockTxt(recSince())}</span>`; sub = `Press ${esc(MK())} in game to mark a moment. It stops by itself when the ${s.game === "fortnite" ? "match" : "game"} ends.`; }
+    else if (st === "finishing") { title = `Saving the last ${game ? game + " " : ""}${s.game === "fortnite" ? "match" : "game"}`; sub = `Finishing the video${s.game === "league" ? " and loading the match stats" : s.game === "fortnite" ? " and reading the replay for your kills" : ""}. It shows up in the library when it's done.`; }
+    else if (st === "idle" && on.length) { title = "Waiting for a game"; sub = `Starts by itself when a ${on.join(" or ")} ${on.length > 1 || on[0] === "Fortnite" ? "match" : "game"} loads.`; }
+    else if (st === "idle") { cls = "off"; title = "Both games are off"; sub = "Recording is on, but League and Fortnite are both switched off below, so nothing is recorded."; }
+    else if (st === "off") { title = "Recording is off"; sub = "Nothing is recorded until you switch Recording back on."; }
+    else if (st === "down") { title = "Recorder not running"; sub = "The rift-recorder tray app isn't running, so nothing is recorded right now. The switches still save; they apply when it starts."; }
+    else { cls = "unknown"; title = "Recorder status unknown"; sub = REC.err === "old" ? "This review window is older than the recorder menu, so it can't read what the recorder is doing. The switches still save." : "Couldn't read what the recorder is doing. The switches still save."; }
+    const html = `<div class="rm-state st-${cls}"><i class="rdot"></i><span class="rm-title">${title}</span></div><div class="rm-sub">${sub}</div>`;
+    // the clock span is rewritten by recClock; rebuild only when anything else changed
+    const key = html.replace(/<span class="mono rel" data-el>[^<]*<\/span>/, "");
+    if (el._k !== key) { el._k = key; el.innerHTML = html; }
+  }
+  // switches and boxes change in place (the knob glides, focus stays), never rebuilt
+  function recSync() {
+    const m = $("#recMenu"); if (!m) return;
+    const ok = !!SET.saved, en = !!savedOr("recording.enabled", true), lg = !!savedOr("recording.games.league", true), fn = !!savedOr("recording.games.fortnite", true);
+    const sw = (id, on, dis) => { const b = $("#" + id, m); b.classList.toggle("on", on); b.setAttribute("aria-checked", on); $("span", b).textContent = on ? "On" : "Off"; b.disabled = dis; };
+    sw("rmAll", en, !ok); sw("rmLg", lg, !ok || !en); sw("rmFn", fn, !ok || !en);
+    $("#rmGames", m).classList.toggle("dis", !en);
+    $("#rmLeague", m).classList.toggle("dis", en && !lg); $("#rmFortnite", m).classList.toggle("dis", en && !fn);
+    $("#rmOffNote", m).hidden = en;
+    m.querySelectorAll(".qb").forEach(b => { const on = !!savedOr("recording.recordQueues." + b.dataset.q, true);
+      b.classList.toggle("on", on); b.setAttribute("aria-checked", on); b.disabled = !ok || !en || !lg;
+      const box = $(".box", b), want = on ? ic("check", "#fff", 11) : ""; if (box.innerHTML !== want) box.innerHTML = want; });
+    $("#rmFnWarn", m).hidden = !(REC.st && REC.st.running !== false && REC.st.fortniteFound === false);
+    recSaved();
+  }
+  function recSaved() {
+    const el = $("#rmSaved"); if (!el) return;
+    const st = !SET.saved ? (SET.loadErr ? "loaderr" : "loading") : REC.writing ? "saving" : REC.saveSt;
+    const html = st === "loading" ? "Reading the settings…" : st === "loaderr" ? `Couldn't read the settings <button class="lnk" id="rmRetry" type="button">Try again</button>`
+      : st === "saving" ? "Saving…" : st === "saved" ? `${ic("check", "#7fd1a0", 14)}Saved` : st === "failed" ? "Not saved: " + esc(REC.saveMsg) : "";
+    if (el._h !== html) { el._h = html; el.innerHTML = html; el.className = "rm-saved " + (st === "saved" ? "ok" : st === "failed" || st === "loaderr" ? "bad" : ""); }
+    const r = $("#rmRetry"); if (r) r.onclick = () => recLoadSettings();
+  }
+  async function recLoadSettings() {
+    if (SET.timer || SET.saving) { recSync(); return; }      // Settings has edits on their way to the disk: keep them
+    if (!SET.saved) recSaved();
+    await settingsLoad(true);
+    recSync(); recNowPaint(); titlebar();
+  }
+  // leaf keys whose values differ between two settings objects ("recording.games.league", ...)
+  function diffKeys(a, b, pre, out) {
+    out = out || []; pre = pre || "";
+    const ks = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+    ks.forEach(k => { const x = a ? a[k] : undefined, y = b ? b[k] : undefined, p = pre + k;
+      if (x && y && typeof x === "object" && typeof y === "object" && !Array.isArray(x) && !Array.isArray(y)) diffKeys(x, y, p + ".", out);
+      else if (!same(x, y)) out.push(p); });
+    return out;
+  }
+  // one key at a time, in order: GET the file, change the key, PUT it back. The switch moves at once (optimistic);
+  // a failed write puts the file's real state back.
+  let recQ = Promise.resolve();
+  function recWrite(key, v) {
+    if (!SET.saved) return;
+    setp(SET.saved, key, v); if (SET.work) setp(SET.work, key, v);
+    REC.writing++; REC.lastWrite = Date.now(); recSync(); recNowPaint(); titlebar();
+    recQ = recQ.then(async () => {
+      if (!REAL) return;
+      settingsFlush(); while (SET.saving) await new Promise(r => setTimeout(r, 40));
+      const fresh = await API.get("settings");
+      const body = fill(clone((fresh && fresh.settings) || {}), SET.defaults); setp(body, key, v);
+      const r = await API.call("PUT", "settings", body);
+      const pend = SET.work ? diffKeys(SET.saved, SET.work).filter(k => k !== key) : [];   // Settings edits not yet saved
+      SET.saved = fill(clone((r && r.settings) || body), SET.defaults);
+      const w = clone(SET.saved); pend.forEach(k => setp(w, k, clone(getp(SET.work, k)))); SET.work = w;
+      if (r && Array.isArray(r.recorderReads)) SET.reads = r.recorderReads;
+    }).then(() => { REC.saveSt = "saved"; }, async e => {
+      REC.saveSt = "failed"; REC.saveMsg = friendly(e.message); toast("Recorder switch not saved: " + REC.saveMsg, true);
+      SET.timer = 0; await settingsLoad(true);
+    }).then(() => {
+      REC.writing--; REC.lastWrite = Date.now();
+      if (!REAL) applyRec(demoRec()); else if (REC.open) recFetch();
+      recSync(); recNowPaint(); titlebar();
+      if (S.view === "settings" && !REC.writing) settingsPaint();
+    });
+  }
+  function recFocusables() { const m = $("#recMenu"); return m ? [...m.querySelectorAll("button:not(:disabled), [tabindex]:not([tabindex='-1'])")].filter(x => x.offsetParent !== null) : []; }
+  function recOpen(focusFirst) {
+    if (REC.open) return;
+    REC.open = true; REC.back = document.activeElement;
+    const m = recBuild(); document.body.appendChild(m); recPlace();
+    recNowPaint(); recSync(); recButton();
+    recLoadSettings();
+    recFetch();
+    REC.poll = setInterval(() => { if (document.visibilityState === "visible") recFetch(); }, 1500);   // only while open
+    if (focusFirst) requestAnimationFrame(() => { const f = $("#rmAll"); if (f) f.focus(); });
+  }
+  function recClose(refocus) {
+    if (!REC.open) return;
+    REC.open = false; clearInterval(REC.poll); REC.poll = 0; REC.saveSt = "";
+    const m = $("#recMenu"); if (m) m.remove();
+    recButton();
+    if (refocus) $("#tbRec").focus();
+  }
+  function recInit() {
+    const b = $("#tbRec");
+    b.onclick = () => REC.open ? recClose(false) : recOpen(viaKey);
+    b.addEventListener("keydown", ev => { if (ev.key === "ArrowDown" && !REC.open) { ev.preventDefault(); ev.stopPropagation(); recOpen(true); } });
+    // a press anywhere outside closes it (the button toggles itself)
+    document.addEventListener("pointerdown", ev => { if (REC.open && !ev.target.closest("#recMenu, #tbRec")) recClose(false); }, true);
+    // Esc closes it before anything else sees the key (Settings and the review use Esc too); Tab stays inside while open
+    addEventListener("keydown", ev => {
+      if (!REC.open) return;
+      if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); recClose(true); return; }
+      if (ev.key === "Tab") {
+        const f = recFocusables(); if (!f.length) return;
+        const i = f.indexOf(document.activeElement);
+        if (i < 0) { ev.preventDefault(); f[0].focus(); }
+        else if (ev.shiftKey && i === 0) { ev.preventDefault(); f[f.length - 1].focus(); }
+        else if (!ev.shiftKey && i === f.length - 1) { ev.preventDefault(); f[0].focus(); }
+        return;
+      }
+      // keys typed while the menu has focus are for the menu, not the player or the library
+      // (no preventDefault: Space / Enter still press the focused switch; in the review Space would otherwise play / pause)
+      if (document.activeElement && document.activeElement.closest && document.activeElement.closest("#recMenu")) ev.stopImmediatePropagation();
+    }, true);
+    addEventListener("resize", recPlace);
+  }
+
+  /* ================= UPDATES (2026-12-08, contract "Auto-update") ================= */
+  // Jason: "make it look like ... the Discord one ... a little update button ... just make it auto update". The recorder
+  // checks GitHub releases, downloads, and installs by itself while idle; this window only shows a small green arrow in the
+  // title bar when there is something for him to do: an update that waits for a click (updates.auto off), or this window
+  // being older than the installed version (restart it). One "Updated to vX" toast after an update, with What's new.
+  const UPD = { st: null, busy: "", timer: 0, poll: 0, err: "" };
+  const semv = v => String(v || "").replace(/^v/i, "").split(/[.+-]/).slice(0, 3).map(n => parseInt(n, 10) || 0);
+  const vcmp = (a, b) => { const x = semv(a), y = semv(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+  const updAuto = () => (typeof SET !== "undefined" && SET.saved ? getp(SET.saved, "updates.auto") : true) !== false;
+  function updAction() {
+    const u = UPD.st; if (!u) return null;
+    // "waiting" = he clicked Update while a game/recording runs; the recorder applies it when idle (kept 6 h)
+    if (u.state === "waiting" && u.latest) return { kind: "apply", label: `Updating after the game…`,
+      title: `rift-recorder v${u.latest} installs as soon as nothing is recording and no game is running.` };
+    if (u.state === "ready" && u.latest && !updAuto()) return { kind: "apply", label: UPD.busy === "apply" ? "Updating…" : `Update to v${u.latest}`,
+      title: `rift-recorder v${u.latest} is downloaded. Click to install it now (the recorder restarts; if a game is running it waits until the game ends).` };
+    if (u.reviewVersion && u.current && vcmp(u.current, u.reviewVersion) > 0) return { kind: "restart", label: UPD.busy === "restart" ? "Restarting…" : "Restart to update",
+      title: `rift-recorder was updated to v${u.current}; this window still runs v${u.reviewVersion}. Click to reopen it on the new version, on the same view.` };
+    return null;
+  }
+  function updButton() {
+    const b = $("#tbUpd"); if (!b) return;
+    const a = updAction();
+    b.hidden = !a; if (!a) return;
+    const html = `<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2v8.2M4.4 6.8 8 10.4l3.6-3.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M2.6 11.6v2h10.8v-2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span>${esc(a.label)}</span>`;
+    if (b._h !== html) { b._h = html; b.innerHTML = html; }
+    b.title = a.title; b.disabled = !!UPD.busy; b.dataset.kind = a.kind;
+  }
+  function demoUpd() {
+    const k = ST.upd || "none", base = { v: 1, current: "0.2.0", latest: null, state: "none", notes: "", lastCheck: Date.now() - 3 * 3600e3, error: null, appliedFrom: null, appliedAt: null, reviewVersion: "0.2.0" };
+    if (k === "ready-manual") return { ...base, latest: "0.3.0", state: "ready", notes: DEMO_NOTES };
+    if (k === "restart") return { ...base, current: "0.3.0", state: "applied", notes: DEMO_NOTES, appliedFrom: "0.2.0", appliedAt: 1796790000000 };
+    if (k === "applied") return { ...base, current: "0.3.0", reviewVersion: "0.3.0", state: "applied", notes: DEMO_NOTES, appliedFrom: "0.2.0", appliedAt: 1796790000000 + (ST.updSeq || 0) };
+    return base;
+  }
+  const DEMO_NOTES = "## Recorder on/off\nA **Recorder** menu in the title bar: switch recording off, or just League or just Fortnite. Changes apply within a second.\n\n## Fortnite\n- Records each match from the drop to the end, with four audio tracks\n- Your elims, knocks and deaths are marked on the timeline (`D` jumps to the next death)\n- Its own folder and its own space limit\n\n## Also\n- Updates install by themselves while you're not playing\n- A bug and suggestion box (the bug icon in the title bar)";
+  async function updFetch() {
+    if (!REAL) UPD.st = demoUpd();
+    else { try { UPD.st = await API.get("update"); UPD.err = ""; } catch (e) { UPD.st = null; UPD.err = e.status === 404 ? "old" : e.message; } }
+    updButton(); updToastOnce();
+    if (S.view === "settings" && SET.sec === "updates" && !SET.timer && !SET.saving && !$("#svPane :focus")) settingsPaint();
+  }
+  function updWatch() {
+    updFetch();
+    if (!REAL || UPD.timer) return;
+    UPD.timer = setInterval(() => { if (document.visibilityState === "visible") updFetch(); }, 10 * 60e3);   // cheap: one local file read
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") updFetch(); });
+  }
+  // after an update: once, "Updated to vX" with What's new (remembered per update by appliedAt)
+  function updToastOnce() {
+    const u = UPD.st; if (!u || u.state !== "applied" || !u.appliedAt || !u.current) return;
+    if (vcmp(u.current, u.reviewVersion || u.current) > 0) return;          // this window is still the old one: the arrow says so first
+    let seen = null; try { seen = localStorage.getItem("rr.updSeen"); } catch (e) { /* storage off */ }
+    if (seen === String(u.appliedAt)) return;
+    try { localStorage.setItem("rr.updSeen", String(u.appliedAt)); } catch (e) { /* storage off */ }
+    toast(`Updated to v${u.current}`, false, u.notes ? { label: "What's new", fn: whatsNew } : null, 10000);
+  }
+  async function updClick() {
+    const a = updAction(); if (!a || UPD.busy) return;
+    if (a.kind === "restart") {
+      UPD.busy = "restart"; updButton(); savePos(); settingsFlush();
+      if (!REAL) { setTimeout(() => { UPD.busy = ""; ST.upd = "applied"; updFetch(); }, 900); return; }
+      try { await API.call("POST", "update/relaunch"); } catch (e) { UPD.busy = ""; updButton(); toast("Couldn't restart this window: " + netMsg(e) + ". Close it and open it again from the tray.", true); }
+      return;
+    }
+    UPD.busy = "apply"; updButton();
+    if (!REAL) { setTimeout(() => { UPD.busy = ""; ST.upd = "restart"; updFetch(); }, 900); return; }
+    try { await API.call("POST", "update/apply"); }
+    catch (e) { UPD.busy = ""; updButton(); toast("Couldn't start the update: " + netMsg(e), true); return; }
+    toast(recState() === "recording" || recState() === "finishing" ? `v${UPD.st.latest} installs when this game is saved.` : `Installing v${UPD.st.latest}: the recorder restarts in a few seconds.`);
+    // follow it for up to 2 minutes: when the recorder is on the new version, the arrow turns into Restart to update
+    const until = Date.now() + 120e3; clearInterval(UPD.poll);
+    UPD.poll = setInterval(async () => {
+      await updFetch();
+      const u = UPD.st;
+      if (!u || u.state !== "ready" || Date.now() > until) { clearInterval(UPD.poll); UPD.poll = 0; UPD.busy = ""; updButton(); if (u && u.state === "error") toast("Update failed: " + (u.error || "unknown error"), true); }
+    }, 2000);
+  }
+  // release notes are markdown from GitHub: everything is escaped first, then a few safe forms (headings, lists, bold,
+  // code; links show their text only, so nothing in the notes can navigate this window)
+  function mdSafe(md) {
+    const inline = s => esc(s).replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+    const out = []; let list = false, para = [];
+    const flush = () => { if (para.length) { out.push(`<p>${inline(para.join(" "))}</p>`); para = []; } if (list) { out.push("</ul>"); list = false; } };
+    String(md || "").replace(/\r/g, "").split("\n").forEach(line => {
+      const hd = line.match(/^(#{1,4})\s+(.*)$/), li = line.match(/^\s*[-*+]\s+(.*)$/);
+      if (hd) { flush(); out.push(`<h${Math.min(5, hd[1].length + 2)}>${inline(hd[2])}</h${Math.min(5, hd[1].length + 2)}>`); }
+      else if (li) { if (para.length) { out.push(`<p>${inline(para.join(" "))}</p>`); para = []; } if (!list) { out.push("<ul>"); list = true; } out.push(`<li>${inline(li[1])}</li>`); }
+      else if (!line.trim()) flush();
+      else { if (list) { out.push("</ul>"); list = false; } para.push(line.trim()); }
+    });
+    flush();
+    return out.join("");
+  }
+  function whatsNew() {
+    const u = UPD.st || {}; const old = $(".gmodal.wn"); if (old) old.remove();
+    const m = h("div", "gmodal wn", `<div class="gbox wnbox" role="dialog" aria-label="What's new"><h3>What's new in v${esc(u.latest && u.state === "ready" ? u.latest : u.current)}</h3>
+      <div class="wn-body">${mdSafe(u.notes) || "<p>No release notes.</p>"}</div><div class="gbtns"><button class="btn pri" type="button" id="wnClose">Close</button></div></div>`);
+    const close = () => { m.remove(); removeEventListener("keydown", esck, true); };
+    const esck = ev => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); close(); } };
+    addEventListener("keydown", esck, true);
+    m.addEventListener("pointerdown", ev => { if (ev.target === m) close(); });
+    document.body.appendChild(m); $("#wnClose").onclick = close; $("#wnClose").focus();
+  }
+  // Settings > Updates: the version line
+  function updInfoHTML() {
+    const u = UPD.st;
+    if (!u) return `<div class="upd-info">${UPD.err === "old" ? "This window can't read the update state (it is older than the auto-updater)." : "No update information yet: the recorder writes it when it first checks."}</div>`;
+    const ago = u.lastCheck ? Math.round((Date.now() - u.lastCheck) / 60e3) : null, agoTxt = ago == null ? "never" : ago < 2 ? "just now" : ago < 120 ? ago + " min ago" : Math.round(ago / 60) + " h ago";
+    const stTxt = { none: "up to date", checking: "checking…", downloading: `downloading v${esc(u.latest || "")}…`, ready: `v${esc(u.latest || "")} downloaded, ${updAuto() ? "installs when nothing is running" : "waiting for your click (green arrow)"}`, applied: "up to date", error: "last check failed: " + esc(u.error || "unknown") }[u.state] || esc(u.state);
+    return `<div class="upd-info"><div><span class="mono">v${esc(u.current || "?")}</span> installed${u.reviewVersion && u.reviewVersion !== u.current ? ` · this window <span class="mono">v${esc(u.reviewVersion)}</span>` : ""} · <span class="${u.state === "error" ? "bad" : ""}">${stTxt}</span></div>
+      <div class="why">Checked ${agoTxt}.${u.notes ? ` <button class="lnk" type="button" id="updNotes">What's new</button>` : ""}</div></div>`;
+  }
+
+  /* ================= FEEDBACK BOX (2026-12-08, contract "Feedback box") ================= */
+  // Jason: "a bug report and suggestion box in the app ... one little menu that just has like a little bug icon in like the
+  // corner somewhere". A panel from the bug icon in the title bar: Bug / Suggestion, the text, an optional name, diagnostics
+  // (built by the exe; "See what's sent" shows exactly that), Send. The draft survives closing and restarts.
+  const FB = { open: false, kind: "bug", text: "", name: "", diag: true, diagSet: false, peek: false, state: "", err: "", diagText: null, diagBytes: 0, back: null };
+  (() => { try { const d = JSON.parse(localStorage.getItem("rr.fbDraft") || "null"); if (d) Object.assign(FB, { kind: d.kind === "suggestion" ? "suggestion" : "bug", text: String(d.text || ""), name: String(d.name || ""), diag: d.diag !== false, diagSet: !!d.diagSet }); } catch (e) { /* none */ } })();
+  const fbSave = () => { try { if (FB.text || FB.name) localStorage.setItem("rr.fbDraft", JSON.stringify({ kind: FB.kind, text: FB.text, name: FB.name, diag: FB.diag, diagSet: FB.diagSet })); else localStorage.removeItem("rr.fbDraft"); } catch (e) { /* storage off */ } };
+  const DEMO_DIAG = "rift-recorder diagnostics\nrecorder 0.2.0 · review 0.2.0 · Windows 11 build 26100 · NVIDIA GeForce RTX 4070\n\nsettings.json\n{\"recording\": {\"enabled\": true, \"games\": {\"league\": true, \"fortnite\": true}, \"home\": \"%USERPROFILE%\\\\Videos\\\\Rift Recorder\"}, \"integrations\": {\"alertCommand\": \"\"}}\n\nupdate.json: none, v0.2.0, checked 3 h ago\n\nrecorder.log (last 300 lines)\n21:58:02 league: game window found, queue 420\n21:58:03 recording started: %USERPROFILE%\\Videos\\Rift Recorder\\.recording\\2026-12-08 21-58 Nidalee.mp4\n22:26:40 game ended, postgame…\n22:27:19 saved Nidalee (NA1_5691000001), 2.3 GB\n\nreview.log (last 100 lines)\n22:30:11 opened, library 13 games";
+  function fbBuild() {
+    const m = h("div", "recmenu fbmenu"); m.id = "fbMenu"; m.setAttribute("role", "dialog"); m.setAttribute("aria-label", "Report a bug or suggest something");
+    document.body.appendChild(m); fbPaint(); return m;
+  }
+  function fbPaint() {
+    const m = $("#fbMenu"); if (!m) return;
+    // a redraw keeps the focused field and its caret (the diagnostics arrive while he is typing)
+    const a = document.activeElement, fid = a && m.contains(a) ? a.id : "", sel = fid && "selectionStart" in a ? [a.selectionStart, a.selectionEnd] : null;
+    fbDraw(m);
+    if (fid) { const n = $("#" + fid); if (n) { n.focus({ preventScroll: true }); if (sel && n.setSelectionRange) try { n.setSelectionRange(sel[0], sel[1]); } catch (e) { /* not a text field */ } } }
+  }
+  function fbDraw(m) {
+    if (FB.state === "sent") {
+      m.innerHTML = `<div class="fb-done"><div class="fb-ok">${ic("check", "#7fd1a0", 22)}</div><div class="rm-title">Thanks! Jason gets this directly.</div>
+        <div class="rm-sub" style="padding-left:0">${FB.kind === "bug" ? "If he needs more, he'll ask in Discord." : "Every suggestion gets read."}</div>
+        <div class="fb-btns"><button class="btn ghost sm" type="button" id="fbAgain">Send another</button><button class="btn pri sm" type="button" id="fbDone">Close</button></div></div>`;
+      $("#fbAgain").onclick = () => { FB.state = ""; fbPaint(); const t = $("#fbText"); if (t) t.focus(); };
+      $("#fbDone").onclick = () => fbClose(true);
+      return;
+    }
+    const sending = FB.state === "sending", bug = FB.kind === "bug";
+    m.innerHTML = `<div class="fb-head"><div class="rm-title">${bug ? "Report a bug" : "Suggest something"}</div><div class="rm-why">It goes straight to Jason, the developer.</div></div>
+      <div class="fb-body">
+        <div class="seg fb-kind" role="radiogroup" aria-label="Kind"><button type="button" class="segb${bug ? " on" : ""}" role="radio" aria-checked="${bug}" data-k="bug">${ic("bug", bug ? "#fff" : "#A8A1B8", 13)}Bug</button><button type="button" class="segb${bug ? "" : " on"}" role="radio" aria-checked="${!bug}" data-k="suggestion">${ic("idea", bug ? "#A8A1B8" : "#fff", 13)}Suggestion</button></div>
+        <textarea class="inp fb-text" id="fbText" maxlength="4000" aria-label="${bug ? "What happened" : "Your suggestion"}" placeholder="${bug ? "What happened, and what did you expect? The steps to make it happen again help most." : "What would make rift-recorder better for you?"}"${sending ? " disabled" : ""}>${esc(FB.text)}</textarea>
+        <div class="fb-count" id="fbCount"></div>
+        <input class="inp fb-name" id="fbName" maxlength="80" placeholder="Your name or Discord (optional)" aria-label="Your name or Discord (optional)" value="${esc(FB.name)}"${sending ? " disabled" : ""}>
+        <div class="fb-diag"><button type="button" class="qb fb-check${FB.diag ? " on" : ""}" id="fbDiag" role="checkbox" aria-checked="${FB.diag}"><i class="box">${FB.diag ? ic("check", "#fff", 11) : ""}</i><span><b>Attach diagnostics</b><small>Versions, settings and the last log lines: your user name is removed.</small></span></button>
+          <button type="button" class="lnk fb-peek" id="fbPeek" aria-expanded="${FB.peek}">${FB.peek ? "Hide what's sent" : "See what's sent"}</button></div>
+        ${FB.peek ? `<div class="fb-pre-wrap"><pre class="fb-pre" id="fbPre" tabindex="0">${FB.diagText == null ? "Loading…" : esc(FB.diagText)}</pre><div class="fb-bytes">${FB.diagText == null ? "" : FB.diag ? `${(FB.diagBytes / 1024).toFixed(1)} KB, attached as a text file` : "Not attached (the box above is off)"}</div></div>` : ""}
+        ${FB.state === "failed" ? `<div class="fb-err" role="alert"><b>Not sent:</b> ${esc(FB.err)}<div class="fb-btns"><button class="btn ghost sm" type="button" id="fbCopy">Copy to clipboard</button></div></div>` : ""}
+      </div>
+      <div class="rm-foot fb-foot"><span>${sending ? "Sending…" : `<kbd>Ctrl</kbd> <kbd>Enter</kbd> sends · <kbd>Esc</kbd> closes, the text is kept`}</span>
+        <button class="btn pri" type="button" id="fbSend"${sending || !FB.text.trim() ? " disabled" : ""}>${sending ? "Sending…" : FB.state === "failed" ? "Retry" : "Send"}</button></div>`;
+    m.querySelectorAll(".fb-kind .segb").forEach(b => b.onclick = () => { FB.kind = b.dataset.k; if (!FB.diagSet) FB.diag = FB.kind === "bug"; fbSave(); fbPaint(); const t = $("#fbText"); if (t) t.focus(); });
+    const t = $("#fbText"), cnt = () => { const n = t.value.length; $("#fbCount").textContent = n > 3500 ? `${n} / 4000` : ""; };
+    t.oninput = () => { FB.text = t.value; fbSave(); cnt(); const s = $("#fbSend"); if (s) s.disabled = !FB.text.trim() || FB.state === "sending"; };
+    t.onkeydown = ev => { if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); fbSend(); } };
+    cnt();
+    $("#fbName").oninput = ev => { FB.name = ev.target.value; fbSave(); };
+    $("#fbDiag").onclick = () => { FB.diag = !FB.diag; FB.diagSet = true; fbSave(); fbPaint(); $("#fbDiag").focus(); };
+    $("#fbPeek").onclick = () => { FB.peek = !FB.peek; fbPaint(); $("#fbPeek").focus(); if (FB.peek) fbDiagLoad(); };
+    $("#fbSend").onclick = fbSend;
+    const c = $("#fbCopy"); if (c) c.onclick = fbCopy;
+  }
+  async function fbDiagLoad() {
+    if (FB.diagText != null) return;
+    if (!REAL) { FB.diagText = DEMO_DIAG; FB.diagBytes = DEMO_DIAG.length; fbPaint(); return; }
+    try { const r = await API.get("feedback/diagnostics"); FB.diagText = String((r && r.text) || ""); FB.diagBytes = +(r && r.bytes) || FB.diagText.length; }
+    catch (e) { FB.diagText = "Couldn't build the diagnostics: " + e.message; FB.diagBytes = 0; }
+    if (FB.open && FB.state !== "sent") { const pre = $("#fbPre"); if (pre) fbPaint(); }
+  }
+  async function fbSend() {
+    if (FB.state === "sending" || !FB.text.trim()) return;
+    FB.state = "sending"; FB.err = ""; fbPaint();
+    const body = { kind: FB.kind, text: FB.text.slice(0, 4000), diagnostics: !!FB.diag };
+    if (FB.name.trim()) body.name = FB.name.trim().slice(0, 80);
+    let err = "";
+    if (!REAL) { await new Promise(r => setTimeout(r, 500)); if (ST.fb === "failed") err = "the feedback server didn't answer in 15 s. Check your internet connection."; }
+    else {
+      try { const r = await API.call("POST", "feedback", body); if (!r || r.ok !== true) err = (r && r.error) || "unknown error"; }
+      catch (e) { err = e.status === 429 ? (e.message && !/^HTTP/.test(e.message) ? e.message : "too many reports from this PC in the last hour. Try again later.") : netMsg(e); }
+    }
+    if (err) { FB.state = "failed"; FB.err = err; }
+    else { FB.state = "sent"; FB.text = ""; FB.diagSet = false; FB.diag = FB.kind === "bug"; fbSave(); }
+    if (FB.open) { fbPaint(); const f = $(FB.state === "sent" ? "#fbDone" : "#fbSend"); if (f) f.focus(); }
+    else if (FB.state === "sent") toast("Feedback sent. Thanks!"); else toast("Feedback not sent: " + err + " Your text is kept.", true);
+  }
+  async function fbCopy() {
+    const txt = `[${FB.kind}] ${FB.name ? "from " + FB.name + "\n" : ""}${FB.text}${FB.diag && FB.diagText ? "\n\n---- diagnostics ----\n" + FB.diagText : ""}`;
+    try { await navigator.clipboard.writeText(txt); toast("Copied: paste it to Jason in Discord."); }
+    catch (e) { const ta = h("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); toast("Copied: paste it to Jason in Discord."); } catch (e2) { toast("Couldn't copy: select the text and press Ctrl+C.", true); } ta.remove(); }
+  }
+  function fbPlace() {
+    const m = $("#fbMenu"), b = $("#tbFb"); if (!m || !b) return;
+    const r = b.getBoundingClientRect();
+    m.style.right = Math.max(8, Math.round(innerWidth - r.right - 60)) + "px"; m.style.top = Math.round(r.bottom + 6) + "px";
+    m.style.maxHeight = (innerHeight - r.bottom - 16) + "px";
+  }
+  function fbOpen() {
+    if (FB.open) return;
+    recClose(false);
+    FB.open = true; FB.back = document.activeElement; if (FB.state === "sent") FB.state = "";
+    fbBuild(); fbPlace(); $("#tbFb").classList.add("open"); $("#tbFb").setAttribute("aria-expanded", "true");
+    if (FB.diag || FB.peek) fbDiagLoad();
+    requestAnimationFrame(() => { const t = $("#fbText"); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } });
+  }
+  function fbClose(refocus) {
+    if (!FB.open) return;
+    FB.open = false; const m = $("#fbMenu"); if (m) m.remove();
+    $("#tbFb").classList.remove("open"); $("#tbFb").setAttribute("aria-expanded", "false");
+    if (FB.state === "sent") FB.state = "";
+    if (refocus) $("#tbFb").focus();
+  }
+  function fbInit() {
+    $("#tbFb").onclick = () => FB.open ? fbClose(false) : fbOpen();
+    $("#tbUpd").onclick = updClick;
+    document.addEventListener("pointerdown", ev => { if (FB.open && !ev.target.closest("#fbMenu, #tbFb") && !ev.target.closest(".toast")) fbClose(false); }, true);
+    addEventListener("keydown", ev => {
+      if (!FB.open) return;
+      if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); fbClose(true); return; }
+      const m = $("#fbMenu");
+      if (ev.key === "Tab" && m) {
+        const f = [...m.querySelectorAll("button:not(:disabled), textarea:not(:disabled), input:not(:disabled), [tabindex='0']")];
+        const i = f.indexOf(document.activeElement);
+        if (i < 0) { ev.preventDefault(); f[0].focus(); } else if (ev.shiftKey && i === 0) { ev.preventDefault(); f[f.length - 1].focus(); } else if (!ev.shiftKey && i === f.length - 1) { ev.preventDefault(); f[0].focus(); }
+        return;
+      }
+      if (document.activeElement && document.activeElement.closest && document.activeElement.closest("#fbMenu")) ev.stopImmediatePropagation();
+    }, true);
+    addEventListener("resize", fbPlace);
   }
 
   /* ================= VIEW SWITCH + KEYS ================= */
@@ -2108,19 +2791,38 @@
     if (params.get("gold")) S.goldView = params.get("gold");
     D.game.id = D.game.matchId;
     lib = ST.empty ? [] : D.library.map(g => ({ ...g, id: g.matchId, hasStats: true }));
+    // Fortnite demo rows (the same MOCK sidecars as devserver.py): one with kills from the replay, one with deaths only
+    const FNE = ST.fn ? demoFortnite() : [];
+    if (FNE.length) { lib = lib.concat(FNE.map(e => RiftModel.libRow(e, RiftModel.makeDD(null)))); lib.sort((a, b) => b.date.localeCompare(a.date)); }
     if (ST.keep) lib[ST.sel].kept = true;
-    S.selId = lib.length ? lib[ST.sel || 0].id : null;
-    S.recorder = D.state.recorder;
-    bindGame(D.game); S.openId = D.game.id;
-    S.t = params.get("t") ? +params.get("t") : fx ? 1351 + (D.game.offset || 0) : 1080;   // 17:59 game time (Rengar kills Amumu)
+    S.selId = lib.length ? (ST.game === "fortnite" ? lib.find(isFn) : lib[ST.sel || 0]).id : null;
+    await settingsLoad();
+    Object.entries(ST.set || {}).forEach(([k, v]) => { setp(SET.saved, k, v); setp(SET.work, k, v); });
+    recWatch();
+    if (ST.open === "fn") {
+      const e = FNE[0], g = RiftModel.fortniteGame({ library: e, notes: [{ id: "fn1", t: 198, text: "MOCK: dropped too late, the other squad had the chest" }, { id: "fn2", t: 905, text: "MOCK: should have built before peeking" }] });
+      // no Fortnite footage in the demo: a plain placeholder picture, so a League frame never stands in for it
+      g.video = { src: "", clipStartS: 0, posters: { 0: "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900"><rect width="1600" height="900" fill="#0b0a10"/><g transform="translate(740 330) scale(7.5)" opacity=".5">${GG.fortnite("#3A2D62")}</g><text x="800" y="560" fill="#5E5870" font-family="sans-serif" font-size="30" text-anchor="middle">demo: no Fortnite footage in the mock data</text></svg>`) } };
+      g.audioTracks = D.game.audioTracks.map(t => ({ id: t.id, name: t.name }));
+      D.game = g; S.openId = g.id; S.selId = g.id; bindGame(g);
+      S.t = params.get("t") ? +params.get("t") : 205;
+    } else { bindGame(D.game); S.openId = D.game.id; S.t = params.get("t") ? +params.get("t") : fx ? 1351 + (D.game.offset || 0) : 1080; }   // 17:59 game time (Rengar kills Amumu)
     setVideo();
     setView(S.view);
     if (ST.fs && S.view === "review") setFs(true, true);   // shots: the full-screen layout without the browser's full screen
+    if (ST.menu) recOpen(false);
+    updWatch();
+    if (ST.whatsnew) whatsNew();
+    if (ST.fbOpen) { Object.assign(FB, ST.fbOpen); fbOpen(); if (FB.peek) await fbDiagLoad(); if (ST.fb) await fbSend(); }
   }
-  async function pollStatus() {
-    try { const s = await API.get("status"); const was = S.recorder; S.recorder = s.recorder || "unknown"; S.version = s.version || "";
-      titlebar(); if (was !== S.recorder && S.view === "library" && !S.libLoading) libview(); }
-    catch (e) { S.recorder = "unknown"; titlebar(); }
+  function demoFortnite() {
+    const mk = (when, dur, marks, events) => ({ id: when + " Fortnite", matchId: null, path: "Fortnite/" + when + " Fortnite.mp4", folder: "Fortnite", kept: false, game: "fortnite",
+      sidecar: { match_id: "", champion: "Fortnite", recorded: when, duration_s: dur, loading_trimmed: false, queue: 0, game: "fortnite", original: when + " Fortnite.mp4",
+        marks: marks.map(t => ({ t, game_s: t })), events: events.map(([t, kind, weapon, credited]) => Object.assign({ t, kind }, weapon ? { weapon } : {}, credited != null ? { credited } : {})).sort((a, b) => a.t - b.t) } });
+    const a = mk("2026-11-26 22-40", 1412, [300.5], [[212.0, "knock", "Striker Pump Shotgun"], [213.4, "kill", "Striker Pump Shotgun", true], [655.8, "knock", "Hammer Assault Rifle", true],
+        [660.2, "kill", "Hammer Assault Rifle", false], [902.1, "knocked"], [1101.0, "kill", "Hammer Assault Rifle", true], [1150.6, "kill", null, false], [1388.2, "death"]]);
+    a.sidecar.fortnite = { elims: 3, placement: 4 };          // the game's own numbers (replay); the second match has no replay data
+    return [a, mk("2026-11-25 19-05", 645, [], [[212.4, "death"], [598.0, "death"]])];
   }
   async function loadNoteCounts() {
     const todo = lib.filter(g => g.notes == null), work = async () => {
@@ -2129,13 +2831,13 @@
     await Promise.all([work(), work(), work(), work()]);
     if (S.view === "library") libview(); else if (S.view === "review") rail();
   }
-  let statusTimer = null;
   async function initReal() {
     const m = location.hash.match(/^#review\/(.+)$/), want = m && decodeURIComponent(m[1]);   // read before any setView
     S.libLoading = true; S.libError = null; S.recorder = "unknown";
     setView(S.view === "review" && G ? "review" : "library");
-    pollStatus();
-    if (!statusTimer) statusTimer = setInterval(() => { if (document.visibilityState === "visible") pollStatus(); }, 15000);
+    recWatch();                                                  // the title-bar light: GET /api/recorder (recorder menu)
+    updWatch();                                                  // the green update arrow: GET /api/update
+    if (!S.version) API.get("status").then(st => { S.version = (st && st.version) || ""; }).catch(() => {});
     try {
       const [L, d] = await Promise.all([API.get("library"), RiftModel.dd(null), settingsLoad(true)]);
       DDL = d;
@@ -2161,6 +2863,8 @@
     else { const m = hsh.match(/^#review\/(.+)$/); if (m && lib.find(g => g.id === decodeURIComponent(m[1])) && !(S.view === "review" && S.openId === decodeURIComponent(m[1]))) openGame(decodeURIComponent(m[1])); }
   });
   titlebarInit();
+  recInit();
+  fbInit();
   videoInit();
   seekInit();
   syncMax();

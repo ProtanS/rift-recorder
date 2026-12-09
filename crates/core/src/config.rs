@@ -22,6 +22,10 @@ pub const UPLOAD_QUEUES: &[u32] = &[420];
 pub const UNRANKED_KEEP: usize = 3;
 
 pub const UNRANKED_DIR_NAME: &str = "Unranked";
+/// Fortnite recordings: <home>\Fortnite, never counted by the League caps.
+pub const FORTNITE_DIR: &str = "Fortnite";
+/// Oldest Fortnite originals are deleted past this (settings `recording.fortniteCapGB`).
+pub const FORTNITE_MAX_GB: u64 = 100;
 pub const KEPT_DIR_NAME: &str = "Kept";
 pub const UNKNOWN_CHAMPION: &str = "Unknown champion";
 /// Name used in the original file name when the champion is missing or empty.
@@ -80,6 +84,11 @@ impl Paths {
     /// ORIGINALS\Unranked
     pub fn unranked(&self) -> PathBuf {
         self.originals.join(UNRANKED_DIR_NAME)
+    }
+
+    /// ORIGINALS\Fortnite
+    pub fn fortnite(&self) -> PathBuf {
+        self.originals.join(FORTNITE_DIR)
     }
 
     /// ORIGINALS\Kept

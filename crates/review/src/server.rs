@@ -185,6 +185,32 @@ pub fn handle(app: &App, req: &Request) -> Response {
     let mut resp = match (s.as_slice(), m) {
         (["review", tail @ ..], _) if get => static_file(&tail.join("/")),
         (["api", "library"], _) if get => Response::json(200, &app.library_json()),
+        (["api", "feedback", "diagnostics"], _) if get => {
+            let t = crate::feedback::build(&app.diagnostic_sources());
+            Response::json(200, &json!({"bytes": t.len(), "text": t}))
+        }
+        (["api", "feedback"], "POST") => post_feedback(app, req),
+        (["api", "update"], _) if get => Response::json(200, &crate::update::update_json(&app.settings_dir(), env!("CARGO_PKG_VERSION"))),
+        (["api", "update", "apply"], "POST") => match crate::update::request_apply(&app.settings_dir()) {
+            Ok(()) => {
+                app.log("update: apply requested");
+                Response::json(200, &json!({"ok": true}))
+            }
+            Err(e) => Response::err(500, &format!("could not write the request: {e}")),
+        },
+        (["api", "update", "relaunch"], "POST") => {
+            let hash = req.json().and_then(|b| b.get("hash").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+            if (app.window)(&crate::update::relaunch_action(&hash)) {
+                app.log("update: relaunching the review window");
+                Response::json(200, &json!({"ok": true}))
+            } else {
+                Response::err(500, "the window could not restart itself")
+            }
+        }
+        (["api", "recorder"], _) if get => {
+            let status = app.settings_path().with_file_name(rift_core::status::FILE_NAME);
+            Response::json(200, &crate::recorder::recorder_json(&status, crate::recorder::now_ms(), &crate::recorder::pid_is_recorder))
+        }
         (["api", "status"], _) if get => Response::json(200, &json!({"recorder": "unknown", "version": env!("CARGO_PKG_VERSION")})),
         (["api", "settings"], _) if get => Response::json(200, &app.settings_json(&app.load_settings())),
         (["api", "settings"], "PUT") => put_settings(app, req),
@@ -239,7 +265,7 @@ pub fn handle(app: &App, req: &Request) -> Response {
                 }
             }
         }),
-        (["api", "tracks", id], _) if get => with_entry(app, id, |e| Response::json(200, &tracks::track_list(app.audio_track_count(e)))),
+        (["api", "tracks", id], _) if get => with_entry(app, id, |e| Response::json(200, &tracks::track_list_for(app.audio_track_count(e), &e.abs))),
         (["api", "window", "resize", dir], "POST") => {
             if matches!(*dir, "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw") && (app.window)(&format!("resize-{dir}")) {
                 Response::json(200, &json!({"ok": true}))
@@ -274,10 +300,29 @@ pub fn handle(app: &App, req: &Request) -> Response {
     resp
 }
 
+fn post_feedback(app: &App, req: &Request) -> Response {
+    let Some(b) = req.json() else { return Response::err(400, "body must be JSON {kind, text, name?, diagnostics}") };
+    let report = match crate::feedback::parse_report(&b) {
+        Ok(r) => r,
+        Err(e) => return Response::err(400, &e),
+    };
+    // the diagnostics are built here from this PC's files, never taken from the page
+    let diag = report.diagnostics.then(|| crate::feedback::build(&app.diagnostic_sources()));
+    let url = crate::feedback::relay_url();
+    app.log(&format!("feedback: sending a {} ({} chars, diagnostics {})", report.kind, report.text.chars().count(), diag.is_some()));
+    match crate::feedback::send(&url, &report, env!("CARGO_PKG_VERSION"), diag.as_deref()) {
+        Ok(()) => Response::json(200, &json!({"ok": true})),
+        Err(e) => {
+            app.log(&format!("feedback: not sent: {e}"));
+            Response::json(200, &json!({"ok": false, "error": e}))
+        }
+    }
+}
+
 fn put_settings(app: &App, req: &Request) -> Response {
     use rift_core::settings::{self, Settings};
     let Some(b) = req.json() else { return Response::err(400, "body must be the full settings JSON") };
-    let new: Settings = match serde_json::from_value(b) {
+    let mut new: Settings = match serde_json::from_value(b.clone()) {
         Ok(s) => s,
         Err(e) => return Response::json(400, &json!({"error": format!("bad settings: {e}"), "field": null})),
     };
@@ -294,6 +339,20 @@ fn put_settings(app: &App, req: &Request) -> Response {
     }
     let _g = app.settings_lock.lock().unwrap();
     let path = app.settings_path();
+    // The recording switches are also written by the tray menu. A page that saves something else must not put them back:
+    // a live key the body does not carry keeps the value on disk right now (a key the body does carry is a deliberate change).
+    if let Ok(disk) = settings::read(&path) {
+        let has = |p: &[&str]| p.iter().try_fold(&b, |v, k| v.get(*k)).is_some();
+        if !has(&["recording", "enabled"]) {
+            new.recording.enabled = disk.recording.enabled;
+        }
+        if !has(&["recording", "games", "league"]) {
+            new.recording.games.league = disk.recording.games.league;
+        }
+        if !has(&["recording", "games", "fortnite"]) {
+            new.recording.games.fortnite = disk.recording.games.fortnite;
+        }
+    }
     if let Err(e) = settings::save(&path, &new) {
         app.log(&format!("settings save failed: {e}"));
         return Response::err(500, &format!("could not save settings: {e}"));
@@ -436,6 +495,148 @@ mod tests {
         assert_eq!(h[1], ("range".to_string(), "bytes=0-9".to_string()));
         assert!(parse_head("garbage").is_none());
         assert!(parse_head("GET / SPDY/3\r\n").is_none());
+    }
+
+    #[test]
+    fn api_recorder_reads_the_status_file_next_to_settings_and_needs_the_token() {
+        let (app, root) = test_app("recorder", closed());
+        let t = &app.token;
+        assert_eq!(handle(&app, &req("GET", "/api/recorder", "")).status, 404);
+        // no status file yet
+        assert_eq!(j(&handle(&app, &req("GET", &format!("/{t}/api/recorder"), ""))), json!({"running": false}));
+        let f = app.settings_path().with_file_name("status.json");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let now = crate::recorder::now_ms();
+        std::fs::write(&f, format!(r#"{{"v":1,"pid":1,"updated":{now},"state":"recording","game":"fortnite","since":{now},"enabled":true,"games":{{"league":true,"fortnite":true}},"fortniteFound":true}}"#)).unwrap();
+        let v = j(&handle(&app, &req("GET", &format!("/{t}/api/recorder"), "")));
+        assert_eq!((v["running"].clone(), v["state"].clone(), v["game"].clone()), (true.into(), "recording".into(), "fortnite".into()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_endpoints_read_the_state_and_write_only_the_request_file() {
+        let (app, root) = test_app("update", closed());
+        let t = &app.token;
+        let v = j(&handle(&app, &req("GET", &format!("/{t}/api/update"), "")));
+        assert_eq!((v["state"].clone(), v["reviewVersion"].clone()), ("none".into(), env!("CARGO_PKG_VERSION").into()));
+        assert_eq!(handle(&app, &req("GET", "/api/update", "")).status, 404, "token needed");
+        assert!(!app.settings_dir().join("update-request").exists());
+        assert_eq!(handle(&app, &req("POST", &format!("/{t}/api/update/apply"), "")).status, 200);
+        assert!(app.settings_dir().join("update-request").exists());
+        // the test window callback accepts everything: the relaunch asks for the same view
+        assert_eq!(j(&handle(&app, &req("POST", &format!("/{t}/api/update/relaunch"), r##"{"hash":"#/game/x"}"##))), json!({"ok": true}));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn feedback_endpoints_diagnostics_validation_and_the_relay_answer() {
+        let (app, root) = test_app("feedback", closed());
+        let t = &app.token;
+        std::fs::create_dir_all(app.settings_dir()).unwrap();
+        std::fs::write(app.settings_dir().join("settings.json"), r#"{"integrations":{"alertCommand":"hook https://x/SECRET"}}"#).unwrap();
+        let d = j(&handle(&app, &req("GET", &format!("/{t}/api/feedback/diagnostics"), "")));
+        let text = d["text"].as_str().unwrap();
+        assert!(text.contains("== versions ==") && !text.contains("SECRET"));
+        assert_eq!(d["bytes"].as_u64().unwrap() as usize, text.len());
+        let post = |b: &str| handle(&app, &req("POST", &format!("/{t}/api/feedback"), b));
+        assert_eq!(post("nope").status, 400);
+        assert_eq!(post(r#"{"kind":"bug","text":""}"#).status, 400);
+        // one local relay (RIFT_FEEDBACK_URL), this is the only test that sets it
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::env::set_var("RIFT_FEEDBACK_URL", format!("http://127.0.0.1:{}/v1/report", l.local_addr().unwrap().port()));
+        let srv = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for status in [200u16, 429] {
+                let (mut s, _) = l.accept().unwrap();
+                let mut got = vec![0u8; 65536];
+                let mut n = 0;
+                loop {
+                    n += std::io::Read::read(&mut s, &mut got[n..]).unwrap();
+                    let txt = String::from_utf8_lossy(&got[..n]).into_owned();
+                    if let Some((h, b)) = txt.split_once("\r\n\r\n") {
+                        let want: usize = h.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                        if b.len() >= want {
+                            bodies.push(b.to_string());
+                            break;
+                        }
+                    }
+                }
+                let body = if status == 200 { r#"{"ok":true}"# } else { r#"{"ok":false,"error":"too many reports, try later"}"# };
+                std::io::Write::write_all(&mut s, format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            }
+            bodies
+        });
+        assert_eq!(j(&post(r#"{"kind":"bug","text":"it broke","name":"Jay","diagnostics":true,"attachment":"FROM THE PAGE"}"#)), json!({"ok": true}));
+        assert_eq!(j(&post(r#"{"kind":"suggestion","text":"idea"}"#)), json!({"ok": false, "error": "too many reports, try later"}));
+        let bodies = srv.join().unwrap();
+        std::env::remove_var("RIFT_FEEDBACK_URL");
+        let first: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!((first["kind"].clone(), first["name"].clone(), first["v"].clone(), first["appVersion"].clone()), ("bug".into(), "Jay".into(), 1.into(), env!("CARGO_PKG_VERSION").into()));
+        assert!(first["diagnostics"].as_str().unwrap().contains("== versions =="), "built here");
+        assert!(!bodies[0].contains("FROM THE PAGE") && !bodies[0].contains("SECRET"));
+        assert!(serde_json::from_str::<Value>(&bodies[1]).unwrap().get("diagnostics").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_fortnite_game_makes_no_league_client_call_and_settings_accept_the_new_keys() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c2 = calls.clone();
+        let (app, root) = test_app("fnlcu", Box::new(move |_| { c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); LcuResult::ClientClosed }));
+        let t = &app.token;
+        let dir = app.home.join("Fortnite");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("2026-12-08 20-14 Fortnite.mp4"), "x").unwrap();
+        std::fs::write(dir.join("2026-12-08 20-14 Fortnite.json"), r#"{"match_id":"","champion":"Fortnite","recorded":"x","duration_s":1,"loading_trimmed":false,"queue":0,"game":"fortnite","fortnite":{"elims":2,"placement":8},"original":"x","marks":[],"events":[{"t":1.0,"kind":"kill"}]}"#).unwrap();
+        let lib = j(&handle(&app, &req("GET", &format!("/{t}/api/library"), "")));
+        assert_eq!(lib["games"][0]["game"], "fortnite");
+        assert_eq!(lib["games"][0]["sidecar"]["fortnite"]["elims"], 2);
+        let g = j(&handle(&app, &req("GET", &format!("/{t}/api/game/2026-12-08%2020-14%20Fortnite"), "")));
+        assert_eq!(g["lcu"], "not-found");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no League client call for a Fortnite game");
+        let tr = j(&handle(&app, &req("GET", &format!("/{t}/api/tracks/2026-12-08%2020-14%20Fortnite"), "")));
+        assert!(tr.as_array().map_or(false, |a| !a.is_empty() && a.iter().all(|x| x["silent"] == false)), "tracks carry a silent flag (Mix never silent): {tr}");
+        // PUT accepts the on/off keys, the Fortnite cap and updates.auto, and keeps them
+        let mut s = j(&handle(&app, &req("GET", &format!("/{t}/api/settings"), "")))["settings"].clone();
+        s["recording"]["enabled"] = json!(false);
+        s["recording"]["games"]["fortnite"] = json!(false);
+        s["recording"]["fortniteCapGB"] = json!(250);
+        s["updates"]["auto"] = json!(false);
+        let r = handle(&app, &req("PUT", &format!("/{t}/api/settings"), &s.to_string()));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(r.body_bytes().unwrap()));
+        let back = j(&handle(&app, &req("GET", &format!("/{t}/api/settings"), "")));
+        assert_eq!((back["settings"]["recording"]["enabled"].clone(), back["settings"]["recording"]["games"]["fortnite"].clone(), back["settings"]["recording"]["fortniteCapGB"].clone(), back["settings"]["updates"]["auto"].clone()), (false.into(), false.into(), 250.into(), false.into()));
+        s["recording"]["fortniteCapGB"] = json!(5);
+        assert_eq!(handle(&app, &req("PUT", &format!("/{t}/api/settings"), &s.to_string())).status, 400);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saving_an_unrelated_setting_never_turns_recording_back_on() {
+        let (app, root) = test_app("putmerge", closed());
+        let t = &app.token;
+        let put = |b: &Value| handle(&app, &req("PUT", &format!("/{t}/api/settings"), &b.to_string()));
+        let get = || j(&handle(&app, &req("GET", &format!("/{t}/api/settings"), "")))["settings"].clone();
+        // the tray switched recording and Fortnite off (it wrote the file)
+        std::fs::create_dir_all(app.settings_dir()).unwrap();
+        rift_core::settings::set_bool(&app.settings_path(), &["recording", "enabled"], false).unwrap();
+        rift_core::settings::set_bool(&app.settings_path(), &["recording", "games", "fortnite"], false).unwrap();
+        // a page that sends only what it changed (no live keys) leaves them as they are
+        let mut s = get();
+        s["video"]["cq"] = json!(25);
+        s["recording"].as_object_mut().unwrap().remove("enabled");
+        s["recording"]["games"].as_object_mut().unwrap().remove("fortnite");
+        assert_eq!(put(&s).status, 200);
+        let back = get();
+        assert_eq!((back["video"]["cq"].clone(), back["recording"]["enabled"].clone(), back["recording"]["games"]["fortnite"].clone(), back["recording"]["games"]["league"].clone()), (25.into(), false.into(), false.into(), true.into()));
+        // a body that names them is a deliberate change
+        let mut s = get();
+        s["recording"]["enabled"] = json!(true);
+        s["recording"]["games"]["fortnite"] = json!(true);
+        assert_eq!(put(&s).status, 200);
+        let back = get();
+        assert_eq!((back["recording"]["enabled"].clone(), back["recording"]["games"]["fortnite"].clone()), (true.into(), true.into()));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

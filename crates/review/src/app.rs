@@ -58,6 +58,16 @@ impl App {
         self.state.parent().unwrap_or(&self.state).join(rift_core::settings::FILE_NAME)
     }
 
+    /// `%USERPROFILE%\.rift-recorder`: settings.json, status.json, update.json, update-request live here.
+    pub fn settings_dir(&self) -> PathBuf {
+        self.state.parent().unwrap_or(&self.state).to_path_buf()
+    }
+
+    /// What the feedback diagnostics are made of, read from this PC now.
+    pub fn diagnostic_sources(&self) -> crate::feedback::Sources {
+        crate::feedback::gather(&self.settings_dir(), &self.state, env!("CARGO_PKG_VERSION"))
+    }
+
     /// The GET /api/settings (and PUT answer) body.
     pub fn settings_json(&self, s: &rift_core::settings::Settings) -> Value {
         let supported = self.settings_path().with_file_name(rift_core::settings::SUPPORTED_FILE_NAME);
@@ -225,7 +235,8 @@ impl App {
             return n; // the caller that held the lock before us already probed
         }
         match crate::tracks::probe_audio_count(&self.ff, &e.abs) {
-            Ok(n) => {
+            Ok((n, route)) => {
+                self.log(&format!("tracks {}: {n} audio via {route}", e.id));
                 self.track_counts.lock().unwrap().insert(e.id.clone(), (n, None));
                 n
             }
@@ -270,8 +281,10 @@ impl App {
         }
         self.log(&format!("extracting track {n} of {}", e.id));
         let t = Instant::now();
-        let res = crate::tracks::extract(&self.ff, &e.abs, n, &dest).map(|_| std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0));
-        self.log(&track_outcome_line(n, &e.id, t.elapsed().as_millis(), &res));
+        let routed = crate::tracks::extract(&self.ff, &e.abs, n, &dest);
+        let route = routed.as_ref().copied().unwrap_or("none");
+        let res = routed.map(|_| std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0));
+        self.log(&format!("{} (via {route})", track_outcome_line(n, &e.id, t.elapsed().as_millis(), &res)));
         res.map_err(|er| (500, er))?;
         Ok(dest)
     }

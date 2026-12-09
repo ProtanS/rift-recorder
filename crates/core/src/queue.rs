@@ -8,6 +8,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 
+/// What ties a Fortnite recording to its replay file: the log's `RecordReplay` line (UTC unix seconds), the player's account id,
+/// and the PC's local-time offset (seconds; the replay file names use local time).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FnAnchor {
+    pub replay_utc: f64,
+    pub account: Option<String>,
+    pub offset_s: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub src: String,
@@ -36,6 +45,16 @@ pub struct Job {
     pub tries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_lookup_done: Option<bool>,
+    /// "fortnite" for a Fortnite recording; absent (League) is never written, so League jobs stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
+    /// Fortnite: seconds into the recording at each death (the log's death lines). Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deaths: Vec<f64>,
+    /// Fortnite: where the game's replay file starts on the clock, noted while the match ran (so a relaunch of Fortnite before the
+    /// post-game step cannot lose it). Absent for League.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_anchor: Option<FnAnchor>,
     /// Any other key the Python wrote is kept as-is so a rewrite never drops it.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -196,6 +215,9 @@ mod tests {
             original: None,
             tries: None,
             id_lookup_done: None,
+            game: None,
+            deaths: Vec::new(),
+            fn_anchor: None,
             extra: Map::new(),
         };
         save(&path, &[job]).unwrap();
@@ -203,6 +225,7 @@ mod tests {
         assert!(text.starts_with("[\r\n {\r\n  \"src\": \"a.mp4\",\r\n  \"game_id\": null,"));
         assert!(text.ends_with("\"marks\": []\r\n }\r\n]"));
         assert!(!text.contains("\"original\""));
+        assert!(!text.contains("\"game\"") && !text.contains("\"deaths\""), "League jobs never carry the Fortnite fields");
     }
 
     #[test]
@@ -223,6 +246,9 @@ mod tests {
             original: None,
             tries: None,
             id_lookup_done: None,
+            game: None,
+            deaths: Vec::new(),
+            fn_anchor: None,
             extra: Map::new(),
         };
         enqueue(&path, job("one.mp4")).unwrap();

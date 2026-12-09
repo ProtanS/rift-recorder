@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 rift-core = { path = "../core" }
 rift-league = { path = "../league" }
+rift-update = { path = "../update" }
+rift-mux = { path = "../mux" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 include_dir = "0.7"

@@ -16,6 +16,8 @@ rift-encode = { path = "../encode" }
 rift-audio = { path = "../audio" }
 rift-core = { path = "../core" }
 rift-league = { path = "../league" }
+rift-fnreplay = { path = "../fnreplay" }
+rift-update = { path = "../update" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -31,6 +33,7 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Console",
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_Debug",

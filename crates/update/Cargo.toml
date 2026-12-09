@@ -1,0 +1,26 @@
+[package]
+name = "rift-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rift_update"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+# Inflate only (pure Rust, one tiny dependency adler2): the release zip is read by our own small, strict zip reader (zipx.rs).
+# Ed25519 verification of the release signature: ed25519-compact (no_std, ZERO dependencies, small, widely used) instead of hand-rolled
+# curve code or the larger dalek tree. RFC 8032 vectors + an openssl-made signature are tested in sign.rs.
+ed25519-compact = { version = "2", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+# WinHTTP + low-priority thread: Windows only. Linux gets a plain-http loopback client so the whole pipeline is tested there.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Threading",
+] }

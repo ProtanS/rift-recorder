@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -437,6 +443,12 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
 name = "equivalent"
@@ -1144,6 +1156,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1629,14 +1650,16 @@ dependencies = [
 
 [[package]]
 name = "rift-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rift-audio",
  "rift-capture",
  "rift-core",
  "rift-encode",
+ "rift-fnreplay",
  "rift-league",
  "rift-mux",
+ "rift-update",
  "serde",
  "serde_json",
  "wasapi",
@@ -1645,7 +1668,7 @@ dependencies = [
 
 [[package]]
 name = "rift-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "wasapi",
@@ -1654,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "rift-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "wasapi",
  "windows",
@@ -1662,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1670,15 +1693,19 @@ dependencies = [
 
 [[package]]
 name = "rift-encode"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rift-mux",
  "windows",
 ]
 
 [[package]]
+name = "rift-fnreplay"
+version = "0.3.0"
+
+[[package]]
 name = "rift-league"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1686,20 +1713,32 @@ dependencies = [
 
 [[package]]
 name = "rift-mux"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "rift-review"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "include_dir",
  "rift-core",
  "rift-league",
+ "rift-mux",
+ "rift-update",
  "serde",
  "serde_json",
  "tao",
  "windows",
  "wry",
+]
+
+[[package]]
+name = "rift-update"
+version = "0.3.0"
+dependencies = [
+ "ed25519-compact",
+ "miniz_oxide",
+ "serde_json",
+ "windows",
 ]
 
 [[package]]

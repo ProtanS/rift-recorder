@@ -82,7 +82,7 @@ fn kill_on_close_job() {
     unsafe {
         let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else { return };
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK; // breakaway: only the relaunch asks for it
         let ok = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_ok();
         if ok {
             let _ = AssignProcessToJobObject(job, GetCurrentProcess());
@@ -129,9 +129,41 @@ fn save_window(w: &Window, normal: &Option<WindowState>, path: &std::path::Path)
     let _ = util::write_atomic(path, st.to_text().as_bytes());
 }
 
+/// `--wait-pid N` (a relaunch): wait until the old window's process is gone, so its single-instance mutex is free.
+fn wait_for_pid(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, 15_000);
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+    }
+}
+
+/// Start this exe again (the NEW file on disk: a running exe that was swapped by an update is named `*.old` now) with the
+/// same view, then the caller exits. The child leaves this process's kill-on-close job.
+fn relaunch(hash: &str) {
+    use std::os::windows::process::CommandExt;
+    let Ok(me) = std::env::current_exe() else { return };
+    let s = me.to_string_lossy().into_owned();
+    let exe = PathBuf::from(s.strip_suffix(".old").unwrap_or(&s));
+    let mut c = std::process::Command::new(exe);
+    c.arg("--wait-pid").arg(std::process::id().to_string());
+    if !hash.is_empty() {
+        c.arg("--hash").arg(hash);
+    }
+    let _ = c.creation_flags(0x0100_0000 | 0x0000_0008).spawn(); // CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS
+}
+
 pub fn run() {
     let state = state_dir();
     let _ = std::fs::create_dir_all(&state);
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(p) = arg("--wait-pid").and_then(|p| p.parse().ok()) {
+        wait_for_pid(p);
+    }
+    let start_hash = arg("--hash").unwrap_or_default();
 
     // single instance
     let name: Vec<u16> = "Local\\rift-review-single-instance\0".encode_utf16().collect();
@@ -149,7 +181,7 @@ pub fn run() {
     let proxy = Mutex::new(event_loop.create_proxy());
     let reveal_proxy = event_loop.create_proxy();
     let window_cb: Box<dyn Fn(&str) -> bool + Send + Sync> = Box::new(move |a| {
-        if !(matches!(a, "show" | "minimize" | "maximize" | "restore" | "close" | "drag" | "fullscreen" | "unfullscreen") || resize_dir(a).is_some()) {
+        if !(a.starts_with("relaunch:") || matches!(a, "show" | "minimize" | "maximize" | "restore" | "close" | "drag" | "fullscreen" | "unfullscreen") || resize_dir(a).is_some()) {
             return false;
         }
         proxy.lock().unwrap().send_event(UserEvent::Action(a.to_string())).is_ok()
@@ -168,7 +200,7 @@ pub fn run() {
         .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
         .expect("bind 127.0.0.1");
     let port = listener.local_addr().expect("addr").port();
-    let url = format!("http://127.0.0.1:{port}/{token}/review/index.html");
+    let url = format!("http://127.0.0.1:{port}/{token}/review/index.html{start_hash}");
     app.log(&rift_review::util::start_line(env!("CARGO_PKG_VERSION"), std::process::id(), rift_review::util::local_utc_offset_minutes()));
     app.log(&format!("ffmpeg {} ffprobe {}", ff.ffmpeg.display(), ff.ffprobe.display()));
     app.log(&format!("listening http://127.0.0.1:{port}/<token>/ (token not logged)"));
@@ -271,6 +303,12 @@ pub fn run() {
                 // too (taskbar hidden). The page calls them on fullscreenchange (fix wave 3, 2026-12-01).
                 "fullscreen" => window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None))),
                 "unfullscreen" => window.set_fullscreen(None),
+                a if a.starts_with("relaunch:") => {
+                    save_window(&window, &normal, &win_json);
+                    app.log("closing (relaunch after an update)");
+                    relaunch(&a["relaunch:".len()..]);
+                    *flow = ControlFlow::Exit;
+                }
                 "close" => {
                     save_window(&window, &normal, &win_json);
                     app.log("closing (page close button, /api/window/close)");

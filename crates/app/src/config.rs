@@ -39,6 +39,10 @@ pub struct AppConfig {
     pub log_file: PathBuf,
     /// %USERPROFILE%\.rift-recorder\settings.json (read at launch and at each game start; live.rs)
     pub settings_file: PathBuf,
+    /// FortniteGame.log (env RIFT_FORTNITE_LOG overrides it, for tests)
+    pub fortnite_log: PathBuf,
+    /// status.json, next to the settings file
+    pub status_file: PathBuf,
     /// publish settings-supported.json at launch (production only)
     pub write_supported: bool,
     /// window class of the game window ("RiotWindowClass"; the test window's class when simulating)
@@ -48,6 +52,9 @@ pub struct AppConfig {
     pub console: bool,
     /// with --simulate: stay running when the scenario is over
     pub keep: bool,
+    /// `--after-update`: started by the updater right after it swapped the files; the old process may still hold the
+    /// single-instance port for a moment
+    pub after_update: bool,
     pub no_audio: bool,
     /// test aid: press the tray menu's Quit this many seconds after start
     pub quit_after: Option<f64>,
@@ -123,7 +130,16 @@ impl AppConfig {
             }
         }
         let log_file = paths.state.join("rift-recorder.log");
+        // test aids: another settings file (so a test never touches the real one) and another Fortnite log
+        let settings_file = std::env::var_os("RIFT_SETTINGS").map(PathBuf::from).unwrap_or_else(|| rift_core::settings::settings_path(userprofile));
+        let fortnite_log = std::env::var_os("RIFT_FORTNITE_LOG").map(PathBuf::from).unwrap_or_else(|| {
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| userprofile.join("AppData").join("Local"));
+            local.join("FortniteGame").join("Saved").join("Logs").join("FortniteGame.log")
+        });
+        let status_file = rift_core::status::status_path(&settings_file);
         Ok(AppConfig {
+            fortnite_log,
+            status_file,
             paths,
             lock_port: if test { TEST_LOCK_PORT } else { LOCK_PORT },
             // test mode: a chord League and the usual overlays never use (Ctrl+F3 is League's champion-interaction key)
@@ -135,13 +151,14 @@ impl AppConfig {
             fps_handoff: !test,
             alerts: !test || flag("--alerts"),
             log_file,
-            settings_file: rift_core::settings::settings_path(userprofile),
+            settings_file,
             write_supported: !test,
             window_class: if simulate.is_some() { "RiftTestSrc".into() } else { arg(args, "--class").unwrap_or_else(|| "RiotWindowClass".into()) },
             simulate,
             test_root,
             console: flag("--console"),
             keep: flag("--keep"),
+            after_update: flag("--after-update"),
             no_audio: flag("--no-audio"),
             quit_after: arg(args, "--quit-after").and_then(|s| s.parse().ok()),
         })

@@ -1162,3 +1162,134 @@ button:active:not(:disabled), .lr:active, .segb:active, .fchip:active, .qb:activ
 .nact { display: inline-flex; opacity: 0; pointer-events: none; transition: opacity .12s ease; }
 .nrow:hover .nact, .nrow:focus-within .nact { opacity: 1; pointer-events: auto; }
 table.lead td.k { width: 64px; }
+
+/* ================= RECORDER MENU (2026-12-08) =================
+   Jason: "enable and disable the recorder ... for both games separately ... not in the settings ... a whole menu".
+   The title-bar button is the status light (the tray icon's colours: lavender waiting, red recording, amber saving, grey
+   off) and opens a menu over whatever view is showing. Same controls as Settings: raised bordered switches, queue boxes. */
+.tb-rec { -webkit-app-region: no-drag; app-region: no-drag; align-self: center; display: inline-flex; align-items: center; gap: 7px; height: 26px; margin-right: 8px; padding: 0 8px 0 10px;
+  font: 500 13px var(--cond); color: var(--tx2); white-space: nowrap; background: #1A1624; border: 1px solid #363049; border-radius: 3px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 1px 0 rgba(0,0,0,.5); position: relative; z-index: 101; }
+.tb-rec:hover { background: #231d31; color: var(--tx); border-color: var(--p-mid); }
+.tb-rec.open { background: #2B2150; border-color: var(--p); color: #fff; }
+.tb-rec.st-recording { background: #2a1019; border-color: #7a2a3a; color: #fff; }
+.tb-rec.st-recording:hover, .tb-rec.st-recording.open { background: #3a1420; border-color: #a53448; }
+.tb-rec .rel { font-size: 12px; color: #ff9aa9; letter-spacing: .02em; }
+.tb-rec .car { color: var(--tx3); margin-left: 1px; transition: transform .16s ease; }
+.tb-rec.open .car { transform: rotate(180deg); color: var(--p-lt); }
+.rdot, .rdot-mini { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; background: var(--neu); box-sizing: border-box; }
+.st-idle > .rdot, .rdot-mini.st-idle { background: var(--p-lt); box-shadow: 0 0 0 3px rgba(194,182,236,.16); }
+.st-recording > .rdot, .rdot-mini.st-recording { background: #ff4d63; box-shadow: 0 0 0 3px rgba(255,77,99,.25); animation: rr-recpulse 1.6s ease-in-out infinite; }
+.st-finishing > .rdot, .rdot-mini.st-finishing { background: var(--mark); box-shadow: 0 0 0 3px rgba(217,168,78,.2); }
+.st-off > .rdot, .rdot-mini.st-off { background: transparent; border: 1.5px solid #7d7591; }
+.st-down > .rdot, .rdot-mini.st-down { background: transparent; border: 1.5px solid var(--bad); }
+@keyframes rr-recpulse { 50% { opacity: .45; } }
+.rdot-mini { margin-right: 2px; }
+
+.recmenu { position: fixed; z-index: 110; width: 440px; max-width: calc(100vw - 16px); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line2) transparent;
+  background: var(--panel); border: 1px solid var(--line2); border-radius: 4px; box-shadow: 0 14px 44px rgba(0,0,0,.72), 0 0 0 1px rgba(0,0,0,.4);
+  transform-origin: top right; animation: rr-pop .16s ease-out; -webkit-app-region: no-drag; app-region: no-drag; }
+.rm-now { padding: 15px 18px 14px; border-bottom: 1px solid var(--line); }
+.rm-now:has(.st-recording) { background: #1c0f16; }
+.rm-now:has(.st-finishing) { background: #1d1810; }
+.rm-state { display: flex; align-items: center; gap: 10px; }
+.rm-title { font-size: 18px; font-weight: 600; color: var(--tx); line-height: 1.2; }
+.rm-title .rel { font-size: 16px; font-weight: 500; color: #ff9aa9; margin-left: 6px; letter-spacing: .02em; }
+.rm-sub { font-size: 13px; color: var(--tx2); line-height: 1.45; margin-top: 5px; padding-left: 18px; }
+.rm-sec { padding: 14px 18px; border-bottom: 1px solid var(--line); }
+.rm-row { display: flex; align-items: center; gap: 12px; }
+.rm-txt { flex: 1; min-width: 0; }
+.rm-lbl { font-size: 15px; font-weight: 600; color: var(--tx); line-height: 1.25; }
+.rm-master .rm-lbl { font-size: 16px; }
+.rm-why { font-size: 12px; color: var(--tx3); line-height: 1.4; margin-top: 2px; }
+.rm-cap { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+.rm-offnote { font-size: 12px; color: var(--tx3); text-align: right; }
+.rm-offnote[hidden] { display: none; }
+.rm-game + .rm-game { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.rm-gi { width: 32px; height: 32px; flex: none; display: grid; place-items: center; background: #14111C; border: 1px solid #2c2640; border-radius: 3px; }
+.rm-q { margin: 10px 0 0 44px; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 6px; }
+.rm-q .qb { min-height: 34px; padding: 5px 10px 5px 8px; gap: 8px; }
+.rm-q .qb b { font-size: 13px; }
+.rm-q .qb .box { width: 16px; height: 16px; }
+.rm-game, .rm-q, .rm-gi { transition: opacity .16s ease; }
+.rm-games.dis .rm-game { opacity: .42; }
+.rm-game.dis .rm-q, .rm-game.dis .rm-gi { opacity: .42; }
+.recmenu button:disabled { cursor: default; pointer-events: none; }
+.rm-warn { margin: 10px 0 0 44px; padding: 7px 10px; font-size: 12px; line-height: 1.45; color: #e9c98f; background: #1f1a10; border: 1px solid rgba(217,168,78,.35); border-radius: 3px; }
+.rm-warn[hidden] { display: none; }
+.rm-foot { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 12px 18px 14px; font-size: 12px; color: var(--tx3); line-height: 1.45; }
+.rm-saved { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: var(--tx2); min-height: 17px; }
+.rm-saved.ok { color: #7fd1a0; } .rm-saved.bad { color: #f4b2bd; }
+.rm-saved:empty { display: none; }
+@media (max-height: 800px) { .rm-now { padding: 12px 16px 11px; } .rm-sec { padding: 11px 16px; } .rm-foot { padding: 10px 16px 11px; } .rm-game + .rm-game { margin-top: 10px; padding-top: 10px; } .rm-q { margin-top: 8px; } }
+
+/* ================= FORTNITE (2026-12-08): rows, review head, timeline lane ================= */
+.fnico { display: inline-grid; place-items: center; flex: none; background: #14111C; border: 1px solid #2c2640; border-radius: 2px; }
+.lr.fn::before, .gr.fn::before { background: var(--p); }
+.lr .thumb.fnthumb { display: grid; place-items: center; background: #0b0a10; }
+.lr .kda .u { font-size: 13px; font-weight: 500; color: var(--tx2); margin-left: 5px; }
+.gr .ch .fnico { width: 42px; height: 42px; }
+.lv-games .mtab svg { flex: none; margin-right: -3px; }
+.fn-stats { display: flex; gap: 26px; margin: 2px 0 8px; }
+.fn-st .v { font-size: 26px; font-weight: 600; line-height: 1; }
+.fn-st .l { font-size: 12px; color: var(--tx2); margin-top: 5px; letter-spacing: .06em; text-transform: uppercase; font-weight: 600; }
+.fn-times { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 8px; align-items: start; margin-top: 8px; }
+.fn-times .lbl-caps { line-height: 24px; }
+.fn-times .chips { margin-top: 0; }
+.fn-why { font-size: 12px; margin: 12px 0 0; line-height: 1.45; }
+.tchip.good { color: #a5e3c2; border-color: #1f4433; }
+.tchip.good:hover { background: #12251c; border-color: var(--good); color: #fff; }
+.stage .timeline.tl3.nost.fn { grid-template-rows: 22px 32px 26px; height: 86px; }
+.tl3 .mk.em.quiet { opacity: .78; }
+.tl3 .mk.em.knock.hi { top: 3px; } .tl3 .mk.em.knocked.lo { top: 19px; }
+.lr .kda .u.fnpl { color: var(--p-lt); font-weight: 600; margin-left: 8px; }
+
+/* ================= UPDATES + FEEDBACK (2026-12-08) ================= */
+/* the update arrow: Discord's green download button, only when there is something to do */
+.tb-upd { -webkit-app-region: no-drag; app-region: no-drag; align-self: center; display: inline-flex; align-items: center; gap: 6px; height: 26px; margin-right: 8px; padding: 0 10px 0 8px;
+  font: 600 13px var(--cond); color: #fff; white-space: nowrap; background: #1f6b45; border: 1px solid #3aa872; border-radius: 3px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 1px 0 rgba(0,0,0,.5); position: relative; z-index: 101; animation: rr-fade .2s ease-out; }
+.tb-upd:hover { background: #248052; border-color: var(--good); }
+.tb-upd[hidden] { display: none; }
+.tb-upd:disabled { opacity: .75; cursor: default; }
+.toast-act { margin-left: 14px; color: #fff; font-size: 13px; }
+.wnbox { width: 560px; max-width: calc(100vw - 40px); }
+.wn-body { max-height: 56vh; overflow-y: auto; margin: 4px 0 16px; font-size: 14px; color: var(--tx2); line-height: 1.5; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+.wn-body h3, .wn-body h4, .wn-body h5 { margin: 14px 0 4px; font-size: 14px; color: var(--tx); font-weight: 600; letter-spacing: .02em; }
+.wn-body h3:first-child, .wn-body h4:first-child { margin-top: 0; }
+.wn-body p { margin: 0 0 8px; } .wn-body ul { margin: 0 0 8px; padding-left: 18px; } .wn-body li { margin: 2px 0; }
+.wn-body code { font: 500 12px var(--mono); color: var(--p-lt); background: var(--raised); padding: 0 4px; border-radius: 2px; }
+.upd-info { font-size: 14px; color: var(--tx); line-height: 1.5; } .upd-info .why { font-size: 13px; color: var(--tx3); }
+.upd-info .bad { color: #f4b2bd; }
+
+/* the feedback box: same popover as the recorder menu */
+.tb-fb.open { background: #2B2150; color: #fff; }
+.fbmenu { width: 460px; }
+.fb-head { padding: 15px 18px 10px; }
+.fb-head .rm-why { margin-top: 3px; }
+.fb-body { padding: 0 18px 12px; display: grid; gap: 10px; }
+.fb-kind .segb { display: inline-flex; align-items: center; gap: 6px; padding: 0 14px; }
+.fb-text { height: 132px; padding: 8px 10px; resize: vertical; line-height: 1.45; font: 400 14px/1.45 var(--cond); min-height: 90px; max-height: 40vh; }
+.fb-count { font: 500 12px var(--mono); color: var(--tx3); text-align: right; margin-top: -6px; }
+.fb-count:empty { display: none; }
+.fb-name { max-width: 100%; }
+.fb-diag { display: flex; align-items: center; gap: 12px; }
+.fb-check { flex: 1; min-height: 40px; }
+.fb-check small { font-size: 12px; }
+.fb-peek { white-space: nowrap; }
+.fb-pre-wrap { display: grid; gap: 4px; }
+.fb-pre { margin: 0; max-height: 190px; overflow: auto; padding: 8px 10px; font: 400 12px/1.45 var(--mono); color: var(--tx2); background: var(--well); border: 1px solid var(--line2); border-radius: 3px; white-space: pre-wrap; word-break: break-word; scrollbar-width: thin; }
+.fb-bytes { font-size: 12px; color: var(--tx3); }
+.fb-err { font-size: 13px; color: #f4b2bd; background: #24131a; border: 1px solid #7a2a3a; border-radius: 3px; padding: 9px 12px; line-height: 1.45; }
+.fb-err b { color: #fff; }
+.fb-btns { display: flex; gap: 8px; margin-top: 10px; }
+.fb-foot { align-items: center; border-top: 1px solid var(--line); }
+.fb-foot kbd { font: 600 11px/15px var(--mono); padding: 0 4px; border: 1px solid #363049; border-radius: 2px; color: var(--tx2); }
+.fb-done { padding: 22px 20px 18px; text-align: left; }
+.fb-ok { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: rgba(76,195,138,.12); border: 1px solid rgba(76,195,138,.4); margin-bottom: 12px; }
+.fb-done .fb-btns { margin-top: 16px; }
+.toast .toast-act { pointer-events: auto; }
+/* Fortnite: kills the game credited to someone else (he finished their knock): quieter than his elims */
+.tchip.mute { color: var(--tx2); border-color: #2c2640; background: transparent; box-shadow: none; }
+.tchip.mute:hover { background: #1c1828; border-color: var(--p-mid); color: #fff; }
+.fn-times.quiet .lbl-caps { color: var(--tx4); }

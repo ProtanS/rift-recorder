@@ -1,7 +1,7 @@
 # rift-recorder
 
-A small Windows tray app that records every League of Legends game by itself, and a review window to watch them
-back with the game's own timeline: kills, deaths, objectives, your marks and your notes.
+A small Windows tray app that records every League of Legends game and every Fortnite match by itself, and a review
+window to watch them back with the game's own timeline: kills, deaths, objectives, your marks and your notes.
 
 - **Records without touching the game.** The picture comes from Windows.Graphics.Capture of the League window (no
   hook, no injection, nothing loaded into League). It is encoded on your NVIDIA GPU (NVENC H.264) and written as a
@@ -13,6 +13,11 @@ back with the game's own timeline: kills, deaths, objectives, your marks and you
 - **Starts and stops by itself.** It watches the League client: a game starts recording when it starts and is
   finished, trimmed past the loading screen and filed under its champion when it ends. Replays and spectated games
   are never recorded. Which game modes to record is a setting.
+- **Fortnite too.** Each Battle Royale match is recorded from its first frame to the end screen into its own file in
+  `Fortnite\`, with the same audio tracks (Mix, Game, Spotify, Discord). Your death is marked from the game log. Kills and
+  knocks come from Fortnite's own replay file, so they need Fortnite's replay recording on (see [Fortnite](#fortnite)).
+- **On/off switch.** A tray menu to turn recording off, or just League or just Fortnite, without quitting; it takes
+  effect within a second, and a recording in progress is stopped and saved.
 - **Mark key.** Press F3 in game (any F-key, in settings) to flag a moment; it shows as a gold marker in review.
 - **Disk caps.** Ranked games are kept up to a size you choose (200 GB by default, oldest deleted first); only the
   newest few unranked games are kept. Anything you star (move into `Kept`) is never deleted.
@@ -39,12 +44,12 @@ It was written for one player's setup and is shared as-is for friends; it has be
 | Windows 11 (tested). Windows 10 2004 or newer should work but is untested: Windows 10 may draw a yellow border around the captured window and capture less smoothly. | Windows.Graphics.Capture borderless capture, process-loopback audio |
 | An **NVIDIA GPU** with a current driver | Video is encoded with NVENC only. AMD and Intel GPUs can't record yet ([Limits](#limits)). |
 | [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) | The review window. Already installed on Windows 11 and on most up-to-date Windows 10 PCs. |
-| [FFmpeg](https://ffmpeg.org/) (`ffmpeg.exe` and `ffprobe.exe` on `PATH`) | Recommended: the review window uses it to switch audio tracks, and the recorder to check finished files. Recording itself does not need it. |
+| [FFmpeg](https://ffmpeg.org/) (`ffmpeg.exe` and `ffprobe.exe` on `PATH`), optional | Not needed. The review window switches audio tracks with its own code, and the recorder reads a file's length itself. FFmpeg is only a fallback for a file that code can't read, and it cuts the loading screen from a recording the recorder did not cut itself (a job left by an older version). Recording itself does not need it. |
 | League of Legends, installed anywhere | The recorder reads the client's `lockfile` (found by itself; a setting if not). |
 
-### Installing FFmpeg
+### Installing FFmpeg (optional)
 
-FFmpeg is not included. Install it yourself, for example:
+FFmpeg is not included. If you want it, install it yourself, for example:
 
 ```
 winget install Gyan.FFmpeg
@@ -71,23 +76,56 @@ you'd rather not trust a download, [build it yourself](#building-from-source); i
 
 | What | Where |
 |---|---|
-| Recordings | `%USERPROFILE%\Videos\Rift Recorder\<Champion>\`, `Unranked\`, `Kept\` (setting *Recordings folder*) |
+| Recordings | `%USERPROFILE%\Videos\Rift Recorder\<Champion>\`, `Unranked\`, `Fortnite\`, `Kept\` (setting *Recordings folder*) |
 | Settings | `%USERPROFILE%\.rift-recorder\settings.json` (edit it in the review window: gear icon or `Ctrl+,`) |
 | Recorder log, queue, crash info | `%USERPROFILE%\.league-recorder\` (tray menu → *Open log*) |
 | Review window's notes and cache | `%USERPROFILE%\.rift-recorder\review\` |
 
-Nothing is stored in AppData, nothing is sent anywhere, and there is no telemetry. The only network traffic is to the
-League client on your own PC (127.0.0.1) and, in the review window, champion icons from Riot's public Data Dragon CDN.
+Nothing is stored in AppData and there is no telemetry. The only network traffic: the League client on your own PC
+(127.0.0.1); champion icons from Riot's public Data Dragon CDN in the review window; a once-a-day check of this
+project's GitHub releases for a newer version (nothing about you is sent); and the feedback box, only when you press
+Send ([Feedback and updates](#feedback-and-updates)).
 
 ## Using it
 
-- **Tray icon:** lavender = waiting, red = recording, amber = finishing a file, grey = off. Right-click for the menu:
-  open the recordings folder, the log, the review window, or quit. Double-click opens the review window.
+- **Tray icon:** lavender = waiting, red = recording, amber = finishing a file, grey = recording is off. Right-click for
+  the menu: *Recording on*, *Record League*, *Record Fortnite* (tick or untick; the same switches are in the review
+  window's Recorder menu), then open the recordings folder, the log, the review window, or quit. Double-click opens the
+  review window.
 - **In game:** press the mark key (F3) when something happens you want to look at later.
 - **After the game:** open the review window. Pick a game; the bar under the video shows kills, deaths, objectives and
   your marks. `Space` play/pause (always, also right after you clicked a marker or a row), `←`/`→` 5 s, `,`/`.` one frame, `D`/`Shift+D` next/previous death, `N` write a note at
   this moment, `F` full screen, `T` the big timeline, `[`/`]` speed, `M` mute, `Backspace` back to before the last
   jump. The audio track is picked in the player.
+
+## Fortnite
+
+- **What is recorded:** each Battle Royale match, from the loading into the match until the end screen (or until you
+  leave to the lobby), one file per match: `Fortnite\<date time> Fortnite.mp4`. The lobby is not recorded. The recorder
+  finds the match from Fortnite's own log file (`%LOCALAPPDATA%\FortniteGame\Saved\Logs\FortniteGame.log`), not from
+  the game's memory, and captures the game window through Windows like League. One game at a time: whichever started
+  first is recorded.
+- **Deaths** are marked from the log. **Kills and knocks** (with the weapon) and your placement come from the replay
+  file Fortnite writes after the match, so turn on Fortnite's replay recording: *Settings > Game > Replays*
+  (*Record Replays*). With it off you still get the video, your death and your marks, just no kills.
+- **Sound:** Fortnite mutes its own audio while its window is not in front, unless its background-audio option is on
+  (*Settings > Audio*). Alt-tab away mid-match and the *Game* track goes quiet in the recording too.
+- **Your marks:** F3 works in Fortnite too.
+- **Disk:** the `Fortnite\` folder has its own cap (`recording.fortniteCapGB`, 100 GB by default, oldest first), apart from
+  League's. Games you move into `Kept` are never deleted.
+
+## Feedback and updates
+
+- **Bug or suggestion:** the bug icon in the review window's title bar. Pick Bug or Suggestion, write it, press Send; it
+  goes straight to the author. "Attach diagnostics" is on by default for a bug, and *See what's sent* shows the exact text
+  first: versions, your settings (the alert command blanked), and the last lines of the two logs, with your user name and
+  folder paths removed. Nothing is sent until you press Send.
+- **Updates:** the recorder checks this project's GitHub releases once a day. A newer version is downloaded, checked
+  against its published hash and its Ed25519 signature (the public keys are built into the app, so a hijacked GitHub account
+  alone cannot ship an update; an unsigned or wrongly signed update is refused), and installed by itself when nothing is recording and no game is running; recordings and
+  settings are never touched. Turn it off in Settings (*Updates > automatic*): the update is then only downloaded and a
+  green button in the review window installs it. An open review window keeps running the old copy until you press
+  *Restart to update*.
 
 ## Settings
 
@@ -120,7 +158,9 @@ Live Client API (127.0.0.1:2999) ──▶ game clock (trim the loading screen),
 | `crates/encode` | NVENC through a thin FFI of our own (`nvEncodeAPI64.dll`, API 13.1 headers) |
 | `crates/audio` | process-loopback capture per program, mic, timeline with gap fill and drift correction, AAC via Media Foundation |
 | `crates/mux` | our own fragmented-MP4 writer, finalise to a normal MP4, crash recovery |
-| `crates/league` | League client lockfile, LCU gameflow, Live Client API, the start/stop detector |
+| `crates/league` | League client lockfile, LCU gameflow, Live Client API, the start/stop detector; Fortnite log detector and tailer |
+| `crates/fnreplay` | reads a finished Fortnite `.replay` (events only) for your kills, knocks and placement |
+| `crates/update` | the self-updater: release check, download, hash check, safe swap |
 | `crates/core` | settings, folders and file names, disk caps, the post-game queue |
 | `crates/review` | `rift-review.exe`: WebView2 window + a token-guarded HTTP API on 127.0.0.1 (`ui/API.md`); the UI is `ui/review` |
 
@@ -157,7 +197,7 @@ This toolchain (gnu + gnullvm + llvm-mingw) is the one the project is developed 
 toolchain probably works too (and links WebView2 statically, so no DLL), but nobody has tried it yet.
 
 Tests: `cargo test --workspace` on Windows. The pure crates (`core`, `league`, `mux`, `review`, most of `app`) also
-test on Linux. Video tests need `ffmpeg`/`ffprobe` on `PATH`.
+test on Linux. Video and track-extraction tests need `ffmpeg`/`ffprobe` on `PATH` (they are skipped without).
 
 ## Limits
 
@@ -167,10 +207,10 @@ test on Linux. Video tests need `ffmpeg`/`ffprobe` on `PATH`.
   routes are AMD's AMF SDK through a similar thin FFI, Intel's oneVPL, or Media Foundation's hardware H.264 encoder
   (one API that drives all three vendors, with less control over rate control). Contributions welcome; it needs
   someone with that hardware to test it.
-- **One monitor, the League window only.** It records the game window, not the desktop or the client.
+- **One monitor, the game window only** (League or Fortnite). It records the game window, not the desktop or the client.
 - **Match ids are written as `NA1_<gameId>`** in file names whatever your region; files and review work the same, the
   prefix is just wrong outside North America (a fix is to read the platform from the client).
-- **English only**, no installer, no auto-update, not code-signed.
+- **English only**, no installer, not code-signed.
 - Recordings are big: about 2.3 GB for a 30-minute game at 1440p 60 fps on the default quality.
 
 ## Contributing

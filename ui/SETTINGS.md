@@ -9,16 +9,23 @@ of everything. Just a settings panel to use for the whole thing."
 when saving (forward compatible). Written atomically (temp + rename). Schema version field `"v": 1`.
 Rust: `rift_core::settings::{Settings, load(path), save(path), defaults(), validate()}` (serde, `#[serde(default)]`
 on every struct). The recorder reads it at the START OF EACH GAME (and at launch), never mid-recording; the review app
-reads it when it opens and on every Settings page load.
+reads it when it opens and on every Settings page load. EXCEPTION (2026-12-08): `recording.enabled`, `recording.games` and
+`recording.recordQueues` apply LIVE: the recorder looks at the file's modified time + size once a second and re-reads it
+only when that changed. The tray menu and the review window both write it (the tray changes ONE key: it re-reads the
+file right before, writes atomically, and a file it cannot parse is left alone).
 
 ## Keys (default → allowed)
 recording:
+- `enabled`: true (master switch: false = record nothing, any game; a recording in progress stops and is saved now)
+- `games`: {"league": true, "fortnite": true} (per-game switches, live; unknown sub-keys survive)
 - `home`: "" → "" (= `%USERPROFILE%\Videos\Rift Recorder`, created by the recorder) or an existing folder (champion
   folders, Unranked, Kept live in it). A folder that doesn't exist falls back to the default.
 - `leagueFolder`: "" → "" (= found by itself: `C:\Riot Games\League of Legends`, then the League folders in
   `C:\ProgramData\Riot Games\RiotClientInstalls.json`) or the existing folder that holds League's `lockfile`
 - `championCapGB`: 200 → 20..4000 (oldest unkept ranked recordings deleted past this)
 - `unrankedKeep`: 3 → 0..50 (newest N unranked games kept)
+- `fortniteCapGB`: 100 → 10..4000 (oldest Fortnite recordings in `<home>\Fortnite` deleted past this; Kept is never touched;
+  the League caps never count the Fortnite folder)
 - `recordQueues`: {"rankedSolo": true, "rankedFlex": true, "normal": true, "aram": true, "arena": true, "other": true}
   (replays/spectate are never recorded)
 - `markKey`: "F3" → F1..F12 (RegisterHotKey, no modifiers)
@@ -50,6 +57,19 @@ review (used only by the review app):
 - `defaultSpeed`: 1 → 0.25 | 0.5 | 1 | 1.5 | 2
 - `timelineInFullscreen`: false (the big timeline open by default in full screen)
 - `openOn`: "library" → library | lastGame
+
+## status.json (written by the recorder, read by the review window)
+`%USERPROFILE%\.rift-recorder\status.json`, written atomically on every state change and at least every 15 s:
+`{"v":1,"pid","updated"(unix ms),"state":"off|idle|recording|finishing","game":null|"league"|"fortnite","since"(unix ms),
+"enabled","games":{"league","fortnite"},"fortniteFound"}`. `GET /api/recorder` returns it plus `"running"` (the pid is a live
+rift-recorder.exe, or `updated` is under 90 s old), or `{"running": false}` without the file.
+
+## Fortnite recordings
+`<home>\Fortnite\<started> Fortnite.mp4` + `<same>.json`: `match_id` "", `champion` "Fortnite", `queue` 0, `"game": "fortnite"`,
+`events`: `[{"t": <seconds from video start>, "kind": "death"}]` (the log's death lines; kills are not in the log), `marks`
+as for League (`t` = `game_s` = seconds since the recording started). The library JSON of every game has `"game"`
+("fortnite" | "league"). Test aids: env `RIFT_SETTINGS` (another settings file; status.json lands next to it) and
+`RIFT_FORTNITE_LOG` (another FortniteGame.log).
 
 ## Review exe API (crates/review)
 - `GET /api/settings` → `{"settings": {...full, defaults filled in}, "defaults": {...}, "path": "...", "recorderReads": [list of keys the installed recorder honours, from the recorder's own published file if present, else []]}`

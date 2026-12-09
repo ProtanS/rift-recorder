@@ -87,9 +87,36 @@ pub struct AppTools {
     pub quit: Arc<dyn Fn() -> bool + Send + Sync>,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
+    /// where Fortnite's log and replays are (the kills of a Fortnite match come from its replay file)
+    pub fortnite: crate::fortnite_replay::Where,
+    /// what the replay lookup found for a waiting job (so a retry every few seconds does not read the log again)
+    pub replay_cache: Arc<crate::fortnite_replay::Cache>,
+    /// the round is doing real work now (the tray's "finishing" and the updater's idle check look at this)
+    pub working: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Tools for AppTools {
+    fn fortnite_replay(&self, job: &rift_core::queue::Job, original: &Path) -> rift_core::postgame::FnReplay {
+        use rift_core::postgame::FnReplay;
+        let age = std::fs::metadata(original).ok().and_then(|m| m.modified().ok()).and_then(|m| m.elapsed().ok()).map_or(0.0, |d| d.as_secs_f64());
+        let r = crate::fortnite_replay::lookup(&self.fortnite, job, age, &self.replay_cache);
+        // one line, once per outcome change (a waiting job is asked again every few seconds)
+        let note = match &r {
+            FnReplay::Found(f) => Some(format!("replay: {} events, {} eliminations, placement {:?}", f.events.len(), f.elims, f.placement)),
+            FnReplay::Absent(why) => Some(format!("no kills from the replay for {}: {why}", original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+            FnReplay::Wait(_) => None,
+        };
+        if let Some(n) = note {
+            applog::info(&n);
+            self.replay_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.src);
+        }
+        r
+    }
+
+    fn work_started(&self) {
+        (self.working)();
+    }
+
     fn ffmpeg(&self, args: &[String]) -> io::Result<()> {
         use std::os::windows::process::CommandExt;
         let mut child = Command::new(&self.ffmpeg)
@@ -129,14 +156,16 @@ impl Tools for AppTools {
 
     fn duration(&self, path: &Path) -> Option<f64> {
         use std::os::windows::process::CommandExt;
-        let out = Command::new(&self.ffprobe)
+        // ffprobe first (what recorder.py used); our own mvhd reader when ffprobe is missing or fails
+        let probed = Command::new(&self.ffprobe)
             .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
             .arg(path)
             .stdin(Stdio::null())
             .creation_flags(NO_WINDOW | BELOW_NORMAL)
             .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok());
+        probed.or_else(|| rift_mux::demux::duration_secs(path))
     }
 
     fn lookup_game_id(&self, started_ts: f64) -> Option<u64> {
@@ -216,7 +245,8 @@ pub fn postgame(base: Paths, sh: Arc<Shared>, alerter: Arc<Alerter>, tools: AppT
         if busy() || !queue_nonempty(&paths.queue_file()) {
             continue;
         }
-        sh.pg_active.store(true, Ordering::SeqCst);
+        // "post-game active" (the tray's finishing, the updater's idle check) only once the round really works: a Fortnite job that
+        // is just waiting for its replay file asks again every few seconds and must not hold either
         let round = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _g = sh.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             run_round_with(&paths, &limits, &tools, &*busy)

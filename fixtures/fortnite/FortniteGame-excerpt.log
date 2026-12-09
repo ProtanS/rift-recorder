@@ -1,0 +1,235 @@
+﻿Log file open, 12/07/26 20:49:20
+[2026.12.08-01.49.21:704][  0]LogConfig: Set CVar [[r.HairStrands.Enable:1]]
+[2026.12.08-01.49.25:545][559]LogPakFile: Display: Deferring mount of pak "../../../FortniteGame/Content/Paks/pakchunk1035-WindowsClient.pak" until encryption key '<ID>' becomes available
+[2026.12.08-01.49.41:732][628]LogLoad: LoadMap: /Game/Maps/Frontend?Name=Player
+[2026.12.08-01.49.44:127][630]LogOnlineGame: Display: [3fab] Start: 2025-10-31 23:59 | End: 2025-11-29 19:30 | Track: d13nt3 | LeaderboardID: epicgames_ranked_zb_season38
+[2026.12.08-01.49.52:045][747]LogSlate: InvalidateAllWidgets triggered.  All widgets were invalidated
+[2026.12.08-01.49.52:595][750]LogGameFeatures: Display: Game feature 'LFNNPCBase' transitioned successfully. Ending state: Registered [Registered, Active]
+[2026.12.08-01.49.55:721][793]LogFortIslandDownloadManager: UFortIslandDownloadManager::Init - Initialized
+[2026.12.08-01.49.55:972][798]LogJson: Warning: Field metadata was not found.
+[2026.12.08-01.49.56:423][802]LogTeamPedestal: Verbose: SetActivationCameraSuppressed: Pedestal ChildActor1_GEN_VARIABLE_TeamMemberPedestal_C_CAT_5 bSuppressed:1
+[2026.12.08-01.49.58:112][872]LogFort: [1fe0] Holding release of unrelated VerseURIs
+[2026.12.08-01.49.59:574][953]LogFort: Display: UFortPlaylistManager is updating playlist assets due to new plugins
+[2026.12.08-01.50.00:183][983]LogFort: Display: UFortPlaylistManager is updating playlist assets due to new plugins
+[2026.12.08-01.50.00:252][987]LogPackageName: FPackageName: Mount point added: '../../Plugins/GameFeatures/RopeSmileMapContent/Content/' mounted to '/RopeSmileMapContent/'
+[2026.12.08-01.50.00:428][  1]LogStreaming: Display: FlushAsyncLoading(29611,11874,29612,11874,29613,11874,29614,11874,29615,11874,29616,11874,29617,11874,29618,11874,29619,11874,29620,11874,29621,29622,29623,11874,29624,29622,29623,11874,29625,29622,29623,11874,29626,29622,29623,11874,29627,29622,29623,11874,29628,29622,29623,11874,29629,29622,29623,11874,29630,29631,11874,29632,11874,29633,11874,29634,11874,29635,11874,29636,11874,29637,11874,29638,29622,29623,11874,29639,29622,29623,11874,29640,29622,29623,11874,29641,29622,29623,11874,29642,11874,29643,29644,29622,11874,29645,29622,29623,11874,29646,29622,29623,11874,29647,29622,29623,11874,29648,11874,29649,11874,29650,11874,29651,11874,29652,11874,29653,11874,29654,11874,29655,11874,29656,11874,29657,11874,29658,29622,29623,11874,29659,29622,29623,11874,29660,29622,29623,11874,29661,29622,29623,11874,29662,11874,29663,11874,29664,11874,29665,11874,29666,11874): 1 QueuedPackages, 91 AsyncPackages
+[2026.12.08-01.50.00:712][ 21]LogFort: Skipping preload for item definition type: Quest
+[2026.12.08-01.50.01:077][ 37]Model View Viewmodel: Error: A created viewmodel matching the class of the passed instance could not be found. WBP_SubscriptionWelcomeAnim_C_2147482646
+[2026.12.08-01.50.01:423][ 56]LogStaticMesh: [Ascender] Mesh is marked for CPU read.
+[2026.12.08-01.50.01:984][ 67]LogGameFeatures: Display: Game feature 'SupplyDropRadioGameplay' transitioned successfully. Ending state: Loaded [Loaded, Active]
+[2026.12.08-01.50.45:416][231]LogTeamPedestal: Verbose: SetActivationCameraSuppressed: Pedestal ChildActor_GEN_VARIABLE_TeamMemberPedestal_C_CAT_4 bSuppressed:1
+[2026.12.08-01.51.35:549][124]LogTeamPedestal: Verbose: SetActivationCameraSuppressed: Pedestal ChildActor_GEN_VARIABLE_TeamMemberPedestal_C_CAT_8 bSuppressed:0
+[2026.12.08-01.51.55:106][412]LogHttp: Warning: 00007FEFD1249320: request failed, libcurl error: 6 (Could not resolve hostname)
+[2026.12.08-01.51.56:775][603]LogBrightCalmFrontendUI: [3c58] Checks failed.
+[2026.12.08-01.51.58:620][784]LogGameFeatures: Display: Game feature 'AccoladesUI' transitioned successfully. Ending state: Registered [Terminal, Registered]
+[2026.12.08-01.51.58:637][784]LogGameFeatures: Display: Game feature 'ActorWeakpointsCore' transitioned successfully. Ending state: Registered [Terminal, Registered]
+[2026.12.08-01.52.00:833][966]LogGameFeatures: Display: Game feature 'MowerSeemEnv' transitioned successfully. Ending state: Loaded [Loaded, Active]
+[2026.12.08-01.52.18:875][910]LogFortUsabilityExperiment: Warning: [3c29] Experiment [shop_mobile_show_preview] has [0] values; for experiments with multiple values, use GetExperimentData with a matching struct to parse the resulting JSON
+[2026.12.08-01.52.44:743][897]LogFortUsabilityExperiment: Warning: [3c29] Experiment [collapsable_shop_nav_menu_touch] has [0] values; for experiments with multiple values, use GetExperimentData with a matching struct to parse the resulting JSON
+[2026.12.08-01.52.48:855][384]LogFortUsabilityExperiment: Warning: [3c29] Experiment [shop_mobile_show_preview] has [0] values; for experiments with multiple values, use GetExperimentData with a matching struct to parse the resulting JSON
+[2026.12.08-01.53.31:779][894]LogFort: UFortLockerCategoryVM::ApplyCosmeticUsage Category: AthenaCategoryCharacter, Applied usage to 0 of 78 items
+[2026.12.08-01.55.16:840][279]LogFortCreativeDiscoverySurfaceManager: Warning: [3488] Attempted to mark surface CreativeDiscoverySurface_FrontendV2 dirty but we couldn't find it
+[2026.12.08-01.55.25:033][179]LogUEFNProjects: Display: Not adding UEFN project required link code '9725-4954-0946' because it does not pass island tag query.
+[2026.12.08-01.55.25:150][179]LogUEFNProjects: Display: Not adding UEFN project required link code '3545-0240-1020' because it does not pass island tag query.
+[2026.12.08-01.55.43:215][261]LogViewport: Display: Viewport MouseCaptureMode Changed, NoCapture -> CaptureDuringMouseDown
+[2026.12.08-01.56.35:044][149]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-01.56.43:901][179]LogIoStoreOnDemand: Stats:
+[2026.12.08-01.57.35:415][133]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-01.57.35:572][133]LogGameFeatures: Unloading 1 GFPs bKeepRegistered(1)
+[2026.12.08-01.57.35:585][133]LogGameFeatureStateHandle: Display: Removing References and Downgrading 1/58 GFPs that was owned from 'AddToFrontend_JunoTM_RetailClub_Bldg'
+[2026.12.08-01.57.35:590][133]LogGameFeatures: Display: Game feature 'JunoTM_SushiRestaurant_Prop' transitioned successfully. Ending state: Registered [Terminal, Registered]
+[2026.12.08-01.57.38:159][133]LogGameFeatures: Display: Game feature 'JunoTM_ArtCollective_Bldg' transitioned successfully. Ending state: StatusKnown [Terminal, StatusKnown]
+[2026.12.08-01.57.39:601][135]LogFortCosmetics: Error: [3ddd] Failed to preload a character part. Could be that the part was not correctly loaded on this client (possible cause: skin is encrypted and the client doesn't have a valid key).
+[2026.12.08-01.57.43:891][149]LogMatchmakingConfig: Warning: [FMatchmakingConfigPrivate::SetValue] Conditional override rewrites the Default of /Fortnite.com/Matchmaking:RatingServiceType (declared type String); the value is stored as a string regardless of that type.
+[2026.12.08-01.57.46:643][186]LogWeaponMod: [3bae] adding mod asset bundles. Num mods added = 0, previous num bundles 0
+[2026.12.08-01.58.14:936][629]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-02.02.23:364][249]LogEpicStreamedMedia: Video stream request succeeded using Url : https://...
+[2026.12.08-02.02.56:461][360]LogElectraPlayer: [19] Playback started at play position 174.386
+[2026.12.08-02.04.06:951][740]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-02.04.07:010][749]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.04.07:309][796]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.04.07:883][886]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.06.07:603][382]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.07.00:912][ 71]LogWeapon: Warning: [77cd] [B_TurtlePecan_CrownholderAR_C_2147482638] CachedSignificanceManager is nullptr, returning 1.0f.
+[2026.12.08-02.07.18:819][701]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.07.31:933][718]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.08.20:226][195]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered.
+[2026.12.08-02.08.20:227][195]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered. also triggering OnPlayerPawnDied().Broadcast(PlayerDeathReport)
+[2026.12.08-02.08.20:274][197]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 0
+[2026.12.08-02.08.50:864][978]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-02.08.50:947][978]LogFortPlayerStateAthenaKeepPlayingTogether: [3d70] Calling HandlePartyLeft at LocalPlayerState because it's being destroyed by reason 1
+[2026.12.08-02.08.51:709][978]LogGameFeatures: UnregisterSources /FlexLegendWeaponGameplay/FlexLegendWeaponGameplay.FlexLegendWeaponGameplay:GameFeatureAction_DataRegistrySource_0: Temporarily disabling data table /FlexLegendWeaponGameplay/DataTables/FlexLegendWeaponModOverrideData.FlexLegendWeaponModOverrideData
+[2026.12.08-02.08.52:106][978]LogHotfixManager: Reloading config for 0 changed classes took 0.000000 seconds reloading 0 objects
+[2026.12.08-02.08.53:839][978]LogStreaming: Warning: Missing Dependency, missing export (BP_DiscoPerfMem_C) in package /DebugUI/BP_DiscoPerfMem. 
+[2026.12.08-02.08.56:319][  7]LogGameFeatures: Display: Game feature 'MilitiaExpireUI' transitioned successfully. Ending state: Active [Active, Active]
+[2026.12.08-02.08.58:205][ 24]LogParty: Verbose: Queueing RepData request 67 for FortPartyMember_2147482646. All required assets already loaded.
+[2026.12.08-02.11.46:061][ 64]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.11.56:088][647]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.12.12:922][323]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.12.45:133][437]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.13.37:598][653]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-02.14.12:949][168]LogFort: [None][None] SQUADLOCKS: End play for :/BrightCalm/EDL/C05EEB65/Vega_Map/Maps/Vega_Terrain/_Generated_/E6WQCWUZCAXFYJU0QTW6JKHQO.Vega_Terrain:PersistentLevel.ChildActor_GEN_VARIABLE_BGA_TowerDoor_WorldStateIndicator_C_CAT_UAID_387C7649BB38BD0B03_1828704713    Reason: RemovedFromWorld
+[2026.12.08-02.16.27:968][643]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered.
+[2026.12.08-02.16.27:969][643]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered. also triggering OnPlayerPawnDied().Broadcast(PlayerDeathReport)
+[2026.12.08-02.16.27:988][644]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 0
+[2026.12.08-02.16.31:928][193]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.16.33:332][389]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.16.40:670][557]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.16.59:864][562]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.17.50:934][739]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-02.17.51:264][739]ExtractablePersistence: Error: Could not find Augments or Definition for other module relic Id [PeelySprite_Variant_Galaxy]
+[2026.12.08-02.17.52:468][739]LogFort: Skipping preload for item definition type: Quest
+[2026.12.08-02.17.52:623][739]LogFort: AFortGameState::EndPlay - Ungregisterd [0] ManagedCharMovementComponents, [0] were nullptr
+[2026.12.08-02.18.06:279][549]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482624 (Heylaser) is applying variants from a live loadout that differs from the pass snapshot. Slots: LoadoutSlot.Contrails{pass=None live=Trails_ID_079_ZeroPoint}, LoadoutSlot.Glider{pass=None live=DefaultGlider}, LoadoutSlot.Pickaxe{pass=None live=DefaultPickaxe}, LoadoutSlot.Mimosa.Main{pass=None live=Companion_BloomScar}, LoadoutSlot.Sparks.Guitar{pass=None live=Sparks_Guitar_StunningMountain}, LoadoutSlot.Sparks.Bass{pass=None live=Sparks_Bass_Generic}, LoadoutSlot.Sparks.Drums{pass=None live=Sparks_Drum_Generic}, LoadoutSlot.Sparks.Microphone{pass=None live=Sparks_Mic_Generic}, LoadoutSlot.Sparks.Keyboard{pass=None live=Sparks_Keytar_Generic}, LoadoutSlot.Sparks.Aura{pass=None live=SparksAura_FallLeaves}, LoadoutSlot.Emote.0{pass=None live=EID_BeepBop}, LoadoutSlot.Emote.2{pass=None live=EID_Griddles}, LoadoutSlot.Emote.3{pass=None live=EID_RadarDigitGloom}, LoadoutSlot.Emote.5{pass=None live=EID_DuckTeacher_9IPLU}, LoadoutSlot.Wrap.5{pass=None live=Wrap_InflatoDodo}. Replacement pass queued: no
+[2026.12.08-02.19.48:092][721]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.20.51:746][772]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered.
+[2026.12.08-02.20.51:749][772]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered. also triggering OnPlayerPawnDied().Broadcast(PlayerDeathReport)
+[2026.12.08-02.20.51:768][773]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 0
+[2026.12.08-02.21.16:351][530]LogIris: Display:   Factory id: 5 name: NetEntityFactory class: NetEntityFactory
+[2026.12.08-02.21.16:614][560]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-02.21.16:692][560]LogFort: CreativeMnemonicMissingDiagnosis - AppendCreativeAttributesLevelSaveComponent - no valid creative analytics component
+[2026.12.08-02.21.17:432][560]LogGameFeatures: UnregisterSources /WeaponMods/WeaponMods.WeaponMods:GameFeatureAction_DataRegistrySource_0: Temporarily disabling data table /WeaponMods/DataTables/WeaponModOverrideData.WeaponModOverrideData
+[2026.12.08-02.21.18:399][560]LogFortTouchControls: Warning: [3ccd] Invalid PlayerController for key /Engine/Transient.FortEngine_2147482646:FortGameInstance_2147482646.WBP_BRGameUI_QuickbarPrimary_C_2147482644.WidgetTree_2147482641.AdditionalSlot.UseItemInputKey
+[2026.12.08-02.21.22:920][563]LogFort: AFortGameStateAthena::CheckAndAddMissedPlayerStatesToMaps(): Added missed player state to team and squad map, with UniqueId: MCP:25<ID>37, in team: 3 and squad: 1.
+[2026.12.08-02.21.23:025][563]LogFort: Skipping preload for item definition type: ChallengeBundleSchedule
+[2026.12.08-02.21.23:577][565]LogFort: AFortGameStateAthena::CheckAndAddMissedPlayerStatesToMaps(): Added missed player state to team and squad map, with UniqueId: MCP:08<ID>4e, in team: 10 and squad: 8.
+[2026.12.08-02.21.38:086][507]LogSparksSongDataDownloadManager: [3d4b] Removed 1 / 6 entries
+[2026.12.08-02.21.39:680][689]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.23.21:656][338]LogMaterial: Had to pass SMU back to game thread. Please fix material usage flag SplineMeshes on /Vega_Map/Maps/Vega_Terrain/_Generated_/24ZZ9C7IC7RGBH7VN46WRJJRA.Vega_Terrain:PersistentLevel.BP_BR_SplineMesh_2025_C_UAID_387C76498DCE740F03_adb78f7207bff6da_2102244693.NODE_AddSplineMeshComponent-2_5.MID_MAT_Black_0
+[2026.12.08-02.23.31:705][861]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.24.56:990][942]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.TurtlePecan.FirstStrike.WeaponMod.Optic.Holo' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.25.08:407][690]LogScript: Warning: Script Msg: Attempted to access index 0 from array 'K2Node_Event_ParticleComponents' of length 0 in '/Energy/GameplayCues/GCNL_Athena_Energy_ConstantRegen_Active.GCNL_Athena_Energy_ConstantRegen_Active_C:ExecuteUbergraph_GCNL_Athena_Energy_ConstantRegen_Active'!
+[2026.12.08-02.26.54:356][707]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.28.21:267][115]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.31.59:877][437]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.32.06:101][221]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.32.37:270][210]LogMaterial: Error: Loading a material resource None with an invalid ShaderMap!
+[2026.12.08-02.33.12:545][933]LogWeapon: Warning: [77cd] [B_TurtlePecan_CrownholderAR_C_2147482631] CachedSignificanceManager is nullptr, returning 1.0f.
+[2026.12.08-02.33.59:474][221]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.35.01:032][421]LogSparksSongPlayer: [3f24] stopping song (null)
+[2026.12.08-02.35.23:116][ 97]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-02.35.45:857][ 16]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.35.47:436][199]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered.
+[2026.12.08-02.35.47:438][199]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered. also triggering OnPlayerPawnDied().Broadcast(PlayerDeathReport)
+[2026.12.08-02.36.15:804][425]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482628 (SloppyLSX) unlocked LoadoutSlot.Emote.0 from its IAD placeholder while a customization pass is in flight (replacement pass queued=yes, entered slot processing=no, restarted=no)
+[2026.12.08-02.37.00:036][779]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 0
+[2026.12.08-02.37.01:413][918]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.37.16:003][872]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.37.41:280][544]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-02.37.42:063][544]LogGameFeatures: Display: Game feature 'KeysAndLocks' transitioned successfully. Ending state: Registered [Terminal, Registered]
+[2026.12.08-02.37.45:627][552]LogFortControllerComponentHabanero: [3cf7] Progress: Type: ranked-br, Current Habanero 6, Matchmaking Rank -1, Current Place 2147483647, Progress 0.85
+[2026.12.08-02.37.48:021][568]LogWidgetSlotting: [WidgetSlottingLeak] Registry AddWidgetHost: host=AthenaEquippedItemWidget_C_2147482642 tag=DynamicUI.HUD.Fort.Athena.EquippedItemInfo.Slot totalEntries=1
+[2026.12.08-02.37.48:893][581]LogConfig: Set CVar [[Sequencer.CameraCutPerPlayerController:1]]
+[2026.12.08-02.37.49:971][598]LogWeaponMod: [3ba5] removing mod asset bundles. previous num bundles 0
+[2026.12.08-02.37.49:971][598]LogWeaponMod: [3bae] adding mod asset bundles. Num mods added = 0, previous num bundles 0
+[2026.12.08-02.37.51:137][641]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482629 (toonssyy) is applying variants from a live loadout that differs from the pass snapshot. Slots: LoadoutSlot.Contrails{pass=None live=DefaultContrail}, LoadoutSlot.Glider{pass=None live=Glider_ID_110_TeriyakiFish}, LoadoutSlot.Pickaxe{pass=None live=DefaultPickaxe}, LoadoutSlot.Sparks.Guitar{pass=None live=Sparks_Guitar_Generic}, LoadoutSlot.Sparks.Bass{pass=None live=Sparks_Bass_Generic}, LoadoutSlot.Sparks.Drums{pass=None live=Sparks_Drum_Generic}, LoadoutSlot.Sparks.Microphone{pass=None live=Sparks_Mic_Generic}, LoadoutSlot.Sparks.Keyboard{pass=None live=Sparks_Keytar_Generic}, LoadoutSlot.Sparks.Aura{pass=None live=SparksAura_DiamondDust}, LoadoutSlot.Emote.0{pass=None live=EID_SpeedDial}, LoadoutSlot.Emote.1{pass=None live=EID_JanuaryBop}, LoadoutSlot.Emote.2{pass=None live=EID_Depart}, LoadoutSlot.Emote.3{pass=None live=EID_SlowClap}, LoadoutSlot.Emote.4{pass=None live=EID_Adoration}, LoadoutSlot.Emote.5{pass=None live=EID_Undead}, LoadoutSlot.Emote.6{pass=None live=EID_DuckTeacher_9IPLU}, LoadoutSlot.Emote.7{pass=None live=EID_CelebrationDance}, LoadoutSlot.Wrap.0{pass=None live=Wrap_CubicVice}, LoadoutSlot.Wrap.1{pass=None live=Wrap_272_HightowerTapas}, LoadoutSlot.Wrap.2{pass=None live=Wrap_272_HightowerTapas}, LoadoutSlot.Wrap.3{pass=None live=Wrap_272_HightowerTapas}, LoadoutSlot.Wrap.4{pass=None live=Wrap_272_HightowerTapas}, LoadoutSlot.Wrap.5{pass=None live=Wrap_272_HightowerTapas}, LoadoutSlot.Wrap.6{pass=None live=Wrap_272_HightowerTapas}. Replacement pass queued: no
+[2026.12.08-02.38.01:414][975]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.TurtlePecan.FirstStrike.WeaponMod.Optic.Holo' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.38.08:033][924]LogFortPerformance: Display: Creating new Performance Chart for phase: Athena_FlyingPhase
+[2026.12.08-02.38.08:760][ 32]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.38.18:225][357]LogIoStoreOnDemand: Writing 4.12 MiB to General CAS block 63
+[2026.12.08-02.38.37:843][111]LogSkeletalMesh: Error: Skeletal Mesh has overridden the default Skin Weights buffer during serialization, cannot set any other skin weight profile.
+[2026.12.08-02.41.05:258][ 54]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.41.22:019][651]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.41.22:057][657]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.41.22:726][759]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.41.22:883][783]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.41.46:813][559]LogFort: Native Action Role(ROLE_SimulatedProxy) Can't start Gameplay.Action.Player.Jump, already active!
+[2026.12.08-02.42.47:557][713]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.43.08:556][799]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-02.43.45:080][920]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered.
+[2026.12.08-02.43.45:081][920]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered. also triggering OnPlayerPawnDied().Broadcast(PlayerDeathReport)
+[2026.12.08-02.43.48:380][405]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 0
+[2026.12.08-02.43.49:983][634]LogParty: Verbose: Queueing RepData request 143 for FortPartyMember_2147482644. All required assets already loaded.
+[2026.12.08-02.44.03:089][580]LogFortPerformance: Display: Not sending game feedback.
+[2026.12.08-02.44.03:141][580]LogLoad: LoadMap: /Game/Maps/Frontend?closed
+[2026.12.08-02.44.06:318][580]LogCosmeticsFrameworkBudgeting: UBudgetCategoryManager::RegisterBudgetCategoryType: Inserted (Class: BP_BudgetCategory_Glider_C, Priority: 0) into stack for CategoryId BudgetCategory.Glider at index 0. Stack depth: 1
+[2026.12.08-02.44.08:713][588]LogPackageName: FPackageName: Mount point added: '../../Plugins/GameFeatures/Juno/JunoTM_SuperheroAcademy_Bldg/Content/' mounted to '/JunoTM_SuperheroAcademy_Bldg/'
+[2026.12.08-02.44.09:583][595]LogFlowProcessor: Initializing TryShowPlaytimeExpiredModal as Manual
+[2026.12.08-02.44.09:695][595]LogFlowProcessor: Activating ExecuteEmergentFlow.
+[2026.12.08-02.44.12:003][636]LogPluginManager: Mounting plugin localization for 'JunoTM_AirshipLeviathan_Bldg'...
+[2026.12.08-02.44.14:004][663]LogQos: Verbose: [UQosRegionManager::GetBestRegion] Best region: "NA"  (Current selected: "NA")
+[2026.12.08-02.44.14:333][667]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482636 (NONE) unlocked LoadoutSlot.Sparks.Bass from its IAD placeholder while a customization pass is in flight (replacement pass queued=no, entered slot processing=yes, restarted=no)
+[2026.12.08-02.44.28:061][ 30]LogFort: UFortLockerCategoryVM::ApplyCosmeticUsage Category: DelMarLockerCategory_Wheel_SUV, Applied usage to 1 of 3 items
+[2026.12.08-02.45.11:926][148]LogOnlineParty: Warning: MCP: Unable to extract namespace and key for SubGame
+[2026.12.08-02.46.08:843][704]LogFortMenu: Hiding menu /ThemedLocker/UI/MCL_ThemedLocker.MCL_ThemedLocker
+[2026.12.08-02.46.28:232][824]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-02.46.28:695][824]LogGameFeatures: Unloading 1 GFPs bKeepRegistered(1)
+[2026.12.08-02.46.28:929][824]ExtractablePersistence: Error: Could not find Augments or Definition for other module relic Id [GhostSprite_Variant_Gold]
+[2026.12.08-02.46.30:296][824]LogPackageName: Display: FPackageName: Mount point removed: '../../Plugins/GameFeatures/Juno/JunoTM_GenericMouldings_Bldg/Content/' unmounted from '/JunoTM_GenericMouldings_Bldg/'
+[2026.12.08-02.46.32:622][826]LogCustomDebugCommands: [3c0d] RegisterDebugCommand: Registered Command class: CustomKeyMatchCommand_PlayerGodMode  with command name: customkeymatchcommand.player.godmode.
+[2026.12.08-02.46.34:867][835]LogCore: Updating config from took 0.000260 seconds and reloaded 2 objects
+[2026.12.08-02.46.35:945][847]LogDataTable: Warning: UDataTable::FindRow : '' requested row 'TextToSpeechSecondaryAction' not in DataTable '/FortUILibrary/Input/InputActionDataTable.InputActionDataTable'.
+[2026.12.08-02.46.35:991][848]LogFortCosmetics: Display: [33df] CustomPlayerComponent not found for Pawn (BP_PlayerPawn_Athena_Phoebe_C_2147482615), skipping customization as potential part alterations require it.
+[2026.12.08-02.46.36:434][849]LogFort: AFortGameStateAthena::CheckAndAddMissedPlayerStatesToMaps(): Added missed player state to team and squad map, with UniqueId: MCP:c8<ID>2a, in team: 14 and squad: 12.
+[2026.12.08-02.47.43:305][715]LogFortCosmetics: [3baf] Attempting to lock Slot [LoadoutSlot.Pickaxe] with Placeholder [DefaultPickaxe], but we already have a Desired [Pickaxe_JigsawWaste] Item locked.
+[2026.12.08-02.49.33:007][795]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.50.36:671][ 81]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-02.54.13:354][964]LogAbilitySystem: Error: ~FGameplayTagChangedEventWrapperSpec: our bound spec is being destroyed but we still have 1 delegate bindings bound to the ASC on 'FortPlayerStateAthena_2147482595' via 'None'! Please cache off the Bound delegate handle and unbind it when finished.
+[2026.12.08-02.56.44:612][878]LogDynamicUI: Warning: Tried to Remove a Scene that is not active: UIScene_GliderReleaseUI_AerialFeedback [FortLocalPlayer_2147482646]
+[2026.12.08-02.59.26:086][460]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-03.00.00:383][583]LogDynamicUI: Warning: Tried to Remove a Scene that is not active: UIScene_BloomingPledge_SuingClock [FortLocalPlayer_2147482646]
+[2026.12.08-03.02.33:440][270]LogStaticMesh: [Ascender] Mesh is marked for CPU read.
+[2026.12.08-03.04.02:264][186]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 0
+[2026.12.08-03.04.02:328][188]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered.
+[2026.12.08-03.04.02:329][188]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered. also triggering OnPlayerPawnDied().Broadcast(PlayerDeathReport)
+[2026.12.08-03.04.45:906][878]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482627 (CaptainSheldon) is applying variants from a live loadout that differs from the pass snapshot. Slots: LoadoutSlot.Contrails{pass=None live=Contrail_MuffinLadle}, LoadoutSlot.Glider{pass=None live=Glider_MoosePorch}, LoadoutSlot.Pickaxe{pass=None live=DefaultPickaxe}, LoadoutSlot.Sparks.Guitar{pass=None live=Sparks_MuffinLadle_Guitar}, LoadoutSlot.Sparks.Bass{pass=None live=Sparks_Bass_DarkStance}, LoadoutSlot.Sparks.Drums{pass=None live=Sparks_MarkerDeer_DrumKit}, LoadoutSlot.Sparks.Microphone{pass=None live=Sparks_Mic_LiquidMetal}, LoadoutSlot.Sparks.Keyboard{pass=None live=Sparks_Keytar_SpringBreak}, LoadoutSlot.Sparks.Aura{pass=None live=SparksAura_Party}, LoadoutSlot.Emote.0{pass=None live=EID_TollBridge}, LoadoutSlot.Emote.1{pass=None live=EID_Coronet}, LoadoutSlot.Emote.2{pass=None live=EID_Psychic_7SO2Z}, LoadoutSlot.Emote.3{pass=None live=EID_Jovial}, LoadoutSlot.Emote.4{pass=None live=EID_LittleEgg_69OX0}, LoadoutSlot.Emote.5{pass=None live=EID_ArmyBunny}, LoadoutSlot.Emote.6{pass=None live=EID_QuickBurst}, LoadoutSlot.Emote.7{pass=None live=EID_PiperShelf}, LoadoutSlot.Wrap.0{pass=None live=Wrap_SageTwig}, LoadoutSlot.Wrap.1{pass=None live=Wrap_SageTwig}, LoadoutSlot.Wrap.2{pass=None live=Wrap_SageTwig}, LoadoutSlot.Wrap.3{pass=None live=Wrap_SageTwig}, LoadoutSlot.Wrap.4{pass=None live=Wrap_SageTwig}, LoadoutSlot.Wrap.5{pass=None live=Wrap_SageTwig}, LoadoutSlot.Wrap.6{pass=None live=Wrap_SageTwig}. Replacement pass queued: no
+[2026.12.08-03.05.18:556][ 11]LogCore: Error: Hitch detected on gamethread (frame hasn't finished for   300.33ms):
+[2026.12.08-03.05.32:727][376]LogStateGraph: [ClientJoin(<ID>).WaitForParty] Starting node
+[2026.12.08-03.05.33:464][415]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-03.05.33:465][415]LogQuest: QuestSubsystem::OnWorldBeginTearDown - releasing 0 collection(s) and 0 filter(s) for world 'Vega_Terrain' before cleanup GC.
+[2026.12.08-03.05.35:397][415]LogFort: Skipping preload for item definition type: Quest
+[2026.12.08-03.05.36:931][415]LogUIActionRouter: Display: 	InputMode: Previous (None), New (ECommonInputMode::Game)
+[2026.12.08-03.05.38:221][431]LogHealthSnapshot: Games Played: 6
+[2026.12.08-03.05.38:405][432]LogFort: Skipping preload for item definition type: Weapon
+[2026.12.08-03.05.40:645][450]LogHotfixManager: Reloading config for 0 changed classes took 0.000000 seconds reloading 0 objects
+[2026.12.08-03.05.41:444][459]SelectedIslandViewModelLog: Skipping island's settings button and download progress refresh as not in the front end
+[2026.12.08-03.05.42:007][463]LogSocialChatManager: [3b40] [00007FF0D125D540] Joined ChannelName:NA.Any.<ID>.5 Conversation:07jyvAiifZlZ9kTbFaEUnH02 - still waiting for confirmation
+[2026.12.08-03.05.46:649][518]LogTextChatVM: [3776] [00007FED93026400] Restriction:Unrestricted
+[2026.12.08-03.05.46:966][525]LogFortLoadingScreen: LoadingScreenConsoleVariableSetup Restore wp.Runtime.MaxLoadingStreamingCells from 0 to 4
+[2026.12.08-03.06.01:173][316]LogMusicEvent: Warning: UMusicEventSubsystem::ChangeEventCategory: EventInstance not found for Component playing SC_EmoteFoley_Dazzle_Loop
+[2026.12.08-03.06.12:531][ 31]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482632 (BlueFlame1704) is applying variants from a live loadout that differs from the pass snapshot. Slots: LoadoutSlot.Contrails{pass=None live=Trails_ID_097_HightowerSpeedlines}, LoadoutSlot.Glider{pass=None live=Umbrella_MatteBlack}, LoadoutSlot.Pickaxe{pass=None live=DefaultPickaxe}, LoadoutSlot.Mimosa.Main{pass=None live=Companion_CaninePack}, LoadoutSlot.Sparks.Guitar{pass=None live=Sparks_Guitar_Generic}, LoadoutSlot.Sparks.Bass{pass=None live=Sparks_Bass_Generic}, LoadoutSlot.Sparks.Drums{pass=None live=Sparks_Drum_Generic}, LoadoutSlot.Sparks.Microphone{pass=None live=Sparks_Mic_Generic}, LoadoutSlot.Sparks.Keyboard{pass=None live=Sparks_Keytar_Generic}, LoadoutSlot.Sparks.Aura{pass=None live=SparksAura_Default}, LoadoutSlot.Emote.0{pass=None live=EID_CeremonialGuard}, LoadoutSlot.Emote.1{pass=None live=EID_SwimDance}, LoadoutSlot.Emote.2{pass=None live=EID_WristFlick}, LoadoutSlot.Emote.3{pass=None live=EID_Bendy}, LoadoutSlot.Emote.4{pass=None live=EID_Saxophone}, LoadoutSlot.Emote.5{pass=None live=EID_Celebration}, LoadoutSlot.Wrap.0{pass=None live=Wrap_MadameMothA}, LoadoutSlot.Wrap.1{pass=None live=Wrap_MadameMothA}, LoadoutSlot.Wrap.2{pass=None live=Wrap_MadameMothA}, LoadoutSlot.Wrap.3{pass=None live=Wrap_MadameMothA}, LoadoutSlot.Wrap.4{pass=None live=Wrap_MadameMothA}, LoadoutSlot.Wrap.5{pass=None live=Wrap_MadameMothA}, LoadoutSlot.Wrap.6{pass=None live=Wrap_MadameMothA}. Replacement pass queued: no
+[2026.12.08-03.06.51:544][700]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-03.06.54:805][207]LogDynamicUI: Warning: Tried to Remove a Scene that is not active: UIScene_BloomingPledge_SuingClock [FortLocalPlayer_2147482646]
+[2026.12.08-03.07.14:678][220]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-03.07.47:109][ 45]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.Auto.TurtlePecan.WeaponMod.Mag.Standard' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-03.08.11:961][945]LogStateDrivenActor: [3d30] Stopping, reason: 'EEndPlayReason::RemovedFromWorld'
+[2026.12.08-03.08.14:431][329]LogMatchmakingConfig: Warning: [FMatchmakingConfigPrivate::SetValue] Conditional override rewrites the Default of /Fortnite.com/Matchmaking:RatingServiceType (declared type String); the value is stored as a string regardless of that type.
+[2026.12.08-03.10.25:668][135]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Assault.TurtlePecan.FirstStrike.WeaponMod.Optic.Holo' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-03.10.26:785][312]LogDataTable: Warning: UDataTable::FindRow : '3c60' requested row 'Item.Weapon.Ranged.Marksman.WeaponMod.Optic.Thermal' not in DataTable '/WeaponMods/DataTables/WeaponModAttributes.WeaponModAttributes'.
+[2026.12.08-03.12.03:897][418]LogMovieScene: Initializing a legacy player for sequence 'FadeOut_INST'.
+[2026.12.08-03.14.08:487][232]LogAbilitySystem: Warning: Attempting to predict Gameplay.Status.DBNO.TrendConcentrate.Roll.FrontLeft tag addition, but potentially non-replicated tag already exists
+[2026.12.08-03.22.04:047][417]LogElectraPlayer: [116] Playback started at play position 489.398
+[2026.12.08-03.22.53:052][622]LogFort: [6ecb] MovementModeExtension: Can't push extension
+[2026.12.08-03.22.59:837][600]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 1
+[2026.12.08-03.23.03:961][184]MatchmakingLog: [27f0] DwilkzTTV has updated matchmaking info:
+[2026.12.08-03.23.44:728][709]LogDynamicUI: Warning: Tried to Remove a Scene that is not active: UIScene_SpriteExtraction_AcquisitionToast [FortLocalPlayer_2147482646]
+[2026.12.08-03.23.44:883][734]LogDynamicUI: Warning: Tried to Remove a Scene that is not active: UIScene_SpriteExtraction_InventoryInspectPreview [FortLocalPlayer_2147482646]
+[2026.12.08-03.23.46:097][916]LogFortPerformance: Warning: Bad Match Attribute: RandomCsv: false
+[2026.12.08-03.23.46:147][916]LogLoad: LoadMap: 10.0.0.1:9000/Vega_Map/Maps/Vega_Terrain?EncryptionToken=<TOKEN>?VerseURI=/Fortnite.com/GameFeatures/BRRoot?game=/Game/Athena/Athena_GameMode.Athena_GameMode_C
+[2026.12.08-03.23.46:755][916]LogGameFeatures: UnregisterSources /GrindRail/GrindRail.GrindRail:FortGameFeatureAction_VersionedAction_0.GameFeatureAction_DataRegistrySource_0: Temporarily disabling curve table /GrindRail/DataTables/GrindRailGameData.GrindRailGameData
+[2026.12.08-03.23.49:087][916]LogCosmeticsFrameworkBudgeting: UBudgetCategoryManager::RegisterBudgetCategoryType: New stack head for CategoryId BudgetCategory.Shoes. Performing activation handover. Existing candidates: 0
+[2026.12.08-03.23.50:927][935]LogEOSVoiceChat: [00007FEF514BF560] SetSetting - NumMaxSkippingChecks - Parameter: 0
+[2026.12.08-03.23.59:721][730]LogEOSSDK: LogEOSRTC: [Core] Starting recording is successful
+[2026.12.08-03.25.22:661][483]LogFortPickup: Warning: [29a0] called with invalid PickupLocationData.TossState: (0).
+[2026.12.08-03.27.14:094][ 45]LogScript: Warning: Script Msg: Attempted to access index 0 from array 'K2Node_Event_ParticleComponents' of length 0 in '/Energy/GameplayCues/GCNL_Athena_Energy_ConstantRegen_Active.GCNL_Athena_Energy_ConstantRegen_Active_C:ExecuteUbergraph_GCNL_Athena_Energy_ConstantRegen_Active'!
+[2026.12.08-03.29.56:486][933]LogFortGameUI: ReloadRegionHighlightTextures: quest channel [], marker channel [] -> 0 texture(s) to load
+[2026.12.08-03.31.21:069][714]LogWeapon: Warning: [77cd] [B_TurtlePecan_CrownholderAR_C_2147482627] CachedSignificanceManager is nullptr, returning 1.0f.
+[2026.12.08-03.32.08:208][ 72]LogFort: ClientSendEndBattleRoyaleMatchForPlayer_Implementation: 0
+[2026.12.08-03.32.08:219][ 72]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered.
+[2026.12.08-03.32.08:220][ 72]LogFort: Warning: AFortPlayerControllerAthena::FixupInvalidRespawnVisuals has been triggered. also triggering OnPlayerPawnDied().Broadcast(PlayerDeathReport)
+[2026.12.08-03.32.15:718][205]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482618 (Jacobsawwww) unlocked LoadoutSlot.Wrap.2 from its IAD placeholder while a customization pass is in flight (replacement pass queued=yes, entered slot processing=no, restarted=no)
+[2026.12.08-03.32.23:099][348]LogFortCosmetics: [FORT-1144486] Pawn PlayerPawn_Athena_C_2147482614 (TDHaze420) unlocked LoadoutSlot.Emote.6 from its IAD placeholder while a customization pass is in flight (replacement pass queued=yes, entered slot processing=no, restarted=no)
+[2026.12.08-03.32.32:959][859]LogLoad: LoadMap: /Game/Maps/Frontend?closed
+[2026.12.08-03.32.35:606][859]LogStreaming: Warning: CreateExport: /DebugUI/BP_SelectedIslandInfo (0xF3420DFACAEEF9BE) /DebugUI/BP_SelectedIslandInfo (0xF3420DFACAEEF9BE) - Skipped failed export BP_SelectedIslandInfo_C
+[2026.12.08-03.32.36:493][864]LogTeamPedestal: Verbose: AFortTeamMemberPedestal - Constructing pedestal ChildActor1_GEN_VARIABLE_TeamMemberPedestal_C_CAT_13, with assigned member index -1, visual order index -1
+[2026.12.08-03.32.36:576][864]LogTeamPedestal: Verbose: AFortTeamMemberPedestal::BeginPlay - Pedestal ChildActor1_GEN_VARIABLE_TeamMemberPedestal_C_CAT_5 Adding nameplate TeamMemberNameplateWrapper_C /Engine/Transient.FortEngine_2147482646:FortGameInstance_2147482646.TeamMemberNameplateWrapper_C_2147482639
+[2026.12.08-03.32.36:684][865]LogGameFeatures: Display: Game feature 'PlayerBoons' transitioned successfully. Ending state: Loaded [Loaded, Active]
+[2026.12.08-03.32.36:794][867]LogFortPlayerRegistration: BindToState(AFortPlayerState* State) trying to initialize ability system actor
+[2026.12.08-03.32.36:906][868]LogGameFeatures: Display: Game feature 'DynamicCapsuleContent' transitioned successfully. Ending state: Loaded [Loaded, Active]
+[2026.12.08-03.32.39:591][921]LogHotfixManager: Reloading config for 0 changed classes took 0.000000 seconds reloading 0 objects
+[2026.12.08-03.32.48:946][800]LogJamMusicSlot: [38b8] MusicSlot 2 Resetting our LinkCodeRef 0x0000000000000000
+[2026.12.08-03.33.03:770][511]LogFortCosmeticLoadouts: 3c1a: No entry exists for Slot (LoadoutSlot.ExtraPart).
+[2026.12.08-03.33.09:946][226]LogIoStoreOnDemand: Writing 4.13 MiB to General CAS block 52
+[2026.12.08-03.33.30:188][614]LogTeamPedestal: Verbose: AFortTeamMemberPedestal::SetTeamMember - Assigning Team Member NULL (NULL) to pedestal ChildActor2_GEN_VARIABLE_TeamMemberPedestal_C_CAT_14 (VisualOrderIndex:0). Pedestal was empty = 1
+[2026.12.08-03.33.52:547][182]LogParty: Verbose: [USocialParty::HandleUpdatePartyConfigComplete] Success updating Party Config for V2:Local_<ID> - OssParty Configuration:JoinRequestAction(Manual) RemoveOnDisconnect(1) Publish(Anyone) Chat(1) Invite(Anyone) Accepting(1) Not Accepting Reason(0) MaxMembers: 16 Nickname:  Description:  Password: not set
+[2026.12.08-03.34.09:582][754]LogExit: Exiting.

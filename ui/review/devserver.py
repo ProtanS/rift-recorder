@@ -11,6 +11,16 @@ Python stdlib only. Serves, under a random token like the exe:
 Notes and Keep live in memory (lost when it stops). Window actions are only logged.
 
   python3 ui/review/devserver.py [--port 8765] [--token <32 hex>] [--empty] [--real] [--recorder idle|recording|unknown] [--video f]
+                                [--rec off|idle|recording-league|recording-fortnite|finishing|notrunning|missing] [--no-fortnite-found]
+/api/recorder (contract CONTRACT-fortnite-onoff.md) is mocked: the state comes from --rec, or per page from ?rec=<state> in the
+page's own URL (read from the Referer header, so the UI needs no test hook; also ?fnfound=0), and follows the mock settings:
+recording.enabled false = "off", the recording game switched off = "finishing" for 3 s then "idle" (as the recorder would).
+/api/update (contract "Auto-update"): --upd none|ready-manual|ready-auto|restart|applied|error or ?upd= in the page URL;
+POST /api/update/apply turns "ready" into "applied" 3 s later (the recorder on the new version, this window still old);
+POST /api/update/relaunch is logged and makes this "window" the new version. ?upd=ready-manual also sets updates.auto false.
+/api/feedback (contract "Feedback box"): GET .../diagnostics = a mock attachment; POST answers after --fb ok|slow|fail|429
+(or ?fb= in the page URL): slow = 4 s then ok, fail = {"ok":false,"error"} (502), 429 = too many reports. Reports are logged.
+Two Fortnite recordings (sidecar game "fortnite", events with kills, knocks, a knocked and deaths) are in every non-empty library.
 --real adds Jason's 9 real games of 2026-12-01/02 (fixtures/raw/wave3: ranked solo 420 x3, flex 440 x3, ARAM Mayhem 2400 x3;
 player names scrubbed) and two MOCK stat-less files: a flex game whose sidecar has the recorder's queue field (client closed)
 and a Practice Tool clip (sidecar queue 3140), so the library's queue/mode separation can be judged with real numbers.
@@ -83,6 +93,26 @@ class Store:
                       "kept": False, "sizeBytes": clip, "modified": "2026-11-28T20:12:40", "sidecar": None, "match": None},
             "game": None, "timeline": None, "me": None, "lcu": "not-found"}
         self.busy = set()       # ids that answer 409 to keep (add one with --busy)
+        # MOCK Fortnite recordings (contract 2026-12-08): no match data; events = deaths from the log, kills / knocks from the replay
+        # (t, kind, weapon, credited): exactly one event per elim the game counts has credited true; "fortnite" = the game's own numbers
+        for when, dur, marks, events, summary in [
+                ("2026-12-07 21-05", 1412, [300.5], [(212.0, "knock", "Striker Pump Shotgun", None), (213.4, "kill", "Striker Pump Shotgun", True),
+                                                    (655.8, "knock", "Hammer Assault Rifle", True), (660.2, "kill", "Hammer Assault Rifle", False),
+                                                    (902.1, "knocked", None, None), (1388.2, "death", None, None),
+                                                    (1101.0, "kill", "Hammer Assault Rifle", True), (1150.6, "kill", None, False)], {"elims": 3, "placement": 4}),
+                ("2026-12-07 20-31", 645, [], [(212.4, "death", None, None), (598.0, "death", None, None)], None)]:   # no replay data
+            fid = f"{when} Fortnite"
+            name = fid + ".mp4"
+            self.games[fid] = {
+                "entry": {"id": fid, "matchId": None, "path": "Fortnite/" + name, "folder": "Fortnite", "kept": False, "sizeBytes": clip,
+                          "modified": when[:10] + "T" + when[11:].replace("-", ":") + ":00", "game": "fortnite",
+                          "sidecar": {"match_id": "", "champion": "Fortnite", "recorded": when, "duration_s": dur, "loading_trimmed": False,
+                                      "queue": 0, "game": "fortnite", "original": name, "marks": [{"t": m, "game_s": m} for m in marks],
+                                      "events": sorted([dict({"t": t, "kind": k}, **({"weapon": w} if w else {}), **({"credited": c} if c is not None else {}))
+                                                        for t, k, w, c in events], key=lambda x: x["t"]),
+                                      **({"fortnite": summary} if summary else {})},
+                          "match": None},
+                "game": None, "timeline": None, "me": None, "lcu": "not-found"}
 
     def add_real(self):
         """--real: the 9 real cached games (fixtures/raw/wave3) + two MOCK stat-less files that carry a sidecar queue."""
@@ -239,6 +269,20 @@ class Handler(BaseHTTPRequestHandler):
         with STORE.lock:
             if seg == ["library"] and verb == "GET":
                 return self.send_json(STORE.library())
+            if seg == ["update"] and verb == "GET":
+                return self.send_json(update_reply(self.headers.get("Referer") or ""))
+            if seg == ["update", "apply"] and verb == "POST":
+                UPD["applyAt"] = time.time() + 3
+                return self.send_json({"ok": True})
+            if seg == ["update", "relaunch"] and verb == "POST":
+                WINDOW_LOG.append("update/relaunch"); UPD["review"] = UPD["current"]
+                return self.send_json({"ok": True})
+            if seg == ["feedback", "diagnostics"] and verb == "GET":
+                return self.send_json({"text": MOCK_DIAG, "bytes": len(MOCK_DIAG.encode())})
+            if seg == ["feedback"] and verb == "POST":
+                return self.feedback(self.headers.get("Referer") or "")
+            if seg == ["recorder"] and verb == "GET":
+                return self.send_json(recorder_reply(self.headers.get("Referer") or ""))
             if seg == ["status"] and verb == "GET":
                 return self.send_json({"recorder": ARGS.recorder, "version": "devserver"})
             if seg == ["settings"] and verb == "GET":
@@ -311,26 +355,49 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(WINDOW_LOG)
         return self.error(404 if verb == "GET" else 405, "no such endpoint")
 
+    def feedback(self, referer):
+        from urllib.parse import parse_qs
+        b = self.body()
+        if not isinstance(b, dict) or b.get("kind") not in ("bug", "suggestion") or not isinstance(b.get("text"), str) or not b["text"].strip() \
+                or len(b["text"]) > 4000 or len(str(b.get("name") or "")) > 80 or not isinstance(b.get("diagnostics"), bool):
+            return self.send_json({"ok": False, "error": "bad report"}, 400)
+        mode = (parse_qs(urlsplit(referer).query).get("fb") or [ARGS.fb])[0]
+        FEEDBACK_LOG.append(b)
+        sys.stderr.write("feedback (%s): %s\n" % (mode, json.dumps(b)[:200]))
+        if mode == "slow":
+            STORE.lock.release()
+            try:
+                time.sleep(4)
+            finally:
+                STORE.lock.acquire()
+        if mode == "fail":
+            return self.send_json({"ok": False, "error": "the feedback server didn't answer in 15 s. Check your internet connection."}, 502)
+        if mode == "429":
+            return self.send_json({"ok": False, "error": "too many reports from this PC in the last hour. Try again later."}, 429)
+        return self.send_json({"ok": True})
+
     do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = lambda self: self.route()
 
 
 DEFAULT_SETTINGS = {
     "v": 1,
-    "recording": {"home": "", "leagueFolder": "", "championCapGB": 200, "unrankedKeep": 3,
+    "recording": {"home": "", "leagueFolder": "", "championCapGB": 200, "unrankedKeep": 3, "enabled": True,
+                  "games": {"league": True, "fortnite": True}, "fortniteCapGB": 100,
                   "recordQueues": {"rankedSolo": True, "rankedFlex": True, "normal": True, "aram": True, "arena": True, "other": True},
                   "markKey": "F3", "trimLoadingScreen": True},
     "video": {"cq": 22, "maxMbps": 12, "fps": 60, "keyframeSeconds": 1},
     "audio": {"spotifyExe": "Spotify.exe", "discordExe": "Discord.exe", "micInMix": True},
     "integrations": {"streamConsolePing": False, "fpsLog": False, "alertCommand": ""},
+    "updates": {"auto": True},
     "review": {"leadDeath": 8, "leadKill": 5, "leadNote": 3, "leadMark": 10, "defaultAudio": "Mix", "defaultSpeed": 1,
                "timelineInFullscreen": False, "openOn": "library"},
 }
 SETTINGS = json.loads(json.dumps(DEFAULT_SETTINGS))   # the fake settings.json, in memory
 # keys the fake "installed recorder" honours (the rest get the "recorder update needed" tag)
-RECORDER_READS = ["recording.home", "recording.championCapGB", "recording.unrankedKeep", "recording.recordQueues",
+RECORDER_READS = ["recording.enabled", "recording.games", "recording.fortniteCapGB", "recording.home", "recording.championCapGB", "recording.unrankedKeep", "recording.recordQueues",
                   "recording.markKey", "recording.trimLoadingScreen", "video.cq", "video.maxMbps", "video.fps",
                   "audio.micInMix", "integrations.streamConsolePing"]   # not listed: keyframeSeconds, the two exe names, alertCommand, fpsLog
-RANGES = {"recording.championCapGB": (20, 4000), "recording.unrankedKeep": (0, 50), "video.cq": (15, 35), "video.maxMbps": (4, 60),
+RANGES = {"recording.championCapGB": (20, 4000), "recording.fortniteCapGB": (10, 4000), "recording.unrankedKeep": (0, 50), "video.cq": (15, 35), "video.maxMbps": (4, 60),
           "video.keyframeSeconds": (1, 4), "review.leadDeath": (0, 30), "review.leadKill": (0, 30), "review.leadNote": (0, 30), "review.leadMark": (0, 30)}
 
 
@@ -369,7 +436,7 @@ def validate_settings(b):
     for k in ("audio.spotifyExe", "audio.discordExe"):
         if not isinstance(get(k), str) or not get(k).strip():
             return k, "can't be empty"
-    for k in ("recording.trimLoadingScreen", "audio.micInMix", "integrations.streamConsolePing", "integrations.discordAlerts", "review.timelineInFullscreen"):
+    for k in ("recording.enabled", "recording.games.league", "recording.games.fortnite", "recording.trimLoadingScreen", "audio.micInMix", "integrations.streamConsolePing", "review.timelineInFullscreen", "updates.auto"):   # discordAlerts retired (fpsLog / alertCommand since public-prep)
         if not isinstance(get(k), bool):
             return k, "must be on or off"
     if get("review.defaultAudio") not in ("Mix", "Game", "Game+Discord", "Game+Spotify", "Game+Spotify+Discord"):
@@ -383,6 +450,75 @@ def validate_settings(b):
 
 def settings_reply():
     return {"settings": SETTINGS, "defaults": DEFAULT_SETTINGS, "path": "C:\\Users\\player\\.rift-recorder\\settings.json", "recorderReads": RECORDER_READS}
+
+
+REC = {"base": "idle", "since": time.time() - 872, "stopped": {}}   # stopped: game -> when it was switched off mid-recording
+
+
+def recorder_reply(referer):
+    """GET /api/recorder: the status file's JSON + running (contract). ?rec= / ?fnfound= in the page URL override --rec."""
+    from urllib.parse import parse_qs
+    q = parse_qs(urlsplit(referer).query)
+    base = (q.get("rec") or [ARGS.rec])[0]
+    found = (q.get("fnfound") or ["0" if ARGS.no_fortnite_found else "1"])[0] != "0"
+    if base == "missing":
+        return {"running": False}
+    if base != REC["base"]:
+        REC.update(base=base, since=time.time() - (872 if base.startswith("recording") else 4), stopped={})
+    r = SETTINGS.get("recording", {})
+    enabled, games = bool(r.get("enabled", True)), dict(r.get("games") or {"league": True, "fortnite": True})
+    state, game, since = base, None, REC["since"]
+    if base.startswith("recording-"):
+        state, game = "recording", base.split("-", 1)[1]
+        if not enabled or not games.get(game, True):      # switched off mid-game: stop and save (finishing), then idle
+            t = REC["stopped"].setdefault(game, time.time())
+            state, since = ("finishing", t) if time.time() - t < 3 else ("idle", t + 3)
+        else:
+            REC["stopped"].pop(game, None)
+    if base == "finishing":
+        game = "league"
+    if not enabled and state in ("idle", "recording", "finishing") and state != "finishing":
+        state, game = "off", None
+    running = base != "notrunning"
+    return {"v": 1, "pid": 4242, "updated": int(time.time() * 1000) - (400_000 if not running else 300), "state": state,
+            "game": game if state in ("recording", "finishing") else None, "since": int(since * 1000), "enabled": enabled,
+            "games": {"league": bool(games.get("league", True)), "fortnite": bool(games.get("fortnite", True))},
+            "fortniteFound": found, "running": running}
+
+
+NOTES = ("## Recorder on/off\nA **Recorder** menu in the title bar: switch recording off, or just League or just Fortnite.\n\n"
+         "## Fortnite\n- Records each match, four audio tracks\n- Elims, knocks and deaths on the timeline (`D` = next death)\n\n"
+         "<img src=x onerror=alert(1)> [Release page](https://github.com/ProtanS/rift-recorder/releases)")
+UPD = {"base": None, "current": "0.2.0", "review": "0.2.0", "applyAt": None, "appliedAt": None}
+FEEDBACK_LOG = []
+MOCK_DIAG = ("rift-recorder diagnostics (MOCK)\nrecorder 0.2.0 · review 0.2.0 · Windows 11 build 26100 · NVIDIA GeForce RTX 4070\n\n"
+             "settings.json\n{\"recording\": {\"enabled\": true}, \"integrations\": {\"alertCommand\": \"\"}}\n\n"
+             "recorder.log (last 300 lines)\n21:58:03 recording started: %USERPROFILE%\\Videos\\Rift Recorder\\.recording\\x.mp4\n"
+             "review.log (last 100 lines)\n22:30:11 opened as <user>")
+
+
+def update_reply(referer):
+    """GET /api/update: update.json + reviewVersion (contract "Auto-update")."""
+    from urllib.parse import parse_qs
+    base = (parse_qs(urlsplit(referer).query).get("upd") or [ARGS.upd])[0]
+    if base != UPD["base"]:
+        UPD.update(base=base, current="0.3.0" if base in ("restart", "applied") else "0.2.0", review="0.3.0" if base == "applied" else "0.2.0",
+                   applyAt=None, appliedAt=int(time.time() * 1000) - 60000 if base in ("restart", "applied") else None)
+        if base == "ready-manual":
+            SETTINGS.setdefault("updates", {})["auto"] = False
+    if UPD["applyAt"] and time.time() >= UPD["applyAt"]:
+        UPD.update(applyAt=None, current="0.3.0", appliedAt=int(time.time() * 1000))
+    state = "none"
+    if UPD["appliedAt"]:
+        state = "applied"
+    elif base in ("ready-manual", "ready-auto"):
+        state = "ready"
+    elif base == "error":
+        state = "error"
+    return {"v": 1, "current": UPD["current"], "latest": "0.3.0" if state in ("ready", "applied") else None, "state": state,
+            "notes": NOTES if state in ("ready", "applied") else "", "lastCheck": int(time.time() * 1000) - 3 * 3600_000,
+            "error": "GitHub didn't answer (timed out after 15 s)" if state == "error" else None,
+            "appliedFrom": "0.2.0" if UPD["appliedAt"] else None, "appliedAt": UPD["appliedAt"], "reviewVersion": UPD["review"]}
 
 
 TRACKS = {}
@@ -409,6 +545,11 @@ if __name__ == "__main__":
     ap.add_argument("--empty", action="store_true", help="an empty library (first run)")
     ap.add_argument("--real", action="store_true", help="add the 9 real games of 2026-12-01/02 + 2 mock queue-only files")
     ap.add_argument("--recorder", default="idle", choices=["idle", "recording", "unknown"])
+    ap.add_argument("--rec", default="idle", choices=["off", "idle", "recording-league", "recording-fortnite", "finishing", "notrunning", "missing"],
+                    help="the mocked /api/recorder state (a page's ?rec= overrides it)")
+    ap.add_argument("--upd", default="none", choices=["none", "ready-manual", "ready-auto", "restart", "applied", "error"], help="the mocked /api/update state")
+    ap.add_argument("--fb", default="ok", choices=["ok", "slow", "fail", "429"], help="how the mocked POST /api/feedback answers")
+    ap.add_argument("--no-fortnite-found", action="store_true", help="/api/recorder says fortniteFound false")
     ap.add_argument("--video", default=CLIP, help="file served as every recording (default: the demo clip)")
     ap.add_argument("--busy", action="append", default=[], help="game id whose Keep answers 409")
     ARGS = ap.parse_args()

@@ -54,6 +54,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let _ = std::fs::create_dir_all(&cfg.paths.originals);
     applog::init(&cfg.log_file, cfg.console);
     crate::crashlog::install();
+    // a previous update left *.old files next to the exe (it was running then): delete them now
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        rift_update::cleanup_old(&dir);
+    }
     // a panic in any thread leaves its text and place in the log (the threads that matter also catch it)
     std::panic::set_hook(Box::new(|info| {
         let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
@@ -68,11 +72,29 @@ pub fn run(args: &[String]) -> Result<(), String> {
         applog::warn(&format!("CoIncrementMTAUsage failed: {e}"));
     }
     // single instance, as recorder.py: a TCP port nobody else uses
-    let _guard = match TcpListener::bind(("127.0.0.1", cfg.lock_port)) {
-        Ok(l) => l,
-        Err(_) => {
-            applog::info(&format!("already running (port {})", cfg.lock_port));
-            return Ok(());
+    // (just after an update the old process may still be quitting: retry for ~10 s before giving up)
+    let _guard = {
+        let tries = if cfg.after_update { 40 } else { 1 };
+        let mut bound = None;
+        for i in 0..tries {
+            match TcpListener::bind(("127.0.0.1", cfg.lock_port)) {
+                Ok(l) => {
+                    if i > 0 {
+                        applog::info(&format!("single-instance port free after {} ms", i * 250));
+                    }
+                    bound = Some(l);
+                    break;
+                }
+                Err(_) if i + 1 < tries => std::thread::sleep(Duration::from_millis(250)),
+                Err(_) => {}
+            }
+        }
+        match bound {
+            Some(l) => l,
+            None => {
+                applog::info(&format!("already running (port {})", cfg.lock_port));
+                return Ok(());
+            }
         }
     };
     applog::info(&format!(
@@ -110,9 +132,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let ff = workers::resolve_ff();
     applog::info(&format!("ffmpeg: {}, ffprobe: {}", ff.ffmpeg.display(), ff.ffprobe.display()));
     if !ff.missing.is_empty() {
-        let text = format!("{} not found on PATH: review copies cannot be made until it is installed", ff.missing.join(" and "));
-        applog::error(&text);
-        alerter.raise("ffmpeg-missing", &text);
+        // FFmpeg is optional (review copies are off; tracks and durations are read in Rust): no alert, one line saying what
+        // would still use it
+        applog::info(&format!(
+            "{} not on PATH: fine. Only cutting a long loading screen out of a job queued by an older version (and a ffprobe duration check) would use it",
+            ff.missing.join(" and ")
+        ));
     }
 
     // inputs: the machine, or a simulated game
@@ -156,6 +181,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             quit: Arc::new(move || q.quit.load(Ordering::SeqCst)),
             ffmpeg: ff.ffmpeg.clone(),
             ffprobe: ff.ffprobe.clone(),
+            replay_cache: Default::default(),
+            working: { let w = sh.clone(); Arc::new(move || w.pg_active.store(true, Ordering::SeqCst)) },
+            fortnite: crate::fortnite_replay::Where { log: cfg.fortnite_log.clone(), demos: crate::fortnite_replay::Where::demos_dir(&cfg.fortnite_log) },
         };
         std::thread::Builder::new().name("postgame".into()).spawn(move || workers::postgame(paths, sh2, al, tools)).map_err(|e| e.to_string())?;
     }
@@ -167,7 +195,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let c = c.clone();
                 Box::new(move || c.game_time())
             }
-            None => Box::new(live_game_time),
+            // a Fortnite recording: seconds since its tick 0 (League: the Live Client's clock)
+            None => {
+                let sh3 = sh.clone();
+                Box::new(move || {
+                    let t0 = sh3.fortnite_t0.load(Ordering::SeqCst);
+                    if t0 != 0 {
+                        Some(((rift_capture::qpc_100ns() - t0) as f64 / 1e7).max(0.1))
+                    } else {
+                        live_game_time()
+                    }
+                })
+            }
         };
         std::thread::Builder::new().name("marks".into()).spawn(move || workers::marks(marks_rx, sh2, gt)).map_err(|e| e.to_string())?;
         if let Some(c) = &clock {
@@ -226,8 +265,71 @@ fn quit_requested(f: &std::path::Path) -> bool {
     fresh
 }
 
+/// The self-updater (contract: Auto-update). Off in test mode unless RIFT_UPDATE_URL points it at a test feed.
+fn make_updater(cfg: &AppConfig, auto: bool) -> Option<rift_update::Updater> {
+    if cfg.test_mode() && std::env::var_os("RIFT_UPDATE_URL").is_none() {
+        return None;
+    }
+    let install = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let state = cfg.settings_file.parent()?.to_path_buf();
+    applog::info(&format!("updates: install folder {}, state {}, feed {}, auto {auto}", install.display(), state.display(), rift_update::feed_url()));
+    let u = rift_update::Updater::new(&install, &state, env!("CARGO_PKG_VERSION"), &rift_update::feed_url(), auto);
+    // test aid: the first check after this many seconds (default 120)
+    Some(match std::env::var("RIFT_UPDATE_FIRST_S").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(n) => u.with_schedule(std::time::Duration::from_secs(n), std::time::Duration::from_secs(24 * 3600)),
+        None => u,
+    })
+}
+
+/// Once a second: the updater's clock, and the swap when it says so and the recorder is idle. Returns true when the new
+/// version was installed and this process is quitting so it can start.
+fn update_tick(u: &mut rift_update::Updater, sh: &Arc<Shared>, recording: bool, alerter: &Alerter) -> bool {
+    u.set_auto(sh.auto_update.load(Ordering::SeqCst));
+    let ready = u.ready_version().map(str::to_string);
+    {
+        let mut g = sh.update_ready.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != ready {
+            if let Some(v) = &ready {
+                applog::info(&format!("update v{v} is downloaded and verified"));
+            }
+            *g = ready;
+            tray::poke(sh);
+        }
+    }
+    // idle = nothing recording, no post-game work, no League game or match, no Fortnite process: all flags the loop already keeps
+    let idle = !recording
+        && sh.background().is_none()
+        && !sh.game_running.load(Ordering::SeqCst)
+        && !sh.fortnite_up.load(Ordering::SeqCst)
+        && !sh.quit.load(Ordering::SeqCst);
+    if u.tick(Instant::now(), idle) != Some(rift_update::Action::ApplyNow) {
+        return false;
+    }
+    match u.apply() {
+        Ok(rel) => {
+            applog::info(&format!("updated {} -> {}: relaunching {}", rel.from, rel.to, rel.exe.display()));
+            // the single-instance guard is a TCP port: start the new one after this process has quit and released it
+            match rel.spawn_after_exit(2) {
+                Ok(()) => tray::request_quit(sh, false),
+                Err(e) => {
+                    // the new files are in place; this process keeps running (quitting now would leave nothing running)
+                    let text = format!("updated to v{}, but the new version could not be started ({e}); it starts at the next launch", rel.to);
+                    applog::error(&text);
+                    alerter.raise("update-relaunch", &text);
+                }
+            }
+            true
+        }
+        Err(e) => {
+            applog::error(&format!("update not applied (rolled back): {e}"));
+            false
+        }
+    }
+}
+
 fn supervise(mut host: RealHost, sh: Arc<Shared>, cfg: AppConfig, clock: Option<Arc<SimClock>>) {
     let mut sup = Supervisor::new(sh.switch_on.load(Ordering::SeqCst));
+    let mut updater = make_updater(&cfg, crate::live::get().map_or(true, |a| a.s.updates.auto));
     let mut last_status = String::new();
     let mut over_since: Option<Instant> = None;
     let quit_file = cfg.paths.quit_file();
@@ -242,7 +344,12 @@ fn supervise(mut host: RealHost, sh: Arc<Shared>, cfg: AppConfig, clock: Option<
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
             applog::error(&format!("supervisor pass panicked: {msg}"));
         }
-        let st = status_line(sh.phase(), sh.switch_on.load(Ordering::SeqCst), cfg.test_mode(), "");
+        if let Some(u) = updater.as_mut() {
+            if update_tick(u, &sh, sup.recording(), &host.alerter) {
+                updater = None; // installed; this process is quitting (or, if the new one could not be started, stays on the old image)
+            }
+        }
+        let st = status_line(sh.phase(), sh.switch_on.load(Ordering::SeqCst), cfg.test_mode(), &crate::shared::off_detail(&sh));
         if st != last_status {
             sh.set_status(st.clone());
             last_status = st;

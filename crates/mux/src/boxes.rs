@@ -133,6 +133,6 @@ pub fn children(b: &[u8]) -> io::Result<Vec<BoxRef<'_>>> {
     Ok(out)
 }
 
-pub fn find<'a>(list: &'a [BoxRef<'a>], t: &[u8; 4]) -> Option<&'a BoxRef<'a>> {
+pub fn find<'a, 'b>(list: &'b [BoxRef<'a>], t: &[u8; 4]) -> Option<&'b BoxRef<'a>> {
     list.iter().find(|b| &b.typ == t)
 }

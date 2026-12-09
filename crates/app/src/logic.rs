@@ -5,8 +5,9 @@
 //! Ports recorder.py's main() and record() minus OBS: the loop that watches the client (watch_client), the fresh
 //! Regimen check at game start (review #1), the champion lookup retried until found (#6), marks, the stop rules
 //! (GameEnd + grace, process exit, switched off) and the hand-off to the finaliser.
-use rift_core::queue::Job;
+use rift_core::queue::{FnAnchor, Job};
 use rift_league::detector::{Action, Detector, Input, StopReason};
+use rift_league::fortnite::Action as FnAction;
 use rift_league::lcu::{GameflowPhase, Session};
 use rift_league::live::LiveEvent;
 use serde::{Deserialize, Serialize};
@@ -86,7 +87,63 @@ pub fn final_of(part: &Path) -> PathBuf {
     PathBuf::from(s.strip_suffix(".part").unwrap_or(&s).to_string())
 }
 
+/// The games the recorder knows. One is recorded at a time: the one that started first keeps the recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Game {
+    League,
+    Fortnite,
+}
+
+impl Game {
+    pub fn name(self) -> &'static str {
+        match self {
+            Game::League => "league",
+            Game::Fortnite => "fortnite",
+        }
+    }
+}
+
+/// The three live settings (`recording.enabled`, `recording.games.*`); a change is seen within about a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    pub enabled: bool,
+    pub league: bool,
+    pub fortnite: bool,
+}
+
+impl Gate {
+    pub const ALL_ON: Gate = Gate { enabled: true, league: true, fortnite: true };
+
+    pub fn allows(&self, g: Game) -> bool {
+        self.enabled
+            && match g {
+                Game::League => self.league,
+                Game::Fortnite => self.fortnite,
+            }
+    }
+}
+
+/// What the Fortnite watcher saw since the last tick.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FnPoll {
+    /// the pid of FortniteClient-Win64-Shipping.exe while it runs
+    pub pid: Option<u32>,
+    /// log lines turned into actions, in order
+    pub actions: Vec<FnAction>,
+    /// Some(in a match?) after the first read of a log that already existed: its history is not replayed as actions
+    pub synced: Option<bool>,
+}
+
+/// What the status file should say now (the host adds pid, times and the Fortnite-found flag, and dedupes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusInfo {
+    pub state: &'static str,
+    pub game: Option<Game>,
+    pub gate: Gate,
+}
+
 pub struct StartInfo {
+    pub game: Game,
     pub pid: u32,
     /// "2026-11-30 14-05" (recorder.py `started`), the base of the part file name
     pub started: String,
@@ -104,6 +161,18 @@ pub enum SessState {
 
 /// Everything the supervisor needs from the machine.
 pub trait Host {
+    /// The live on/off settings now. The host looks at the settings file's mtime and size about once a second and
+    /// re-reads it only when it changed.
+    fn gate(&mut self) -> Gate {
+        Gate::ALL_ON
+    }
+    /// Look at Fortnite: its process and the new lines of its log. `want` false = nobody needs it (recording off or
+    /// Fortnite switched off): the host should stop watching and spend nothing.
+    fn fortnite_poll(&mut self, _want: bool) -> FnPoll {
+        FnPoll::default()
+    }
+    /// The state for status.json, called every tick.
+    fn status(&mut self, _s: &StatusInfo) {}
     /// A new game's window was found and nothing is being recorded: the moment to re-read the settings file.
     fn game_starting(&mut self) {}
     /// Is a game of this queue to be recorded (settings `recording.recordQueues`)?
@@ -140,6 +209,10 @@ pub trait Host {
     fn rec_state(&mut self) -> SessState;
     /// Seconds of media recorded so far (recorder.py's OBS outputDuration).
     fn rec_seconds(&self) -> f64;
+    /// Unix seconds of the running recording's tick 0 (what video time 0 is); None when unknown.
+    fn rec_start_unix(&self) -> Option<f64> {
+        None
+    }
     /// Stop the running session (flushes the .part).
     fn stop_recording(&mut self) -> Result<(), String>;
     /// A recording that never ran: abort a pending start and delete its part and job file.
@@ -189,6 +262,7 @@ enum Sess {
 }
 
 struct Rec {
+    game: Game,
     pj: PendingJob,
     sess: Sess,
     attempts: u32,
@@ -215,6 +289,18 @@ pub struct Supervisor {
     last_live: Option<Session>,
     rec: Option<Rec>,
     last_published: Option<Phase>,
+    gate: Gate,
+    /// Fortnite: between a match's start line and its end line, and the process is known to run
+    fn_in_match: bool,
+    fn_running: bool,
+    fn_pid: u32,
+    /// the skip of a Fortnite match (another game is recording) was logged
+    fn_skip_logged: bool,
+    /// the signed-in Epic account (from the log) and where this match's replay starts (from the log), for the post-game lookup
+    fn_account: Option<String>,
+    fn_replay_at: Option<f64>,
+    /// the game of the last recording, for the "finishing" status
+    last_game: Option<Game>,
 }
 
 impl Default for Supervisor {
@@ -241,7 +327,25 @@ impl Supervisor {
         if !switch_on {
             det.feed(0.0, Input::SwitchOff);
         }
-        Supervisor { det, known_pid: None, window_gone_since: None, switch: switch_on, waiting: false, next_watch: 0.0, last_live: None, rec: None, last_published: None }
+        Supervisor {
+            det,
+            known_pid: None,
+            window_gone_since: None,
+            switch: switch_on,
+            waiting: false,
+            next_watch: 0.0,
+            last_live: None,
+            rec: None,
+            last_published: None,
+            gate: Gate::ALL_ON,
+            fn_in_match: false,
+            fn_running: false,
+            fn_pid: 0,
+            fn_skip_logged: false,
+            fn_account: None,
+            fn_replay_at: None,
+            last_game: None,
+        }
     }
 
     pub fn recording(&self) -> bool {
@@ -256,6 +360,19 @@ impl Supervisor {
     /// One pass; call about once a second.
     pub fn tick(&mut self, h: &mut dyn Host) {
         let t = h.now();
+
+        // the live on/off settings: switching off the game that records stops it now and saves what there is
+        self.gate = h.gate();
+        let gate = self.gate;
+        if let Some(g) = self.rec.as_ref().map(|r| r.game) {
+            if !gate.allows(g) {
+                h.log("recording stopped: switched off in settings");
+                self.do_stop(h, "switched off in settings");
+                if g == Game::League {
+                    self.det.abandon(); // the game goes on, but nobody records it: its later events are not ours
+                }
+            }
+        }
 
         // the switch changed (periodic check): a switch-off mid-game stops the recording (recorder.py line 510)
         let on = h.switch_on();
@@ -301,33 +418,196 @@ impl Supervisor {
             }
         }
 
-        if self.rec.is_some() {
+        let rec_game = self.rec.as_ref().map(|r| r.game);
+        if rec_game == Some(Game::League) {
             self.tick_recording(h, t);
-        } else if self.waiting {
-            // record() lines 456-468: poll the session about once a second until it is live or the process is gone
-            let s = h.session();
-            if let Some(s) = &s {
-                if s.phase.is_live() {
-                    self.last_live = Some(s.clone());
-                }
+        } else {
+            // Fortnite records: League is still looked at, so a game that starts meanwhile is logged and skipped
+            // (start() says so) instead of being picked up late
+            if rec_game.is_some() {
+                self.tick_recording(h, t);
             }
-            self.feed(h, t, Input::Session(s));
-        } else if self.known_pid.is_none() {
-            self.tick_client(h, t);
+            if self.waiting {
+                // record() lines 456-468: poll the session about once a second until it is live or the process is gone
+                let s = h.session();
+                if let Some(s) = &s {
+                    if s.phase.is_live() {
+                        self.last_live = Some(s.clone());
+                    }
+                }
+                self.feed(h, t, Input::Session(s));
+            } else if rec_game.is_none() && self.known_pid.is_none() {
+                self.tick_client(h, t);
+            }
         }
+
+        self.tick_fortnite(h, t, gate);
 
         // a stop scheduled by GameEnd: at the end of the grace, or as soon as the game process is gone
         if let Some(rec) = &self.rec {
             if let Some((ts, reason)) = rec.stop_at {
-                if t >= ts || self.known_pid.is_none() {
+                let gone = match rec.game {
+                    Game::League => self.known_pid.is_none(),
+                    Game::Fortnite => !self.fn_running,
+                };
+                if t >= ts || gone {
                     self.do_stop(h, stop_reason_at(t, ts, reason));
                 }
             }
         }
         self.save_changes(h);
         self.feed(h, t, Input::Tick);
-        h.note_game(self.known_pid.is_some());
+        h.note_game(self.known_pid.is_some() || self.fn_in_match || self.rec.as_ref().map_or(false, |r| r.game == Game::Fortnite));
         self.publish(h);
+        let state = rift_core::status::state_word(gate.enabled, self.rec.is_some(), self.rec.is_none() && h.background().is_some());
+        let game = if self.rec.is_some() { self.rec.as_ref().map(|r| r.game) } else if state == "finishing" { self.last_game } else { None };
+        h.status(&StatusInfo { state, game, gate });
+    }
+
+    /// Fortnite, after the League branch (which is unchanged): the process and log tell when a match starts and ends.
+    fn tick_fortnite(&mut self, h: &mut dyn Host, t: f64, gate: Gate) {
+        let fortnite_rec = self.rec.as_ref().map_or(false, |r| r.game == Game::Fortnite);
+        let want = gate.allows(Game::Fortnite) || fortnite_rec;
+        let p = h.fortnite_poll(want);
+        if !want {
+            self.fn_in_match = false;
+            self.fn_running = false;
+            self.fn_skip_logged = false;
+            return;
+        }
+        self.fn_running = p.pid.is_some();
+        if let Some(pid) = p.pid {
+            self.fn_pid = pid;
+        }
+        if let Some(s) = p.synced {
+            h.log(&format!("Fortnite is running: {}", if s { "a match is in progress" } else { "not in a match" }));
+            self.fn_in_match = s;
+        }
+        for a in p.actions {
+            match a {
+                FnAction::MatchStart => {
+                    if self.rec.as_ref().map_or(false, |r| r.game == Game::Fortnite) {
+                        h.log("a new Fortnite match began: the last recording ends");
+                        self.do_stop(h, "new match");
+                    }
+                    self.fn_in_match = true;
+                    self.fn_skip_logged = false;
+                    self.fn_replay_at = None;
+                }
+                FnAction::Account(id) => self.fn_account = Some(id),
+                FnAction::ReplayStart { at_unix } => {
+                    self.fn_replay_at = Some(at_unix);
+                    let anchor = self.fn_anchor(h);
+                    if let Some(r) = self.rec.as_mut() {
+                        if r.game == Game::Fortnite {
+                            r.pj.job.fn_anchor = anchor;
+                            save(h, r); // on disk now: a Fortnite relaunch before the post-game step cannot lose it
+                        }
+                    }
+                }
+                FnAction::MatchEnd { tail_s, why } => {
+                    self.fn_in_match = false;
+                    self.fn_skip_logged = false;
+                    if self.rec.as_ref().map_or(false, |r| r.game == Game::Fortnite) {
+                        if tail_s > 0.0 {
+                            h.log(&format!("Fortnite: {why}, recording {tail_s:.0} s more"));
+                            if let Some(r) = self.rec.as_mut() {
+                                r.stop_at.get_or_insert((t + tail_s, StopReason::GameEnd));
+                            }
+                        } else {
+                            self.do_stop(h, why);
+                        }
+                    }
+                }
+                FnAction::Death { at_unix } => {
+                    let now_s = h.rec_seconds();
+                    let wall = h.wall().1;
+                    if let Some(r) = self.rec.as_mut() {
+                        if r.game == Game::Fortnite && r.sess == Sess::Running {
+                            // the log line is a moment older than this read: place the death where it happened in the video
+                            let lag = at_unix.map_or(0.0, |u| (wall - u).clamp(0.0, now_s));
+                            let at = (now_s - lag).max(0.0);
+                            r.pj.job.deaths.push(at);
+                            h.log(&format!("Fortnite: died at {:.1} s into the recording", at));
+                            save(h, r);
+                        }
+                    }
+                }
+                FnAction::Exited => {
+                    self.fn_in_match = false;
+                    if self.rec.as_ref().map_or(false, |r| r.game == Game::Fortnite) {
+                        self.do_stop(h, "Fortnite exited");
+                    }
+                }
+            }
+        }
+        // the process is gone: the match is over whatever the log says
+        if !self.fn_running {
+            self.fn_in_match = false;
+            if self.rec.as_ref().map_or(false, |r| r.game == Game::Fortnite) {
+                self.do_stop(h, "Fortnite process exited");
+            }
+            return;
+        }
+        if self.fn_in_match && self.rec.is_none() {
+            self.start_fortnite(h, t);
+        } else if self.fn_in_match && !self.fn_skip_logged && self.rec.as_ref().map_or(false, |r| r.game != Game::Fortnite) {
+            self.fn_skip_logged = true;
+            h.log("a Fortnite match began while League is being recorded: not recording it");
+        }
+    }
+
+    /// What ties the match's replay file to the video, as far as the log has said so.
+    fn fn_anchor(&self, h: &mut dyn Host) -> Option<FnAnchor> {
+        let replay_utc = self.fn_replay_at?;
+        let (started, unix) = h.wall();
+        Some(FnAnchor { replay_utc, account: self.fn_account.clone(), offset_s: local_offset_s(&started, unix) })
+    }
+
+    fn start_fortnite(&mut self, h: &mut dyn Host, t: f64) {
+        h.game_starting();
+        let (started, _ts) = h.wall();
+        let job = Job {
+            src: String::new(),
+            game_id: None,
+            queue: Some(0),
+            champ: Some(rift_core::naming::FORTNITE_NAME.to_string()),
+            offset: None,
+            started: started.clone(),
+            started_ts: None, // set when the session runs: the wall clock of video time 0 (no League lookup uses it)
+            marks: Vec::new(),
+            cut_s: None,
+            original: None,
+            tries: None,
+            id_lookup_done: None,
+            game: Some(rift_core::naming::GAME_FORTNITE.to_string()),
+            deaths: Vec::new(),
+            fn_anchor: None,
+            extra: Default::default(),
+        };
+        let mut job = job;
+        job.fn_anchor = self.fn_anchor(h); // a match already under way when recording began
+        let pj = PendingJob { part: String::new(), job, stopped: false, reason: String::new(), trim: false };
+        h.log(&format!("recording a Fortnite match (pid {})", self.fn_pid));
+        self.rec = Some(Rec {
+            game: Game::Fortnite,
+            pj,
+            sess: Sess::Backoff(0.0),
+            attempts: 0,
+            seg: 0,
+            pid: self.fn_pid,
+            started,
+            marks_base: 0,
+            zeroed: true, // there is no loading screen to cut and no clock to wait for
+            need_champ: false,
+            next_champ: 0.0,
+            stop_at: None,
+            saved_marks: 0,
+        });
+        h.marks_begin();
+        h.publish(Phase::Recording);
+        self.last_published = Some(Phase::Recording);
+        self.begin_segment(h, t);
     }
 
     /// main(): with no game, watch the client (watch_client) so a champ-select session is cached.
@@ -374,6 +654,9 @@ impl Supervisor {
             }
         }
         let Some(r) = self.rec.as_ref() else { return };
+        if r.game != Game::League {
+            return; // the League clock, champion and GameEnd do not exist for Fortnite
+        }
         let (running, zeroed, need_champ, next_champ) = (r.sess == Sess::Running, r.zeroed, r.need_champ, r.next_champ);
         if running && !zeroed {
             // gameTime is already > 0 during the loading screen, so the Detector only trusts it from 20 s on
@@ -420,6 +703,9 @@ impl Supervisor {
                     self.waiting = false;
                     self.start(h, t, game_id, queue_id, pid);
                 }
+                // the League detector's later actions are about the League game: they never touch a Fortnite recording
+                Action::ZeroAt { .. } | Action::NeedChampion | Action::StopAt { .. } | Action::StopNow { .. }
+                    if !self.rec.as_ref().map_or(false, |r| r.game == Game::League) => {}
                 Action::ZeroAt { offset_s } => {
                     h.log(&format!("game clock started {offset_s:.1}s into the recording"));
                     if let Some(r) = self.rec.as_mut() {
@@ -452,8 +738,20 @@ impl Supervisor {
 
     fn start(&mut self, h: &mut dyn Host, t: f64, game_id: Option<u64>, queue_id: Option<i64>, pid: u32) {
         h.fps_start(pid, game_id, queue_id);
+        let what = format!("game {} (queue {})", game_id.unwrap_or(0), queue_id.map(|q| q.to_string()).unwrap_or_default());
+        if !self.gate.allows(Game::League) {
+            h.log(&format!("{what}: recording is switched off in settings, not recording"));
+            self.det.abandon();
+            return;
+        }
+        if let Some(r) = &self.rec {
+            h.log(&format!("{what}: {} is being recorded, not recording this one", r.game.name()));
+            self.det.abandon();
+            return;
+        }
         if !h.queue_wanted(queue_id) {
             h.log(&format!("game {} (queue {}): turned off in the settings, not recording", game_id.unwrap_or(0), queue_id.map(|q| q.to_string()).unwrap_or_default()));
+            self.det.abandon();
             return;
         }
         let (started, started_ts) = h.wall();
@@ -470,6 +768,9 @@ impl Supervisor {
             original: None,
             tries: None,
             id_lookup_done: None,
+            game: None,
+            deaths: Vec::new(),
+            fn_anchor: None,
             extra: Default::default(),
         };
         let pj = PendingJob { part: String::new(), job, stopped: false, reason: String::new(), trim: h.trim_loading_screen() };
@@ -479,6 +780,7 @@ impl Supervisor {
             queue_id.map(|q| q.to_string()).unwrap_or_else(|| "None".into())
         ));
         self.rec = Some(Rec {
+            game: Game::League,
             pj,
             sess: Sess::Backoff(0.0),
             attempts: 0,
@@ -502,7 +804,7 @@ impl Supervisor {
     fn begin_segment(&mut self, h: &mut dyn Host, t: f64) {
         let Some(r) = self.rec.as_mut() else { return };
         r.seg += 1;
-        let info = StartInfo { pid: r.pid, started: r.started.clone(), seg: r.seg };
+        let info = StartInfo { game: r.game, pid: r.pid, started: r.started.clone(), seg: r.seg };
         match h.start_recording(&info) {
             Ok(part) => {
                 r.pj.part = part.to_string_lossy().into_owned();
@@ -526,7 +828,13 @@ impl Supervisor {
         if again {
             h.log(&format!("recording running (segment {})", r.seg));
         }
-        h.fps_event("rec_start");
+        if r.game == Game::League {
+            h.fps_event("rec_start");
+        } else {
+            // Fortnite: video time 0 on the wall clock, to tie the game's replay file to this video afterwards
+            r.pj.job.started_ts = h.rec_start_unix();
+            save(h, r);
+        }
         // recovered: whatever was alerted is over
         h.alert_clear("record-start");
         h.alert_clear("record-stop");
@@ -544,7 +852,8 @@ impl Supervisor {
         h.log(&format!("recording failed to start (try {n}, next in {wait:.0} s): {e}"));
         if n == ALERT_AFTER_ATTEMPTS {
             let id = pj.job.game_id.unwrap_or(0);
-            h.alert("record-start", &format!("could not start recording game {id}: {e} (still retrying every 30 s)"));
+            let what = if pj.job.game.is_some() { "a Fortnite match".to_string() } else { format!("game {id}") };
+            h.alert("record-start", &format!("could not start recording {what}: {e} (still retrying every 30 s)"));
         }
     }
 
@@ -556,7 +865,9 @@ impl Supervisor {
         r.pj.job.marks = all.get(r.marks_base..).unwrap_or(&[]).to_vec();
         r.marks_base = all.len();
         let res = h.stop_recording();
-        h.fps_event("rec_stop");
+        if r.game == Game::League {
+            h.fps_event("rec_stop");
+        }
         r.pj.stopped = true;
         r.pj.reason = why.to_string();
         match res {
@@ -569,6 +880,7 @@ impl Supervisor {
         r.pj.job.offset = None;
         r.pj.job.cut_s = None;
         r.pj.job.marks = Vec::new();
+        r.pj.job.deaths = Vec::new();
         r.pj.stopped = false;
         r.pj.reason.clear();
         r.pj.part = String::new();
@@ -580,7 +892,7 @@ impl Supervisor {
 
     /// The window of a game whose process kept running is back after being gone: the capture is bound to the old window.
     fn window_back(&mut self, h: &mut dyn Host, t: f64) {
-        if self.rec.as_ref().map_or(false, |r| r.sess == Sess::Running && r.stop_at.is_none()) {
+        if self.rec.as_ref().map_or(false, |r| r.game == Game::League && r.sess == Sess::Running && r.stop_at.is_none()) {
             h.log("the game window is back after being gone: new capture");
             self.end_segment(h, t, "window came back");
         }
@@ -589,6 +901,7 @@ impl Supervisor {
     /// Stop the session and hand the part to the finaliser. Also the path for tray Quit / shutdown.
     fn do_stop(&mut self, h: &mut dyn Host, reason: &str) {
         let Some(mut rec) = self.rec.take() else { return };
+        self.last_game = Some(rec.game);
         if rec.pj.job.champ.is_none() && rec.zeroed {
             // last attempt while the Live Client may still answer
             rec.pj.job.champ = h.champion();
@@ -604,7 +917,9 @@ impl Supervisor {
             return;
         }
         let res = h.stop_recording();
-        h.fps_event("rec_stop");
+        if rec.game == Game::League {
+            h.fps_event("rec_stop");
+        }
         rec.pj.stopped = true;
         rec.pj.reason = reason.to_string();
         match res {
@@ -654,6 +969,17 @@ impl Supervisor {
             self.do_stop(h, why);
         }
     }
+}
+
+/// Local time minus UTC in seconds, in 15 minute steps, from the recorder's minute-resolution local start text
+/// ("2026-11-30 14-05") against the same moment's unix time.
+pub fn local_offset_s(started: &str, unix: f64) -> i64 {
+    let n: Vec<i64> = started.split(|c| c == '-' || c == ' ').filter_map(|x| x.parse().ok()).collect();
+    if n.len() != 5 {
+        return 0;
+    }
+    let local = rift_league::fortnite::civil_to_unix(n[0], n[1], n[2], n[3], n[4], 30); // mid-minute
+    (((local - unix) / 900.0).round() as i64) * 900
 }
 
 /// The reason to log for a scheduled stop that fires now: the planned one once its time came; when the game process
@@ -742,6 +1068,13 @@ mod tests {
         off_queues: Vec<i64>,
         trim_off: bool,
         game_starts: u32,
+        gate_set: Option<Gate>,
+        fn_pid: Option<u32>,
+        fn_actions: Vec<FnAction>,
+        fn_synced: Option<bool>,
+        fn_wants: Vec<bool>,
+        statuses: Vec<(&'static str, Option<Game>)>,
+        starts_game: Vec<Game>,
     }
 
     impl Fake {
@@ -755,6 +1088,18 @@ mod tests {
     }
 
     impl Host for Fake {
+        fn gate(&mut self) -> Gate {
+            self.gate_set.unwrap_or(Gate::ALL_ON)
+        }
+        fn fortnite_poll(&mut self, want: bool) -> FnPoll {
+            self.fn_wants.push(want);
+            FnPoll { pid: self.fn_pid, actions: std::mem::take(&mut self.fn_actions), synced: self.fn_synced.take() }
+        }
+        fn status(&mut self, s: &StatusInfo) {
+            if self.statuses.last() != Some(&(s.state, s.game)) {
+                self.statuses.push((s.state, s.game));
+            }
+        }
         fn game_starting(&mut self) {
             self.game_starts += 1;
         }
@@ -804,6 +1149,7 @@ mod tests {
         }
         fn start_recording(&mut self, info: &StartInfo) -> Result<PathBuf, String> {
             self.calls.push(format!("start {}", info.pid));
+            self.starts_game.push(info.game);
             if self.start_fails {
                 return Err("no NVENC".into());
             }
@@ -1353,7 +1699,10 @@ mod tests {
             job: Job {
                 src: "a.mp4".into(), game_id: Some(1), queue: Some(420), champ: Some("Rengar".into()), offset: Some(20.1),
                 started: "2026-11-30 14-05".into(), started_ts: Some(1.5), marks: vec![1.0], cut_s: None, original: None, tries: None,
-                id_lookup_done: None, extra: Default::default(),
+                id_lookup_done: None,
+                game: None,
+                deaths: Vec::new(),
+                fn_anchor: None, extra: Default::default(),
             },
             stopped: true,
             reason: "game end".into(),
@@ -1364,5 +1713,312 @@ mod tests {
         // a file written before the game ended has no stopped/reason
         let old: PendingJob = serde_json::from_str(r#"{"part":"a.part","job":{"src":"a","started":"x"}}"#).unwrap();
         assert!(!old.stopped);
+    }
+
+    // ------------------------------------------------------------ on/off switch and Fortnite
+
+    fn gate(enabled: bool, league: bool, fortnite: bool) -> Option<Gate> {
+        Some(Gate { enabled, league, fortnite })
+    }
+
+    fn league_window(h: &mut Fake, pid: u32) {
+        h.client = true;
+        h.pid = Some(pid);
+        h.session = sess(GameflowPhase::InProgress, Some(77), Some(420));
+    }
+
+    fn fortnite_running(h: &mut Fake) {
+        h.fn_pid = Some(300);
+    }
+
+    /// A Fortnite match starts: the log line arrives, the session reports Running.
+    fn start_match(s: &mut Supervisor, h: &mut Fake) {
+        fortnite_running(h);
+        h.fn_actions = vec![FnAction::MatchStart];
+        step(s, h, 1.0);
+        assert!(s.recording(), "{:?}", h.log);
+        step(s, h, 0.1);
+    }
+
+    #[test]
+    fn league_switched_off_while_idle_does_not_start_and_back_on_records_the_next_game() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        h.gate_set = gate(false, true, true);
+        league_window(&mut h, 100);
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording());
+        assert!(h.starts.is_empty() && h.finalised.is_empty());
+        assert!(h.log.iter().any(|l| l.contains("recording is switched off in settings")), "{:?}", h.log);
+        // the next game, with the switch on again
+        h.end_game();
+        step(&mut s, &mut h, 1.0);
+        h.gate_set = gate(true, true, true);
+        h.proc_alive = true;
+        league_window(&mut h, 101);
+        step(&mut s, &mut h, 1.0);
+        assert!(s.recording(), "{:?}", h.log);
+    }
+
+    #[test]
+    fn league_game_switched_off_mid_game_stops_and_finalises_once() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_game(&mut s, &mut h);
+        h.game_time = Some(30.0);
+        h.rec_s = 60.0;
+        step(&mut s, &mut h, 1.0);
+        h.gate_set = gate(true, false, true); // League off
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording());
+        assert_eq!(h.finalised.len(), 1, "saved");
+        assert!(h.finalised[0].stopped && h.finalised[0].reason == "switched off in settings");
+        assert!(h.log.iter().any(|l| l == "recording stopped: switched off in settings"));
+        for _ in 0..5 {
+            step(&mut s, &mut h, 1.0);
+        }
+        assert_eq!((h.finalised.len(), h.stops), (1, 1), "once");
+        // the detector's later GameEnd does not stop or save again, and switching back on mid-game does not restart it
+        h.gate_set = gate(true, true, true);
+        h.events = vec![LiveEvent { id: 1, name: "GameEnd".into(), time: 900.0 }];
+        for _ in 0..8 {
+            step(&mut s, &mut h, 1.0);
+        }
+        assert_eq!((h.finalised.len(), h.stops, s.recording()), (1, 1, false));
+    }
+
+    #[test]
+    fn master_switch_off_stops_either_game_and_shows_off_in_the_status() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_match(&mut s, &mut h);
+        assert_eq!(h.statuses.last(), Some(&("recording", Some(Game::Fortnite))));
+        h.gate_set = gate(false, true, true);
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording());
+        assert_eq!(h.finalised.len(), 1);
+        assert_eq!(h.statuses.last(), Some(&("off", None)));
+        assert_eq!(h.fn_wants.last(), Some(&false), "nothing is watched while off");
+        // no new match starts while off, even with the log announcing one
+        h.fn_actions = vec![FnAction::MatchStart];
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording());
+        h.gate_set = gate(true, true, true);
+        assert_eq!(h.statuses.iter().filter(|(st, _)| *st == "recording").count(), 1);
+    }
+
+    #[test]
+    fn fortnite_match_is_recorded_with_deaths_a_10_s_tail_and_no_league_lookups() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_match(&mut s, &mut h);
+        assert_eq!(h.starts_game, vec![Game::Fortnite]);
+        assert_eq!(h.statuses.last(), Some(&("recording", Some(Game::Fortnite))));
+        let pj = h.jobs.last().unwrap();
+        assert_eq!((pj.job.game.as_deref(), pj.job.queue, pj.job.champ.as_deref(), pj.job.started_ts), (Some("fortnite"), Some(0), Some("Fortnite"), None));
+        // a death 2 s before this read (the log line's time is 2 s old): 100 s recorded -> second 98
+        h.rec_s = 100.0;
+        h.fn_actions = vec![FnAction::Death { at_unix: Some(1_800_000_000.0 + h.t - 2.0) }];
+        step(&mut s, &mut h, 1.0);
+        h.rec_s = 101.0;
+        let wall = 1_800_000_000.0 + h.t;
+        let _ = wall;
+        assert_eq!(h.jobs.last().unwrap().job.deaths.len(), 1);
+        let d = h.jobs.last().unwrap().job.deaths[0];
+        assert!((d - 98.0).abs() < 1.1, "{d}");
+        // the end line: recording goes on 10 s, then stops
+        h.fn_actions = vec![FnAction::MatchEnd { tail_s: 10.0, why: "match ended" }];
+        step(&mut s, &mut h, 1.0);
+        for _ in 0..8 {
+            step(&mut s, &mut h, 1.0);
+            assert!(s.recording(), "tail");
+        }
+        step(&mut s, &mut h, 2.5);
+        assert!(!s.recording());
+        let f = &h.finalised[0];
+        assert!(f.stopped && f.job.deaths.len() == 1 && f.job.game.as_deref() == Some("fortnite"));
+        assert!(f.part.ends_with("-fortnite-test.mp4.part") || f.part.starts_with("rec/2026-11-30 14-05"), "{}", f.part);
+        // none of League's lookups or hand-offs ran
+        for bad in ["champion", "session", "phase"] {
+            assert!(!h.calls.iter().any(|c| c == bad), "{bad}: {:?}", h.calls);
+        }
+        assert!(!h.calls.iter().any(|c| c.starts_with("fps_")), "{:?}", h.calls);
+        assert_eq!(h.fresh_calls, 0, "no Regimen check");
+        assert_eq!(h.statuses.last(), Some(&("idle", None)));
+        // the PC counts as "a game is running" for background work while the match is on
+        assert!(h.noted.iter().any(|&n| n));
+        assert_eq!(h.noted.last(), Some(&false), "post-game work may run once the match is over");
+    }
+
+    #[test]
+    fn the_replay_anchor_is_saved_into_the_job_while_the_match_runs() {
+        assert_eq!(local_offset_s("2026-12-07 20-57", 1_796_695_070.0 + 30.0), -18000, "20:57 local at 01:57:50 UTC is UTC-5");
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        fortnite_running(&mut h);
+        h.fn_actions = vec![FnAction::Account("ab".repeat(16)), FnAction::MatchStart];
+        step(&mut s, &mut h, 1.0);
+        assert!(s.recording());
+        step(&mut s, &mut h, 0.1);
+        h.fn_actions = vec![FnAction::ReplayStart { at_unix: 1_796_695_070.7 }];
+        step(&mut s, &mut h, 1.0);
+        let a = h.jobs.last().unwrap().job.fn_anchor.clone().unwrap();
+        assert_eq!((a.replay_utc, a.account.as_deref()), (1_796_695_070.7, Some("abababababababababababababababab")));
+        // a recording that began after the replay line was logged still gets it
+        h.fn_actions = vec![FnAction::MatchEnd { tail_s: 0.0, why: "x" }];
+        step(&mut s, &mut h, 1.0);
+        let mut s2 = Supervisor::new(true);
+        let mut h2 = Fake::new();
+        fortnite_running(&mut h2);
+        h2.fn_synced = Some(true);
+        h2.fn_actions = vec![FnAction::Account("cd".repeat(16)), FnAction::ReplayStart { at_unix: 5.0 }];
+        step(&mut s2, &mut h2, 1.0);
+        assert!(s2.recording());
+        assert_eq!(h2.jobs.last().unwrap().job.fn_anchor.as_ref().map(|a| a.replay_utc), Some(5.0));
+    }
+
+    #[test]
+    fn a_new_match_ends_the_old_file_and_starts_another() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_match(&mut s, &mut h);
+        h.fn_actions = vec![FnAction::MatchStart];
+        step(&mut s, &mut h, 1.0);
+        assert_eq!(h.finalised.len(), 1);
+        assert!(s.recording(), "the second match records");
+        assert_eq!(h.starts_game.len(), 2);
+    }
+
+    #[test]
+    fn fortnite_closing_or_leaving_for_the_lobby_stops_at_once() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_match(&mut s, &mut h);
+        h.fn_actions = vec![FnAction::MatchEnd { tail_s: 0.0, why: "back in the lobby" }];
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording());
+        assert_eq!(h.finalised.len(), 1);
+        // process gone mid-match
+        start_match(&mut s, &mut h);
+        h.fn_pid = None;
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording());
+        assert_eq!(h.finalised.len(), 2);
+        assert!(h.finalised[1].reason.contains("process exited"));
+    }
+
+    #[test]
+    fn a_log_read_while_fortnite_already_runs_records_from_now_when_a_match_is_on() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        fortnite_running(&mut h);
+        h.fn_synced = Some(false);
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording(), "in the lobby: nothing to record");
+        h.fn_synced = Some(true);
+        step(&mut s, &mut h, 1.0);
+        assert!(s.recording(), "mid-match: records from now on (not back-dated)");
+    }
+
+    #[test]
+    fn only_one_game_records_whichever_started_first() {
+        // League first: a Fortnite match is logged and skipped
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_game(&mut s, &mut h);
+        fortnite_running(&mut h);
+        h.fn_actions = vec![FnAction::MatchStart];
+        step(&mut s, &mut h, 1.0);
+        step(&mut s, &mut h, 1.0);
+        assert_eq!(h.starts_game, vec![Game::League]);
+        assert!(h.log.iter().any(|l| l.contains("Fortnite match began while League is being recorded")), "{:?}", h.log);
+        // Fortnite first: a League game is logged and skipped
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_match(&mut s, &mut h);
+        league_window(&mut h, 100);
+        step(&mut s, &mut h, 1.0);
+        assert_eq!(h.starts_game, vec![Game::Fortnite]);
+        assert!(h.log.iter().any(|l| l.contains("fortnite is being recorded, not recording this one")), "{:?}", h.log);
+    }
+
+    #[test]
+    fn a_skipped_league_game_cannot_stop_or_edit_the_fortnite_recording() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_match(&mut s, &mut h);
+        league_window(&mut h, 100);
+        step(&mut s, &mut h, 1.0);
+        assert!(s.recording() && h.starts_game == vec![Game::Fortnite]);
+        // the League game's own events: clock, GameEnd, the process dying
+        h.game_time = Some(30.0);
+        h.rec_s = 60.0;
+        h.events = vec![LiveEvent { id: 1, name: "GameEnd".into(), time: 900.0 }];
+        for _ in 0..8 {
+            step(&mut s, &mut h, 1.0);
+        }
+        h.end_game();
+        for _ in 0..4 {
+            step(&mut s, &mut h, 1.0);
+        }
+        assert!(s.recording(), "Fortnite keeps recording: {:?}", h.log);
+        assert_eq!(h.finalised.len(), 0);
+        let pj = h.jobs.last().unwrap();
+        assert_eq!((pj.job.offset, pj.job.champ.clone()), (None, Some("Fortnite".into())), "no League clock or champion landed on it");
+    }
+
+    #[test]
+    fn a_league_game_switched_off_mid_game_cannot_cut_the_fortnite_match_that_follows() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        start_game(&mut s, &mut h);
+        h.gate_set = gate(false, true, true); // master off: League stops
+        step(&mut s, &mut h, 1.0);
+        assert_eq!(h.finalised.len(), 1);
+        h.gate_set = gate(true, true, true);
+        start_match(&mut s, &mut h);
+        // the League game ends while the Fortnite match records
+        h.events = vec![LiveEvent { id: 1, name: "GameEnd".into(), time: 900.0 }];
+        h.end_game();
+        for _ in 0..8 {
+            step(&mut s, &mut h, 1.0);
+        }
+        assert!(s.recording(), "{:?}", h.log);
+        assert_eq!(h.finalised.len(), 1, "only the League recording was saved");
+    }
+
+    #[test]
+    fn fortnite_off_leaves_league_alone_and_marks_are_per_game() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        h.gate_set = gate(true, true, false);
+        fortnite_running(&mut h);
+        h.fn_actions = vec![FnAction::MatchStart];
+        step(&mut s, &mut h, 1.0);
+        assert!(!s.recording());
+        assert_eq!(h.fn_wants.last(), Some(&false));
+        start_game(&mut s, &mut h);
+        assert_eq!(h.starts_game, vec![Game::League]);
+        // Fortnite is switched on mid League game and a match begins: League keeps recording
+        h.gate_set = gate(true, true, true);
+        h.fn_actions = vec![FnAction::MatchStart];
+        step(&mut s, &mut h, 1.0);
+        assert_eq!(h.starts_game, vec![Game::League]);
+    }
+
+    #[test]
+    fn status_goes_idle_recording_finishing_idle() {
+        let mut s = Supervisor::new(true);
+        let mut h = Fake::new();
+        step(&mut s, &mut h, 1.0);
+        start_match(&mut s, &mut h);
+        h.fn_actions = vec![FnAction::MatchEnd { tail_s: 0.0, why: "back in the lobby" }];
+        h.bg = Some(Phase::Finalising);
+        step(&mut s, &mut h, 1.0);
+        h.bg = None;
+        step(&mut s, &mut h, 1.0);
+        let words: Vec<&str> = h.statuses.iter().map(|(w, _)| *w).collect();
+        assert_eq!(words, vec!["idle", "recording", "finishing", "idle"], "{:?}", h.statuses);
+        assert_eq!(h.statuses[2].1, Some(Game::Fortnite), "finishing names the game that was recorded");
     }
 }

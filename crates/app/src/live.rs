@@ -19,6 +19,10 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "recording.championCapGB",
     "recording.unrankedKeep",
     "recording.recordQueues",
+    "recording.enabled",
+    "recording.games",
+    "recording.fortniteCapGB",
+    "updates.auto",
     "recording.markKey",
     "recording.trimLoadingScreen",
     "video.cq",
@@ -73,6 +77,7 @@ fn reset(s: &mut Settings, field: &str) -> bool {
         "integrations.alertCommand" => s.integrations.alert_command = d.integrations.alert_command,
         "recording.championCapGB" => s.recording.champion_cap_gb = d.recording.champion_cap_gb,
         "recording.unrankedKeep" => s.recording.unranked_keep = d.recording.unranked_keep,
+        "recording.fortniteCapGB" => s.recording.fortnite_cap_gb = d.recording.fortnite_cap_gb,
         "recording.markKey" => s.recording.mark_key = d.recording.mark_key,
         "video.cq" => s.video.cq = d.video.cq,
         "video.maxMbps" => s.video.max_mbps = d.video.max_mbps,
@@ -125,7 +130,7 @@ impl Applied {
     }
 
     pub fn limits(&self) -> Limits {
-        Limits { originals_max_gb: self.s.recording.champion_cap_gb as u64, unranked_keep: self.s.recording.unranked_keep as usize }
+        Limits { originals_max_gb: self.s.recording.champion_cap_gb as u64, unranked_keep: self.s.recording.unranked_keep as usize, fortnite_max_gb: self.s.recording.fortnite_cap_gb as u64 }
     }
 
     /// Is a game of this queue recorded? Unknown queue (the client did not say) is recorded.
@@ -154,6 +159,18 @@ impl Applied {
     pub fn audio(&self, start_qpc: u64) -> AudioConfig {
         let a = &self.s.audio;
         AudioConfig::standard_with(start_qpc, &a.spotify_exe, &a.discord_exe, a.mic_in_mix)
+    }
+
+    /// Fortnite's tracks: Mix, Game, Spotify, Discord (no voice track).
+    pub fn audio_fortnite(&self, start_qpc: u64) -> AudioConfig {
+        let a = &self.s.audio;
+        AudioConfig::fortnite_with(start_qpc, &a.spotify_exe, &a.discord_exe, a.mic_in_mix)
+    }
+
+    /// The live on/off keys as the supervisor reads them.
+    pub fn gate(&self) -> crate::logic::Gate {
+        let r = &self.s.recording;
+        crate::logic::Gate { enabled: r.enabled, league: r.games.league, fortnite: r.games.fortnite }
     }
 }
 
@@ -253,6 +270,85 @@ pub fn reload(cfg: &AppConfig) -> Arc<Applied> {
     a
 }
 
+/// Watches the settings file's (modified time, size): one `stat` per call, so a once-a-second check costs next to nothing.
+/// `changed` is true once per change (and once for the file appearing or disappearing).
+#[derive(Debug)]
+pub struct SettingsWatch {
+    path: std::path::PathBuf,
+    last: Option<(std::time::SystemTime, u64)>,
+}
+
+impl SettingsWatch {
+    /// Starts from the file as it is now (the caller has just read it).
+    pub fn new(path: &Path) -> SettingsWatch {
+        let mut w = SettingsWatch { path: path.to_path_buf(), last: None };
+        w.last = w.stat();
+        w
+    }
+
+    fn stat(&self) -> Option<(std::time::SystemTime, u64)> {
+        let m = std::fs::metadata(&self.path).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+
+    /// The change was seen but could not be used (a read failed): report it again on the next call.
+    pub fn retry(&mut self) {
+        self.last = Some((std::time::UNIX_EPOCH, u64::MAX));
+    }
+
+    pub fn changed(&mut self) -> bool {
+        let now = self.stat();
+        let c = now != self.last;
+        self.last = now;
+        c
+    }
+}
+
+/// What a refresh of the live keys came to.
+#[derive(Debug, PartialEq)]
+pub enum Refresh {
+    Applied(crate::logic::Gate),
+    /// the file could not be read just now: keep the current keys and look again next tick
+    RetryLater,
+    /// the file does not parse: keep the current keys until it changes
+    Unusable,
+}
+
+/// The settings file changed: apply ONLY the live keys (`recording.enabled`, `recording.games`, `recording.recordQueues`)
+/// to the values in force; everything else (video, audio, folders, hotkey ...) waits for the next game as before.
+/// A file that cannot be read, or does not parse, changes nothing: recording must not turn back on because a read failed.
+/// Before the first `reload` this is a full reload.
+pub fn refresh_live_keys(cfg: &AppConfig) -> Refresh {
+    let Some(cur) = get() else { return Refresh::Applied(reload(cfg).gate()) };
+    let raw = match settings::read(&cfg.settings_file) {
+        Ok(s) => s,
+        Err(settings::ReadError::Io(e)) => {
+            applog::warn(&format!("settings: couldn't read the file right now ({e}); keeping the current on/off switches, trying again"));
+            return Refresh::RetryLater;
+        }
+        Err(settings::ReadError::Parse(e)) => {
+            applog::warn(&format!("settings: the file does not parse ({e}); keeping the current on/off switches until it changes"));
+            return Refresh::Unusable;
+        }
+    };
+    let (fresh, _) = Applied::build(raw, cfg, &|p| p.is_dir());
+    let mut next = (*cur).clone();
+    let (old, new) = (cur.gate(), fresh.gate());
+    next.s.recording.enabled = fresh.s.recording.enabled;
+    next.s.recording.games = fresh.s.recording.games.clone();
+    next.s.recording.record_queues = fresh.s.recording.record_queues.clone();
+    next.s.updates = fresh.s.updates.clone();
+    if old != new || cur.s.recording.record_queues != next.s.recording.record_queues {
+        applog::info(&format!(
+            "settings: recording on/off changed: enabled={} league={} fortnite={}",
+            new.enabled, new.league, new.fortnite
+        ));
+    }
+    let next = Arc::new(next);
+    *LIVE.write().unwrap_or_else(|e| e.into_inner()) = Some(next.clone());
+    Refresh::Applied(next.gate())
+}
+
 /// `{"version": "...", "keys": [...]}`
 pub fn supported_json() -> String {
     serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "keys": SUPPORTED_KEYS}).to_string()
@@ -333,6 +429,8 @@ mod tests {
         assert_eq!((v.fps, v.cq, v.max_mbps, v.keyframe_seconds), (60, 22, 12, 1), "today's encoder values (record.rs builds EncoderSettings::with from them)");
         assert!(a.cursor(), "the cursor is recorded by default");
         assert_eq!(format!("{:?}", a.audio(7).sources), format!("{:?}", AudioConfig::standard(7).sources));
+        assert_eq!(a.gate(), crate::logic::Gate::ALL_ON);
+        assert!(a.queue_wanted(Some(420)) && a.s.recording.fortnite_cap_gb == 100);
         assert!(a.s.recording.trim_loading_screen);
         let i = &a.s.integrations;
         assert!(!i.stream_console_ping && !i.fps_log && i.alert_command.is_empty(), "nothing outside this PC is used by default");
@@ -349,7 +447,7 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(a.paths, Paths::with_home(Path::new(r"D:\Games"), &c.paths.state));
         assert_eq!(a.paths.review, Path::new(r"D:\Games").join(".review"));
-        assert_eq!(a.limits(), Limits { originals_max_gb: 300, unranked_keep: 5 });
+        assert_eq!(a.limits(), Limits { originals_max_gb: 300, unranked_keep: 5, fortnite_max_gb: 100 });
         assert_eq!(a.hotkey_vk, 0x76);
         assert!(!a.queue_wanted(Some(450)) && !a.queue_wanted(Some(2400)) && !a.queue_wanted(Some(3140)));
         assert!(a.queue_wanted(Some(420)) && a.queue_wanted(Some(1700)) && a.queue_wanted(None));
@@ -430,6 +528,62 @@ mod tests {
         t.settings_file = c.settings_file.clone();
         write_supported(&t).unwrap();
         assert!(!f.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live_key_tests {
+    use super::*;
+
+    #[test]
+    fn watch_sees_each_change_once_and_costs_one_stat() {
+        let dir = std::env::temp_dir().join(format!("rift-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("settings.json");
+        let mut w = SettingsWatch::new(&f);
+        assert!(!w.changed(), "still no file");
+        std::fs::write(&f, "{}").unwrap();
+        assert!(w.changed(), "appeared");
+        assert!(!w.changed(), "same file: quiet");
+        std::fs::write(&f, r#"{"recording":{"enabled":false}}"#).unwrap();
+        assert!(w.changed(), "size changed");
+        assert!(!w.changed());
+        std::fs::remove_file(&f).unwrap();
+        assert!(w.changed(), "gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_live_keys_apply_while_the_rest_waits_for_the_next_game() {
+        // the LIVE global is shared by tests in this process: this is the only test that writes it
+        let dir = std::env::temp_dir().join(format!("rift-livekeys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AppConfig::parse(&["tray".to_string()], Path::new(r"C:\Users\player")).unwrap();
+        cfg.settings_file = dir.join("settings.json");
+        std::fs::write(&cfg.settings_file, r#"{"video":{"cq":20}}"#).unwrap();
+        let first = reload(&cfg);
+        assert_eq!((first.s.video.cq, first.gate()), (20, crate::logic::Gate::ALL_ON));
+        std::fs::write(&cfg.settings_file, r#"{"video":{"cq":30},"recording":{"enabled":false,"games":{"fortnite":false},"recordQueues":{"aram":false}}}"#).unwrap();
+        let g = refresh_live_keys(&cfg);
+        assert_eq!(g, Refresh::Applied(crate::logic::Gate { enabled: false, league: true, fortnite: false }));
+        let now = get().unwrap();
+        assert_eq!(now.s.video.cq, 20, "video.cq waits for the next game");
+        assert!(!now.queue_wanted(Some(450)), "recordQueues is live");
+        assert!(!now.gate().allows(crate::logic::Game::League), "master off beats a game switched on");
+        // a parse failure and an unreadable file both keep the switches that are in force (and are not "recording on")
+        std::fs::write(&cfg.settings_file, "{ half written").unwrap();
+        assert_eq!(refresh_live_keys(&cfg), Refresh::Unusable);
+        assert_eq!(get().unwrap().gate(), crate::logic::Gate { enabled: false, league: true, fortnite: false });
+        std::fs::remove_file(&cfg.settings_file).unwrap();
+        std::fs::create_dir_all(&cfg.settings_file).unwrap(); // a directory in its place: reading it fails with an I/O error
+        assert_eq!(refresh_live_keys(&cfg), Refresh::RetryLater);
+        assert!(!get().unwrap().gate().enabled);
+        // the watch asks again after `retry`
+        let mut w = SettingsWatch::new(&cfg.settings_file);
+        assert!(!w.changed());
+        w.retry();
+        assert!(w.changed() && !w.changed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

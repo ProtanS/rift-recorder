@@ -25,6 +25,10 @@ pub const ID_OPEN_REC: usize = 1001;
 pub const ID_OPEN_LOG: usize = 1002;
 pub const ID_QUIT: usize = 1003;
 pub const ID_OPEN_REVIEW: usize = 1004;
+pub const ID_ENABLED: usize = 1005;
+pub const ID_LEAGUE: usize = 1006;
+pub const ID_FORTNITE: usize = 1007;
+pub const ID_UPDATE: usize = 1008;
 
 /// rift-review.exe next to this exe (phase 5, its own single-instance window), if it is installed.
 fn review_exe() -> Option<std::path::PathBuf> {
@@ -105,7 +109,7 @@ fn make_icon(look: Look) -> isize {
 }
 
 fn icon_for(c: &Ctx) -> isize {
-    if !c.sh.switch_on.load(Ordering::SeqCst) && c.sh.phase() != Phase::Recording {
+    if (!c.sh.switch_on.load(Ordering::SeqCst) || !c.sh.enabled.load(Ordering::SeqCst)) && c.sh.phase() != Phase::Recording {
         return c.icons[3];
     }
     match c.sh.phase() {
@@ -192,6 +196,24 @@ unsafe fn show_menu(hwnd: HWND, c: &Ctx) {
     let status = wide(&c.sh.status());
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    // the on/off switches: the settings file is the truth (the review window writes it too), read now
+    // an unreadable file shows what the recorder has in force (never "everything on" because a read failed)
+    let (enabled, league, fortnite) = match rift_core::settings::read(&c.cfg.settings_file) {
+        Ok(s) => (s.recording.enabled, s.recording.games.league, s.recording.games.fortnite),
+        Err(_) => (c.sh.enabled.load(Ordering::SeqCst), c.sh.league_on.load(Ordering::SeqCst), c.sh.fortnite_on.load(Ordering::SeqCst)),
+    };
+    let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+    let grey = if enabled { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
+    let (e, l, f) = (wide("Recording on"), wide("Record League"), wide("Record Fortnite"));
+    let _ = AppendMenuW(menu, MF_STRING | check(enabled), ID_ENABLED, PCWSTR(e.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING | check(league) | grey, ID_LEAGUE, PCWSTR(l.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING | check(fortnite) | grey, ID_FORTNITE, PCWSTR(f.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    if let Some(v) = c.sh.update_ready.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let u = wide(&format!("Update now (v{v})"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, PCWSTR(u.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
     let a = wide("Open recordings folder");
     let b = wide("Open log");
     let r = wide(if review_exe().is_some() { "Open review" } else { "Open review (not installed yet)" });
@@ -216,6 +238,27 @@ fn open(file: &str, params: Option<&str>) {
         let f = wide(file);
         let p = params.map(wide);
         let _ = ShellExecuteW(None, PCWSTR(wide("open").as_ptr()), PCWSTR(f.as_ptr()), p.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// A click on one of the three switches: flip it in the settings file (re-read right now, one key changed, atomic write).
+/// The recorder notices within about a second.
+fn toggle(c: &Ctx, id: usize) {
+    let cur = match rift_core::settings::read(&c.cfg.settings_file) {
+        Ok(s) => s.recording,
+        Err(e) => {
+            applog::error(&format!("tray: not changing the switch, the settings file can't be read now: {e:?}"));
+            return;
+        }
+    };
+    let (keys, new, what): (&[&str], bool, &str) = match id {
+        ID_ENABLED => (&["recording", "enabled"], !cur.enabled, "recording"),
+        ID_LEAGUE => (&["recording", "games", "league"], !cur.games.league, "League"),
+        _ => (&["recording", "games", "fortnite"], !cur.games.fortnite, "Fortnite"),
+    };
+    match rift_core::settings::set_bool(&c.cfg.settings_file, keys, new) {
+        Ok(()) => applog::info(&format!("tray: {what} switched {}", if new { "on" } else { "off" })),
+        Err(e) => applog::error(&format!("tray: couldn't change {what} in {}: {e}", c.cfg.settings_file.display())),
     }
 }
 
@@ -266,6 +309,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_OPEN_REVIEW => open_review(),
                 ID_OPEN_LOG => open("notepad.exe", Some(&format!("\"{}\"", c.cfg.log_file.display()))),
                 ID_QUIT => request_quit(&c.sh, false),
+                ID_UPDATE => {
+                    // the recorder applies it as soon as it is idle (the same request file the review window writes)
+                    let dir = c.cfg.settings_file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    match rift_update::write_request(&dir) {
+                        Ok(()) => applog::info("tray: update requested"),
+                        Err(e) => applog::error(&format!("tray: couldn't request the update: {e}")),
+                    }
+                }
+                id @ (ID_ENABLED | ID_LEAGUE | ID_FORTNITE) => toggle(c, id),
                 _ => {}
             }
             LRESULT(0)

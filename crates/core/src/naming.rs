@@ -18,6 +18,20 @@ pub fn original_name(started_local: &str, champ: Option<&str>, game_id: Option<u
     }
 }
 
+/// The game value a Fortnite job and sidecar carry.
+pub const GAME_FORTNITE: &str = "fortnite";
+/// The champion a Fortnite sidecar carries.
+pub const FORTNITE_NAME: &str = "Fortnite";
+
+pub fn is_fortnite(game: Option<&str>) -> bool {
+    game == Some(GAME_FORTNITE)
+}
+
+/// "2026-12-08 20-14 Fortnite.mp4"
+pub fn fortnite_name(started_local: &str) -> String {
+    format!("{} {}.mp4", started_local, FORTNITE_NAME)
+}
+
 /// Folder name for a champion's ranked originals (Riot's championName). Drops characters Windows forbids,
 /// trims spaces and dots, and falls back to "Unknown champion" when nothing is left.
 pub fn champ_folder(champ: Option<&str>) -> String {
@@ -48,6 +62,14 @@ pub fn destination(paths: &Paths, queue: Option<u32>, champ: Option<&str>) -> Pa
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn fortnite_names_and_folder() {
+        assert_eq!(fortnite_name("2026-12-08 20-14"), "2026-12-08 20-14 Fortnite.mp4");
+        assert!(is_fortnite(Some("fortnite")) && !is_fortnite(None) && !is_fortnite(Some("league")));
+        let p = Paths::under(Path::new("C:/t"));
+        assert_eq!(p.fortnite(), p.originals.join("Fortnite"));
+    }
 
     #[test]
     fn match_id_format() {

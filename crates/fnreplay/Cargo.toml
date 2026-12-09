@@ -1,0 +1,13 @@
+[package]
+name = "rift-fnreplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Reads a finished Fortnite .replay (events only) and returns the local player's eliminations. Plain Rust, no dependencies."
+
+[dependencies]
+
+[[bin]]
+name = "fnreplay-dump"
+path = "src/bin/fnreplay-dump.rs"

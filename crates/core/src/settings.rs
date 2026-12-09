@@ -28,13 +28,37 @@ pub struct Settings {
     pub audio: Audio,
     pub integrations: Integrations,
     pub review: Review,
+    pub updates: Updates,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct Updates {
+    /// true: a newer release is downloaded and applied by itself when the recorder is idle; false: downloaded, applied only
+    /// when asked (the review window's update button)
+    pub auto: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Updates { auto: true, extra: Map::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Recording {
+    /// master switch: false = record nothing (applies live)
+    pub enabled: bool,
+    /// per-game switches (apply live)
+    pub games: Games,
+    /// the Fortnite originals folder is pruned (oldest first) above this many GB
+    #[serde(rename = "fortniteCapGB")]
+    pub fortnite_cap_gb: i64,
     /// empty = `%USERPROFILE%\Videos\Rift Recorder` (rift_core::config::home_for)
     pub home: String,
     /// the League install folder that holds `lockfile`; empty = found by itself (rift_league::lockfile::candidates)
@@ -48,6 +72,21 @@ pub struct Recording {
     pub trim_loading_screen: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Games {
+    pub league: bool,
+    pub fortnite: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for Games {
+    fn default() -> Self {
+        Games { league: true, fortnite: true, extra: Map::new() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,6 +162,7 @@ impl Default for Settings {
             audio: Audio::default(),
             integrations: Integrations::default(),
             review: Review::default(),
+            updates: Updates::default(),
             extra: Map::new(),
         }
     }
@@ -130,6 +170,9 @@ impl Default for Settings {
 impl Default for Recording {
     fn default() -> Self {
         Recording {
+            enabled: true,
+            games: Games::default(),
+            fortnite_cap_gb: crate::config::FORTNITE_MAX_GB as i64,
             home: String::new(),
             league_folder: String::new(),
             champion_cap_gb: crate::config::ORIGINALS_MAX_GB as i64,
@@ -209,6 +252,26 @@ pub fn load_checked(path: &Path) -> (Settings, Option<PathBuf>) {
     }
 }
 
+/// Why a settings file could not be read right now.
+#[derive(Debug)]
+pub enum ReadError {
+    /// the file exists but could not be read (a sharing violation while a writer renames, an antivirus scan): try again
+    Io(std::io::Error),
+    /// it does not parse (a half-written or hand-broken file); it is left where it is
+    Parse(String),
+}
+
+/// Reads and parses WITHOUT moving anything: a missing file is the defaults (`Ok`), any other failure is an error the caller
+/// answers by keeping what it had (the recorder's live on/off switches must never flip back on because a read failed).
+pub fn read(path: &Path) -> Result<Settings, ReadError> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(ReadError::Io(e)),
+    };
+    serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')).map_err(|e| ReadError::Parse(e.to_string()))
+}
+
 pub fn load(path: &Path) -> Settings {
     load_checked(path).0
 }
@@ -217,18 +280,23 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomic write: unique temp file next to `path`, then rename over it.
 pub fn save(path: &Path, s: &Settings) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(s).map_err(std::io::Error::other)?;
+    write_atomic(path, text.as_bytes())
+}
+
+/// tmp + rename, creating the folder (also used for status.json).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(s).map_err(std::io::Error::other)?;
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     let res = (|| {
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, path)
@@ -237,6 +305,32 @@ pub fn save(path: &Path, s: &Settings) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+/// Change ONE boolean in the settings file (the tray menu's writer): the file is read again right now, so a change the
+/// review window made a moment ago is kept, every other key (known or not) stays as it is, and the write is atomic.
+/// A file that does not parse is left alone (Err) instead of being replaced.
+pub fn set_bool(path: &Path, keys: &[&str], value: bool) -> std::io::Result<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".to_string(),
+        Err(e) => return Err(e),
+    };
+    let mut root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if !root.is_object() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings.json is not an object"));
+    }
+    let mut cur = &mut root;
+    for (i, k) in keys.iter().enumerate() {
+        let obj = cur.as_object_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{k}: parent is not an object")))?;
+        if i + 1 == keys.len() {
+            obj.insert((*k).to_string(), Value::Bool(value));
+            break;
+        }
+        cur = obj.entry((*k).to_string()).or_insert_with(|| Value::Object(Map::new()));
+    }
+    let out = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
+    write_atomic(path, out.as_bytes())
 }
 
 fn range(field: &str, v: i64, lo: i64, hi: i64) -> Result<(), (String, String)> {
@@ -303,6 +397,7 @@ pub fn validate(s: &Settings) -> Result<(), (String, String)> {
         return Err((f.into(), "must be a folder path".into()));
     }
     range("recording.championCapGB", s.recording.champion_cap_gb, 20, 4000)?;
+    range("recording.fortniteCapGB", s.recording.fortnite_cap_gb, 10, 4000)?;
     range("recording.unrankedKeep", s.recording.unranked_keep, 0, 50)?;
     if s.mark_vk().is_none() {
         return Err(("recording.markKey".into(), "must be F1 to F12".into()));
@@ -358,6 +453,55 @@ mod tests {
 
     fn tempdir(n: &str) -> TempDir {
         TempDir::new(&format!("settings-{n}"))
+    }
+
+    #[test]
+    fn on_off_keys_default_on_and_survive_a_save() {
+        let d = tempdir("onoff");
+        let p = d.path().join(FILE_NAME);
+        let s = Settings::default();
+        assert!(s.recording.enabled && s.recording.games.league && s.recording.games.fortnite);
+        assert_eq!(s.recording.fortnite_cap_gb, 100);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["recording"]["enabled"], true);
+        assert_eq!(v["recording"]["games"], json!({"league": true, "fortnite": true}));
+        assert_eq!(v["recording"]["fortniteCapGB"], 100);
+        fs::write(&p, r#"{"recording":{"enabled":false,"games":{"fortnite":false,"valorant":true}}}"#).unwrap();
+        let mut s = load(&p);
+        assert!(!s.recording.enabled && s.recording.games.league && !s.recording.games.fortnite);
+        s.recording.games.league = false;
+        save(&p, &s).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["recording"]["games"], json!({"league": false, "fortnite": false, "valorant": true}));
+        assert_eq!(v["recording"]["enabled"], false);
+        let mut bad = Settings::default();
+        bad.recording.fortnite_cap_gb = 9;
+        assert_eq!(validate(&bad).unwrap_err().0, "recording.fortniteCapGB");
+    }
+
+    #[test]
+    fn set_bool_changes_one_key_and_keeps_the_rest() {
+        let d = tempdir("setbool");
+        let p = d.path().join("sub").join(FILE_NAME);
+        // no file: created with just that key
+        set_bool(&p, &["recording", "enabled"], false).unwrap();
+        assert!(!load(&p).recording.enabled);
+        fs::write(&p, "\u{feff}{\"future\":{\"a\":1},\"video\":{\"cq\":20},\"recording\":{\"games\":{\"fortnite\":true,\"valorant\":true},\"fortniteCapGB\":55}}").unwrap();
+        set_bool(&p, &["recording", "games", "fortnite"], false).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["recording"]["games"], json!({"fortnite": false, "valorant": true}));
+        assert_eq!((&v["future"], &v["video"]["cq"], &v["recording"]["fortniteCapGB"]), (&json!({"a": 1}), &json!(20), &json!(55)));
+        // a change another writer made between our two writes is not lost (the file is re-read each time)
+        let mut other = load(&p);
+        other.video.cq = 31;
+        save(&p, &other).unwrap();
+        set_bool(&p, &["recording", "enabled"], false).unwrap();
+        let s = load(&p);
+        assert_eq!((s.video.cq, s.recording.enabled, s.recording.games.fortnite), (31, false, false));
+        // a broken file is not overwritten
+        fs::write(&p, "{ nope").unwrap();
+        assert!(set_bool(&p, &["recording", "enabled"], true).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "{ nope");
     }
 
     #[test]
