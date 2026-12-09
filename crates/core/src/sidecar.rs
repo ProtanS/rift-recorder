@@ -22,7 +22,7 @@ pub struct ReplayFacts {
     pub placement: Option<u32>,
 }
 
-/// One hotkey mark: `t` is seconds into the review copy, `game_s` is the in-game clock.
+/// One mark from an old recording (the in-game mark hotkey is gone; sidecars written before still carry these): `t` is seconds into the review copy, `game_s` is the in-game clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
     pub t: f64,
@@ -128,7 +128,7 @@ pub fn death_events(job: &Job) -> Option<Vec<Event>> {
     Some(job.deaths.iter().map(|&d| serde_json::json!({"t": round1(d.max(0.0)), "kind": "death"})).collect())
 }
 
-/// Hotkey marks as seconds into the review copy. Trimmed copies start at 0:00 (recorder.py: cut snaps up to 2 s
+/// Old hotkey marks as seconds into the review copy (a job recorded now has none, so this is empty). Trimmed copies start at 0:00 (recorder.py: cut snaps up to 2 s
 /// early); rift-recorder's trim records where the kept video starts (`cut_s`), so 0:00 lies `offset - cut_s` into the
 /// file. Untrimmed ones still have the loading screen in front, so they are shifted by the offset.
 pub fn review_marks(job: &Job) -> Vec<Mark> {
@@ -212,6 +212,15 @@ mod tests {
         s.events = Some(vec![serde_json::json!({"t": 1.0})]);
         let text = s.to_file_text().unwrap();
         assert!(text.contains(" \"events\": [\r\n  {\r\n   \"t\": 1.0\r\n  }\r\n ]\r\n}"));
+    }
+
+    #[test]
+    fn a_job_without_marks_writes_an_empty_marks_array() {
+        // new recordings have no marks (the hotkey is gone); old readers still expect the key
+        assert!(review_marks(&job(Some(5.0), vec![])).is_empty());
+        let mut s: Sidecar = serde_json::from_str(&std::fs::read_to_string(FIXTURE).unwrap()).unwrap();
+        s.marks = review_marks(&job(None, vec![]));
+        assert!(s.to_file_text().unwrap().contains(" \"marks\": []"));
     }
 
     #[test]

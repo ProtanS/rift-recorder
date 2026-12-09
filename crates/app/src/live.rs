@@ -1,7 +1,7 @@
 //! The user's settings file (`%USERPROFILE%\.rift-recorder\settings.json`, spec ui/SETTINGS.md) as the recorder uses it.
 //! `reload` runs at launch and when a new game starts (never mid-recording: a recording keeps the values it started
 //! with because they are copied into its `SessionOpts`). A bad value falls back to its default and is logged. In test
-//! mode `recording.home` and `recording.markKey` are ignored (test folders and the test hotkey stay). No Windows dependency.
+//! mode `recording.home` is ignored (the test folders stay). No Windows dependency.
 use crate::applog;
 use crate::config::{is_absolute, AppConfig};
 use rift_audio::AudioConfig;
@@ -23,7 +23,6 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "recording.games",
     "recording.fortniteCapGB",
     "updates.auto",
-    "recording.markKey",
     "recording.trimLoadingScreen",
     "video.cq",
     "video.maxMbps",
@@ -33,7 +32,6 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "audio.spotifyExe",
     "audio.discordExe",
     "audio.micInMix",
-    "integrations.streamConsolePing",
     "integrations.fpsLog",
     "integrations.alertCommand",
 ];
@@ -45,7 +43,6 @@ pub struct Applied {
     pub s: Settings,
     /// folders in force (`recording.home` applied outside test mode)
     pub paths: Paths,
-    pub hotkey_vk: u32,
 }
 
 #[derive(PartialEq)]
@@ -78,7 +75,6 @@ fn reset(s: &mut Settings, field: &str) -> bool {
         "recording.championCapGB" => s.recording.champion_cap_gb = d.recording.champion_cap_gb,
         "recording.unrankedKeep" => s.recording.unranked_keep = d.recording.unranked_keep,
         "recording.fortniteCapGB" => s.recording.fortnite_cap_gb = d.recording.fortnite_cap_gb,
-        "recording.markKey" => s.recording.mark_key = d.recording.mark_key,
         "video.cq" => s.video.cq = d.video.cq,
         "video.maxMbps" => s.video.max_mbps = d.video.max_mbps,
         "video.fps" => s.video.fps = d.video.fps,
@@ -108,7 +104,6 @@ impl Applied {
         s.review = d.review.clone(); // the review app's own keys: not checked here
         if cfg.test_mode() {
             s.recording.home = d.recording.home.clone();
-            s.recording.mark_key = d.recording.mark_key.clone();
         } else if !s.recording.home.trim().is_empty() {
             let h = Path::new(s.recording.home.trim());
             if !is_absolute(h) || !home_ok(h) {
@@ -125,8 +120,7 @@ impl Applied {
         }
         // empty home = the launch layout (the default folder under the profile)
         let paths = if cfg.test_mode() || s.recording.home.trim().is_empty() { cfg.paths.clone() } else { Paths::with_home(Path::new(s.recording.home.trim()), &cfg.paths.state) };
-        let hotkey_vk = if cfg.test_mode() { cfg.hotkey_vk } else { s.mark_vk().unwrap_or(cfg.hotkey_vk) };
-        (Applied { s, paths, hotkey_vk }, notes)
+        (Applied { s, paths }, notes)
     }
 
     pub fn limits(&self) -> Limits {
@@ -199,6 +193,10 @@ pub fn differences(s: &Settings) -> Vec<String> {
     out
 }
 
+/// Keys of removed features (the in-game mark hotkey, 2026-12-09): an old settings file may still hold them. They are
+/// kept untouched in the `extra` maps and are not worth a warning.
+const RETIRED_KEYS: &[&str] = &["recording.markKey", "integrations.streamConsolePing"];
+
 /// "audio.spotifyexe" for every key in the file that is not a field of this build's settings structs (they are kept in the
 /// serde `extra` maps, untouched, but have no effect here). The `review` section belongs to the review app: not walked.
 pub fn unknown_keys(s: &Settings) -> Vec<String> {
@@ -226,6 +224,7 @@ pub fn unknown_keys(s: &Settings) -> Vec<String> {
             }
         }
     }
+    out.retain(|k| !RETIRED_KEYS.contains(&k.as_str()));
     out
 }
 
@@ -315,7 +314,7 @@ pub enum Refresh {
 }
 
 /// The settings file changed: apply ONLY the live keys (`recording.enabled`, `recording.games`, `recording.recordQueues`)
-/// to the values in force; everything else (video, audio, folders, hotkey ...) waits for the next game as before.
+/// to the values in force; everything else (video, audio, folders ...) waits for the next game as before.
 /// A file that cannot be read, or does not parse, changes nothing: recording must not turn back on because a read failed.
 /// Before the first `reload` this is a full reload.
 pub fn refresh_live_keys(cfg: &AppConfig) -> Refresh {
@@ -376,7 +375,7 @@ pub fn write_supported(cfg: &AppConfig) -> std::io::Result<()> {
 mod tests {
     #[test]
     fn unknown_keys_are_listed_with_their_section() {
-        let json = r#"{"v":1,"audio":{"spotifyexe":"x.exe","discordExe":"D.exe"},"integrations":{"fpsLog":true,"discordAlerts":true},"recording":{"recordQueues":{"aramm":false}},"review":{"anything":1},"topLevel":2}"#;
+        let json = r#"{"v":1,"audio":{"spotifyexe":"x.exe","discordExe":"D.exe"},"integrations":{"fpsLog":true,"discordAlerts":true,"streamConsolePing":true},"recording":{"recordQueues":{"aramm":false},"markKey":"F3"},"review":{"anything":1},"topLevel":2}"#;
         let s: Settings = serde_json::from_str(json).unwrap();
         let mut k = unknown_keys(&s);
         k.sort();
@@ -420,7 +419,6 @@ mod tests {
         assert_eq!(a.paths, c.paths);
         assert_eq!(a.paths, Paths::default_windows(Path::new(r"C:\Users\player")));
         assert_eq!(a.paths.originals, Path::new(r"C:\Users\player").join("Videos").join("Rift Recorder"));
-        assert_eq!(a.hotkey_vk, c.hotkey_vk);
         assert_eq!(a.limits(), Limits::default());
         for q in [None, Some(420), Some(440), Some(400), Some(450), Some(1700), Some(3140), Some(0)] {
             assert!(a.queue_wanted(q), "{q:?}");
@@ -433,14 +431,14 @@ mod tests {
         assert!(a.queue_wanted(Some(420)) && a.s.recording.fortnite_cap_gb == 100);
         assert!(a.s.recording.trim_loading_screen);
         let i = &a.s.integrations;
-        assert!(!i.stream_console_ping && !i.fps_log && i.alert_command.is_empty(), "nothing outside this PC is used by default");
+        assert!(!i.fps_log && i.alert_command.is_empty(), "nothing outside this PC is used by default");
         assert_eq!(Settings::default().recording.champion_cap_gb as u64, rift_core::config::ORIGINALS_MAX_GB);
         assert_eq!(Settings::default().recording.unranked_keep as usize, rift_core::config::UNRANKED_KEEP);
     }
 
     #[test]
     fn set_values_reach_the_config() {
-        let s = parse(r#"{"recording":{"home":"D:\\Games","championCapGB":300,"unrankedKeep":5,"markKey":"F7","recordQueues":{"aram":false,"other":false}},
+        let s = parse(r#"{"recording":{"home":"D:\\Games","championCapGB":300,"unrankedKeep":5,"recordQueues":{"aram":false,"other":false}},
             "video":{"cq":18,"maxMbps":20,"fps":30,"keyframeSeconds":2},"audio":{"spotifyExe":"Spotify.exe","micInMix":false}}"#);
         let c = prod();
         let (a, notes) = Applied::build(s, &c, &exists);
@@ -448,7 +446,6 @@ mod tests {
         assert_eq!(a.paths, Paths::with_home(Path::new(r"D:\Games"), &c.paths.state));
         assert_eq!(a.paths.review, Path::new(r"D:\Games").join(".review"));
         assert_eq!(a.limits(), Limits { originals_max_gb: 300, unranked_keep: 5, fortnite_max_gb: 100 });
-        assert_eq!(a.hotkey_vk, 0x76);
         assert!(!a.queue_wanted(Some(450)) && !a.queue_wanted(Some(2400)) && !a.queue_wanted(Some(3140)));
         assert!(a.queue_wanted(Some(420)) && a.queue_wanted(Some(1700)) && a.queue_wanted(None));
         let v = &a.s.video;
@@ -462,14 +459,13 @@ mod tests {
 
     #[test]
     fn a_value_out_of_range_falls_back_alone() {
-        let s = parse(r#"{"video":{"cq":99,"fps":45,"maxMbps":30},"recording":{"championCapGB":5,"markKey":"F13","unrankedKeep":9},"audio":{"discordExe":"C:\\x\\d.exe"}}"#);
+        let s = parse(r#"{"video":{"cq":99,"fps":45,"maxMbps":30},"recording":{"championCapGB":5,"unrankedKeep":9},"audio":{"discordExe":"C:\\x\\d.exe"}}"#);
         let (a, notes) = Applied::build(s, &prod(), &exists);
-        assert_eq!(notes.len(), 5, "{notes:?}");
+        assert_eq!(notes.len(), 4, "{notes:?}");
         assert!(notes.iter().any(|n| n.starts_with("video.cq = 99")), "{notes:?}");
         let (v, d) = (&a.s, Settings::default());
-        assert_eq!((v.video.cq, v.video.fps, v.recording.champion_cap_gb, v.recording.mark_key.as_str(), v.audio.discord_exe.as_str()), (d.video.cq, d.video.fps, d.recording.champion_cap_gb, "F3", "Discord.exe"));
+        assert_eq!((v.video.cq, v.video.fps, v.recording.champion_cap_gb, v.audio.discord_exe.as_str()), (d.video.cq, d.video.fps, d.recording.champion_cap_gb, "Discord.exe"));
         assert_eq!((v.video.max_mbps, v.recording.unranked_keep), (30, 9), "the valid values stay");
-        assert_eq!(a.hotkey_vk, 0x72);
         // a home that is not an existing folder (or not absolute) is the default too
         for home in ["D:\\\\Nope", "relative"] {
             let (a, notes) = Applied::build(parse(&format!(r#"{{"recording":{{"home":"{home}"}}}}"#)), &prod(), &|p| p != Path::new(r"D:\Nope"));
@@ -481,27 +477,26 @@ mod tests {
     #[test]
     fn jasons_values_keep_his_setup() {
         // the keys a settings.json needs to behave like the recorder did before these became settings (2026-12-01)
-        let s = parse(r#"{"recording":{"home":"G:\\LeagueReview"},"integrations":{"streamConsolePing":true,"fpsLog":true,
+        let s = parse(r#"{"recording":{"home":"G:\\LeagueReview"},"integrations":{"fpsLog":true,
             "alertCommand":"ssh -o BatchMode=yes server python3 /srv/rift_alert.py"}}"#);
         let (a, notes) = Applied::build(s, &prod(), &exists);
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!((a.paths.originals.clone(), a.paths.review.clone()), (PathBuf::from(r"G:\LeagueReview"), PathBuf::from(r"G:\LeagueReview").join(".review")));
-        assert!(a.s.integrations.stream_console_ping && a.s.integrations.fps_log);
+        assert!(a.s.integrations.fps_log);
         let d = differences(&a.s);
         assert!(d.contains(&"integrations.alertCommand=(set)".to_string()) && !d.iter().any(|x| x.contains("ssh")), "{d:?}");
     }
 
     #[test]
-    fn test_mode_ignores_home_and_hotkey_but_takes_the_rest() {
+    fn test_mode_ignores_home_but_takes_the_rest() {
         let c = test_cfg();
-        let s = parse(r#"{"recording":{"home":"D:\\Games","markKey":"F9","championCapGB":300},"video":{"cq":30}}"#);
+        let s = parse(r#"{"recording":{"home":"D:\\Games","championCapGB":300},"video":{"cq":30}}"#);
         let (a, notes) = Applied::build(s, &c, &exists);
         assert!(notes.is_empty());
         assert_eq!(a.paths, c.paths, "paths stay under the test root");
         assert!(a.paths.originals.starts_with(r"G:\RECORDINGS\rift-test"));
-        assert_eq!(a.hotkey_vk, c.hotkey_vk);
         assert_eq!((a.limits().originals_max_gb, a.s.video.cq), (300, 30));
-        assert!(!differences(&a.s).iter().any(|d| d.starts_with("recording.home") || d.starts_with("recording.markKey")));
+        assert!(!differences(&a.s).iter().any(|d| d.starts_with("recording.home")));
     }
 
     #[test]

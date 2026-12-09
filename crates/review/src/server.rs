@@ -1,5 +1,6 @@
 //! The HTTP side: a small std-only HTTP/1.1 server on 127.0.0.1 (keep-alive, Range, JSON), routes under /<token>.
 use crate::app::App;
+use crate::clips::{self, ClipError};
 use crate::library;
 use crate::notes;
 use crate::range::{parse_range, RangeResult, OPEN_CAP};
@@ -280,6 +281,19 @@ pub fn handle(app: &App, req: &Request) -> Response {
                 Response::err(400, "unknown window action")
             }
         }
+        (["api", "clip", id, "estimate"], _) if get => with_entry(app, id, |e| clip_estimate(e, req)),
+        (["api", "clip", id], "POST") => with_entry(app, id, |e| clip_save(app, e, req)),
+        (["api", "clips"], _) if get => Response::json(200, &Value::Array(clips::list(&app.home))),
+        (["api", "clips", name, "copy"], "POST") => clip_file_action(app, name, "copy"),
+        (["api", "clips", name, "reveal"], "POST") => clip_file_action(app, name, "reveal"),
+        (["api", "clips", name], "DELETE") => match clips::delete(&app.home, name, &|m| app.log(m)) {
+            Ok(()) => Response::json(200, &json!({"ok": true})),
+            Err(e) => clip_err(app, e),
+        },
+        (["media", "clip", name], _) if get => match clips::path_for(&app.home, name) {
+            Ok(p) => file_response(p, "video/mp4", req.header("range")),
+            Err(e) => clip_err(app, e),
+        },
         (["media", id], _) if get => with_entry(app, id, |e| file_response(e.abs.clone(), "video/mp4", req.header("range"))),
         (["media", id, "track", file], _) if get => with_entry(app, id, |e| {
             let Some(n) = file.strip_suffix(".m4a").and_then(|n| n.parse::<usize>().ok()).filter(|n| *n >= 1) else { return Response::err(404, "no such track") };
@@ -358,6 +372,78 @@ fn put_settings(app: &App, req: &Request) -> Response {
         return Response::err(500, &format!("could not save settings: {e}"));
     }
     Response::json(200, &app.settings_json(&new))
+}
+
+/// `?a=1&b=x` of the request target, percent-decoded.
+fn query(req: &Request) -> Vec<(String, String)> {
+    let q = req.target.split_once('?').map_or("", |(_, q)| q);
+    q.split('&').filter(|p| !p.is_empty()).filter_map(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        Some((percent_decode(&k.replace('+', " "))?, percent_decode(&v.replace('+', " "))?))
+    }).collect()
+}
+
+fn clip_err(app: &App, e: ClipError) -> Response {
+    match e {
+        ClipError::Bad(m) => Response::err(400, &m),
+        ClipError::Busy => Response::err(409, "a clip is already being cut, try again in a moment"),
+        ClipError::NotFound => Response::err(404, "no such clip"),
+        ClipError::Io(m) => {
+            app.log(&format!("clip: {m}"));
+            Response::err(500, &m)
+        }
+    }
+}
+
+fn clip_estimate(e: &library::Entry, req: &Request) -> Response {
+    let q = query(req);
+    let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let (Some(start), Some(end)) = (get("start").and_then(|v| v.parse::<f64>().ok()), get("end").and_then(|v| v.parse::<f64>().ok())) else {
+        return Response::err(400, "need start and end (seconds)");
+    };
+    let audio = match clips::parse_audio(get("audio").map(|a| Value::String(a.to_string())).as_ref()) {
+        Ok(a) => a,
+        Err(m) => return Response::err(400, &m),
+    };
+    match clips::estimate(e, start, end, audio) {
+        Ok(i) => Response::json(200, &json!({"bytes": i.bytes, "videoStart": i.video_start, "start": i.start, "end": i.end, "tracks": i.tracks})),
+        Err(ClipError::Bad(m)) => Response::err(400, &m),
+        Err(ClipError::Io(m)) => Response::err(500, &m),
+        Err(_) => Response::err(500, "could not estimate"),
+    }
+}
+
+fn clip_save(app: &App, e: &library::Entry, req: &Request) -> Response {
+    let Some(b) = req.json() else { return Response::err(400, "body must be JSON {start, end, audio, title}") };
+    let (Some(start), Some(end)) = (b.get("start").and_then(Value::as_f64), b.get("end").and_then(Value::as_f64)) else { return Response::err(400, "need start and end (numbers, seconds)") };
+    let audio = match clips::parse_audio(b.get("audio")) {
+        Ok(a) => a,
+        Err(m) => return Response::err(400, &m),
+    };
+    let title = b.get("title").and_then(Value::as_str).unwrap_or("");
+    match clips::save(&app.home, e, start, end, audio, title, &|m| app.log(m)) {
+        Ok(clip) => Response::json(200, &json!({"ok": true, "clip": clip})),
+        Err(er) => clip_err(app, er),
+    }
+}
+
+/// copy (file to the clipboard) and reveal (Explorer) of a clip, by bare name.
+fn clip_file_action(app: &App, name: &str, what: &str) -> Response {
+    let p = match clips::path_for(&app.home, name) {
+        Ok(p) => p,
+        Err(e) => return clip_err(app, e),
+    };
+    let r = if what == "copy" { crate::shell::copy_file_to_clipboard(&p) } else { crate::shell::reveal(&p) };
+    match r {
+        Ok(()) => {
+            app.log(&format!("clip: {what} \"{name}\""));
+            Response::json(200, &json!({"ok": true}))
+        }
+        Err(m) => {
+            app.log(&format!("clip: {what} \"{name}\" failed: {m}"));
+            Response::err(500, &m)
+        }
+    }
 }
 
 fn with_entry(app: &App, id: &str, f: impl FnOnce(&library::Entry) -> Response) -> Response {
@@ -803,6 +889,139 @@ mod tests {
         assert!(all.contains("Content-Range: bytes 90-99/100"));
         assert_eq!(all.matches("HTTP/1.1 ").count(), 2, "two answers on one connection: {all}");
         assert!(all.contains("\"recorder\":\"unknown\""));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ---- clips ------------------------------------------------------------------------------------------------------
+
+    fn game_app(name: &str) -> (App, PathBuf) {
+        let (app, root) = test_app(name, closed());
+        let g = app.home.join("Talon").join("2026-12-08 20-14 Talon (NA1_77).mp4");
+        crate::clips::testkit::make_recording(&g, 2, 1);
+        std::fs::write(g.with_extension("json"), r#"{"match_id":"NA1_77","champion":"Talon","recorded":"x","duration_s":4,"loading_trimmed":true,"original":"x","marks":[]}"#).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        (app, root)
+    }
+
+    fn u(app: &App, rest: &str) -> String {
+        format!("/{}/{rest}", app.token)
+    }
+
+    #[test]
+    fn clip_estimate_save_list_play_copy_delete() {
+        let (app, root) = game_app("clips-flow");
+        let est = j(&handle(&app, &req("GET", &u(&app, "api/clip/NA1_77/estimate?start=1.5&end=3&audio=mix"), "")));
+        assert!(est["bytes"].as_u64().unwrap() > 1000);
+        assert!((est["videoStart"].as_f64().unwrap() - 1.0).abs() < 1e-9, "the keyframe before 1.5 s");
+        // save
+        let body = r#"{"start":1.5,"end":3,"audio":"mix","title":"flash: *outplay*"}"#;
+        let r = handle(&app, &req("POST", &u(&app, "api/clip/NA1_77"), body));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(r.body_bytes().unwrap()));
+        let v = j(&r);
+        assert_eq!(v["ok"], true);
+        let c = &v["clip"];
+        assert_eq!(c["name"], "2026-12-08 20-14 Talon flash outplay.mp4");
+        assert_eq!((c["title"].clone(), c["source"].clone(), c["game"].clone(), c["champion"].clone()), (json!("flash: *outplay*"), json!("NA1_77"), json!("league"), json!("Talon")));
+        assert!((c["seconds"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+        let file = app.home.join("Clips").join("2026-12-08 20-14 Talon flash outplay.mp4");
+        assert_eq!(c["bytes"].as_u64().unwrap(), std::fs::metadata(&file).unwrap().len());
+        assert_eq!(est["bytes"].as_u64().unwrap(), c["bytes"].as_u64().unwrap(), "the estimate is the real size");
+        // sidecar = the contract's keys
+        let sc: Value = serde_json::from_str(&std::fs::read_to_string(file.with_extension("json")).unwrap()).unwrap();
+        for k in ["source", "sourceFile", "start", "end", "audio", "created", "title"] {
+            assert!(sc.get(k).is_some(), "sidecar key {k}");
+        }
+        assert_eq!((sc["source"].clone(), sc["sourceFile"].clone(), sc["audio"].clone()), (json!("NA1_77"), json!("Talon/2026-12-08 20-14 Talon (NA1_77).mp4"), json!("mix")));
+        // same title again: (2)
+        let r2 = j(&handle(&app, &req("POST", &u(&app, "api/clip/NA1_77"), body)));
+        assert_eq!(r2["clip"]["name"], "2026-12-08 20-14 Talon flash outplay (2).mp4");
+        // the library does not show the clips as games
+        let lib = j(&handle(&app, &req("GET", &u(&app, "api/library"), "")));
+        assert_eq!(lib["games"].as_array().unwrap().len(), 1);
+        // the list: newest first
+        let list = j(&handle(&app, &req("GET", &u(&app, "api/clips"), "")));
+        assert_eq!(list.as_array().unwrap().len(), 2);
+        // playback with Range
+        let name = "2026-12-08%2020-14%20Talon%20flash%20outplay.mp4";
+        let mut rq = req("GET", &u(&app, &format!("media/clip/{name}")), "");
+        rq.headers.push(("range".into(), "bytes=0-99".into()));
+        let m = handle(&app, &rq);
+        assert_eq!(m.status, 206);
+        assert!(m.headers.iter().any(|(k, v)| *k == "Content-Range" && v.starts_with("bytes 0-99/")));
+        assert_eq!(handle(&app, &req("GET", &u(&app, "media/clip/nothere.mp4"), "")).status, 404);
+        // copy / reveal: names are checked first; off Windows the shell call itself is an error
+        assert_eq!(handle(&app, &req("POST", &u(&app, "api/clips/x.txt/copy"), "")).status, 400);
+        assert_eq!(handle(&app, &req("POST", &u(&app, "api/clips/nothere.mp4/reveal"), "")).status, 404);
+        let cp = handle(&app, &req("POST", &u(&app, &format!("api/clips/{name}/copy")), ""));
+        assert_eq!(cp.status, if cfg!(windows) { 200 } else { 500 });
+        // delete
+        let d = handle(&app, &req("DELETE", &u(&app, &format!("api/clips/{name}")), ""));
+        assert_eq!(d.status, 200);
+        assert!(!file.exists() && !file.with_extension("json").exists());
+        assert_eq!(handle(&app, &req("DELETE", &u(&app, &format!("api/clips/{name}")), "")).status, 404);
+        assert!(app.home.join("Talon").join("2026-12-08 20-14 Talon (NA1_77).mp4").exists(), "the game is untouched");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clip_save_rejects_bad_ranges_and_audio_with_plain_messages() {
+        let (app, root) = game_app("clips-bad");
+        let post = |b: &str| handle(&app, &req("POST", &u(&app, "api/clip/NA1_77"), b));
+        for (b, want) in [
+            (r#"{"start":2,"end":2}"#, "after its start"),
+            (r#"{"start":3,"end":2}"#, "after its start"),
+            (r#"{"start":1,"end":1.4}"#, "at least 1 second"),
+            (r#"{"start":0,"end":601}"#, "10 minutes"),
+            (r#"{"start":1,"end":9}"#, "ends after the recording"),
+            (r#"{"start":-1,"end":2}"#, "before the recording"),
+            (r#"{"start":1,"end":2,"audio":"nope"}"#, "audio must be"),
+            (r#"{"start":1,"end":2,"audio":9}"#, "no audio track 9"),
+            (r#"{"start":"x","end":2}"#, "need start and end"),
+            ("not json", "body must be JSON"),
+        ] {
+            let r = post(b);
+            assert_eq!(r.status, 400, "{b}");
+            let msg = j(&r)["error"].as_str().unwrap().to_string();
+            assert!(msg.contains(want), "{b}: {msg}");
+        }
+        assert!(!app.home.join("Clips").exists() || std::fs::read_dir(app.home.join("Clips")).unwrap().next().is_none(), "a rejected cut leaves nothing");
+        assert_eq!(handle(&app, &req("POST", &u(&app, "api/clip/NA1_404"), r#"{"start":1,"end":3}"#)).status, 404);
+        let q = |s: &str| handle(&app, &req("GET", &u(&app, &format!("api/clip/NA1_77/estimate{s}")), "")).status;
+        assert_eq!((q("?start=1&end=3"), q("?start=2&end=2"), q("?end=3"), q("?start=1&end=3&audio=zzz"), q("?start=1&end=3&audio=all")), (200, 400, 400, 400, 200));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_second_cut_while_one_runs_is_a_409() {
+        let (app, root) = game_app("clips-409");
+        let g = crate::clips::CutGuard::try_new(&app.home).unwrap();
+        let r = handle(&app, &req("POST", &u(&app, "api/clip/NA1_77"), r#"{"start":1,"end":3}"#));
+        assert_eq!(r.status, 409);
+        assert!(j(&r)["error"].as_str().unwrap().contains("already being cut"));
+        drop(g);
+        assert_eq!(handle(&app, &req("POST", &u(&app, "api/clip/NA1_77"), r#"{"start":1,"end":3}"#)).status, 200);
+        // two real cuts racing from two threads: exactly the ones that started while the other ran get 409, never a broken file
+        let app = std::sync::Arc::new(app);
+        let results: Vec<u16> = (0..4).map(|k| { let a = app.clone(); std::thread::spawn(move || handle(&a, &req("POST", &u(&a, "api/clip/NA1_77"), &format!(r#"{{"start":0,"end":4,"title":"race {k}"}}"#))).status) }).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.iter().all(|s| *s == 200 || *s == 409) && results.contains(&200), "{results:?}");
+        let ok = results.iter().filter(|s| **s == 200).count();
+        let n = std::fs::read_dir(app.home.join("Clips")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".mp4")).count();
+        assert_eq!(n, 1 + ok, "one clip per successful cut");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clip_delete_cannot_leave_clips_or_touch_other_files() {
+        let (app, root) = game_app("clips-del");
+        let game = app.home.join("Talon").join("2026-12-08 20-14 Talon (NA1_77).mp4");
+        std::fs::create_dir_all(app.home.join("Clips")).unwrap();
+        std::fs::write(app.home.join("x.mp4"), "a game one level up").unwrap();
+        std::fs::write(app.home.join("Clips").join("note.txt"), "t").unwrap();
+        for t in ["api/clips/..%5Cx.mp4", "api/clips/..%2Fx.mp4", "api/clips/..", "api/clips/note.txt", "api/clips/x.json", "api/clips/%2E%2E%5CTalon%5Cg.mp4", "api/clips/C%3A%5Cx.mp4", "api/clips/a%00.mp4"] {
+            let r = handle(&app, &req("DELETE", &u(&app, t), ""));
+            assert!(r.status == 400 || r.status == 404, "{t}: {}", r.status);
+        }
+        assert!(game.exists() && app.home.join("x.mp4").exists() && app.home.join("Clips").join("note.txt").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -42,7 +42,7 @@ pub struct RealHost {
     settings_watch: SettingsWatch,
     fn_watch: FortniteWatch,
     status: StatusWriter,
-    /// the game of the recording that is being started / runs (its tick 0 is shared for the marks)
+    /// the game of the recording that is being started / runs
     cur_game: Game,
     last_gate: Option<Gate>,
 }
@@ -157,7 +157,6 @@ impl Host for RealHost {
         // a new game: read the settings file again (a recording in progress never sees a change)
         let a = crate::live::reload(&self.cfg);
         self.alerter.set_command(&a.s.integrations.alert_command);
-        tray::rehotkey(&self.sh);
     }
     fn queue_wanted(&self, queue: Option<i64>) -> bool {
         crate::live::get().map_or(true, |a| a.queue_wanted(queue))
@@ -253,10 +252,6 @@ impl Host for RealHost {
         if let Some(p) = &self.pending {
             return match p.rx.try_recv() {
                 Ok(Ok(h)) => {
-                    if self.cur_game == Game::Fortnite {
-                        // marks in a Fortnite recording count from tick 0
-                        self.sh.fortnite_t0.store(h.t0_qpc(), Ordering::SeqCst);
-                    }
                     self.session = Some(h);
                     self.pending = None;
                     SessState::Running
@@ -304,7 +299,6 @@ impl Host for RealHost {
         self.session.as_ref().map_or(0.0, |s| s.media_seconds())
     }
     fn stop_recording(&mut self) -> Result<(), String> {
-        self.sh.fortnite_t0.store(0, Ordering::SeqCst);
         match self.session.take() {
             Some(s) => s.stop().map(|summary| applog::info(&format!("recording summary: {summary}"))),
             None => Err("no recording session".into()),
@@ -324,15 +318,6 @@ impl Host for RealHost {
             self.sh.finalising.fetch_sub(1, Ordering::SeqCst);
             applog::error("finaliser is gone; the job file stays for the next start");
         }
-    }
-    fn marks_begin(&mut self) {
-        *self.sh.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-    }
-    fn marks_snapshot(&self) -> Vec<f64> {
-        self.sh.marks.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
-    }
-    fn marks_end(&mut self) -> Vec<f64> {
-        self.sh.marks.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
     }
     fn fps_start(&mut self, pid: u32, game_id: Option<u64>, queue: Option<i64>) {
         let on = self.sh.switch_on.load(Ordering::SeqCst);

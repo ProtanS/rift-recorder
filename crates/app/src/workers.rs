@@ -1,9 +1,8 @@
 //! Background threads: the finaliser (stopped recording -> MP4 in its folder -> queued), the post-game round
-//! (rift_core::postgame::run_round, only while no game runs) and the mark handler.
+//! (rift_core::postgame::run_round, only while no game runs).
 use crate::alert::Alerter;
 use crate::applog;
 use crate::finalise;
-use crate::logic::{add_mark, MarkOutcome};
 use crate::shared::Shared;
 use rift_core::config::Paths;
 use rift_core::postgame::{run_round_with, Tools};
@@ -285,32 +284,6 @@ pub fn postgame(base: Paths, sh: Arc<Shared>, alerter: Arc<Alerter>, tools: AppT
         } else if report.processed.is_some() {
             fails = 0;
             alerter.clear("postgame");
-        }
-    }
-}
-
-fn beep(ok: bool) {
-    use windows::Win32::System::Diagnostics::Debug::Beep;
-    unsafe {
-        let _ = if ok { Beep(1400, 90) } else { Beep(400, 200) };
-    }
-}
-
-/// One thread per app: takes the mark when the hotkey was pressed (the Live Client is asked here, not on the UI thread).
-pub fn marks(rx: Receiver<()>, sh: Arc<Shared>, game_time: Box<dyn Fn() -> Option<f64> + Send>) {
-    while rx.recv().is_ok() {
-        if sh.marks.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            continue; // no game being recorded
-        }
-        let t = game_time();
-        let out = add_mark(&mut sh.marks.lock().unwrap_or_else(|e| e.into_inner()), t);
-        match out {
-            MarkOutcome::Added(t) => {
-                beep(true);
-                applog::info(&format!("mark at {}:{:02}", t as i64 / 60, t as i64 % 60));
-            }
-            MarkOutcome::ClockNotStarted => beep(false),
-            _ => {}
         }
     }
 }

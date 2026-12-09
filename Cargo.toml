@@ -4,7 +4,7 @@ resolver = "2"
 members = ["crates/core", "crates/league", "crates/mux", "crates/capture", "crates/encode", "crates/audio", "crates/app", "crates/review", "crates/fnreplay", "crates/update"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 publish = false

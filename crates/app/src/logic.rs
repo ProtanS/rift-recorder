@@ -3,7 +3,7 @@
 //! that touches the machine (window checks, HTTP, the recording session, files, tray, alerts) is behind `Host`.
 //!
 //! Ports recorder.py's main() and record() minus OBS: the loop that watches the client (watch_client), the fresh
-//! Regimen check at game start (review #1), the champion lookup retried until found (#6), marks, the stop rules
+//! Regimen check at game start (review #1), the champion lookup retried until found (#6), the stop rules
 //! (GameEnd + grace, process exit, switched off) and the hand-off to the finaliser.
 use rift_core::queue::{FnAnchor, Job};
 use rift_league::detector::{Action, Detector, Input, StopReason};
@@ -18,8 +18,6 @@ pub const CHAMP_RETRY_S: f64 = 5.0;
 /// watch_client(): seconds until the next call when the client has nothing to watch / from champ select on.
 pub const WATCH_IDLE_S: f64 = 3.0;
 pub const WATCH_ACTIVE_S: f64 = 1.0;
-/// recorder.py MARK_MIN_GAP_S: presses closer than this count once.
-pub const MARK_MIN_GAP_S: f64 = 3.0;
 
 /// The app's lifecycle as shown on the tray and (idle / client / recording) reported to Regimen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,9 +217,6 @@ pub trait Host {
     fn discard_part(&mut self, job: &PendingJob);
     fn save_job(&mut self, job: &PendingJob);
     fn queue_finalise(&mut self, job: &PendingJob);
-    fn marks_begin(&mut self);
-    fn marks_snapshot(&self) -> Vec<f64>;
-    fn marks_end(&mut self) -> Vec<f64>;
     fn fps_start(&mut self, pid: u32, game_id: Option<u64>, queue: Option<i64>);
     fn fps_event(&mut self, ev: &str);
     /// A problem that needs Jason. `key` dedupes; nothing is sent in test mode.
@@ -269,13 +264,10 @@ struct Rec {
     seg: u32,
     pid: u32,
     started: String,
-    /// marks already given to finished segments
-    marks_base: usize,
     zeroed: bool,
     need_champ: bool,
     next_champ: f64,
     stop_at: Option<(f64, StopReason)>,
-    saved_marks: usize,
 }
 
 pub struct Supervisor {
@@ -455,7 +447,6 @@ impl Supervisor {
                 }
             }
         }
-        self.save_changes(h);
         self.feed(h, t, Input::Tick);
         h.note_game(self.known_pid.is_some() || self.fn_in_match || self.rec.as_ref().map_or(false, |r| r.game == Game::Fortnite));
         self.publish(h);
@@ -597,14 +588,11 @@ impl Supervisor {
             seg: 0,
             pid: self.fn_pid,
             started,
-            marks_base: 0,
             zeroed: true, // there is no loading screen to cut and no clock to wait for
             need_champ: false,
             next_champ: 0.0,
             stop_at: None,
-            saved_marks: 0,
         });
-        h.marks_begin();
         h.publish(Phase::Recording);
         self.last_published = Some(Phase::Recording);
         self.begin_segment(h, t);
@@ -787,14 +775,11 @@ impl Supervisor {
             seg: 0,
             pid,
             started,
-            marks_base: 0,
             zeroed: false,
             need_champ: false,
             next_champ: 0.0,
             stop_at: None,
-            saved_marks: 0,
         });
-        h.marks_begin();
         h.publish(Phase::Recording);
         self.last_published = Some(Phase::Recording);
         self.begin_segment(h, t);
@@ -861,9 +846,6 @@ impl Supervisor {
     /// start another segment. Its job has no offset: 0:00 lies in an earlier file.
     fn end_segment(&mut self, h: &mut dyn Host, t: f64, why: &str) {
         let Some(mut r) = self.rec.take() else { return };
-        let all = h.marks_snapshot();
-        r.pj.job.marks = all.get(r.marks_base..).unwrap_or(&[]).to_vec();
-        r.marks_base = all.len();
         let res = h.stop_recording();
         if r.game == Game::League {
             h.fps_event("rec_stop");
@@ -879,7 +861,6 @@ impl Supervisor {
         // the next segment
         r.pj.job.offset = None;
         r.pj.job.cut_s = None;
-        r.pj.job.marks = Vec::new();
         r.pj.job.deaths = Vec::new();
         r.pj.stopped = false;
         r.pj.reason.clear();
@@ -906,8 +887,6 @@ impl Supervisor {
             // last attempt while the Live Client may still answer
             rec.pj.job.champ = h.champion();
         }
-        let all = h.marks_end();
-        rec.pj.job.marks = all.get(rec.marks_base..).unwrap_or(&[]).to_vec();
         if rec.sess != Sess::Running {
             // nothing was recording (a start pending or waiting to retry): drop the empty part
             h.discard_part(&rec.pj);
@@ -933,17 +912,6 @@ impl Supervisor {
         h.queue_finalise(&rec.pj);
         h.publish(Phase::Idle);
         self.last_published = None;
-    }
-
-    fn save_changes(&mut self, h: &mut dyn Host) {
-        if let Some(r) = self.rec.as_mut() {
-            let all = h.marks_snapshot();
-            if all.len() != r.saved_marks {
-                r.saved_marks = all.len();
-                r.pj.job.marks = all.get(r.marks_base..).unwrap_or(&[]).to_vec();
-                save(h, r);
-            }
-        }
     }
 
     fn publish(&mut self, h: &mut dyn Host) {
@@ -1000,34 +968,6 @@ fn reason_text(r: StopReason) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MarkOutcome {
-    /// no game is being recorded: nothing happens (recorder.py on_mark line 372)
-    NoGame,
-    /// the loading screen: the clock has not started, low beep
-    ClockNotStarted,
-    /// closer than MARK_MIN_GAP_S to the last mark: counts once, no beep
-    TooSoon,
-    Added(f64),
-}
-
-/// recorder.py on_mark(): `marks` is Some while a game is being recorded; `game_time` the Live Client clock.
-pub fn add_mark(marks: &mut Option<Vec<f64>>, game_time: Option<f64>) -> MarkOutcome {
-    let Some(list) = marks else { return MarkOutcome::NoGame };
-    let t = match game_time {
-        Some(t) if t != 0.0 => t,
-        _ => return MarkOutcome::ClockNotStarted,
-    };
-    if let Some(&last) = list.last() {
-        if t - last < MARK_MIN_GAP_S {
-            return MarkOutcome::TooSoon;
-        }
-    }
-    let r = (t * 10.0).round() / 10.0;
-    list.push(r);
-    MarkOutcome::Added(r)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,7 +993,6 @@ mod tests {
         alerts: Vec<String>,
         jobs: Vec<PendingJob>,
         finalised: Vec<PendingJob>,
-        marks: Option<Vec<f64>>,
         published: Vec<Phase>,
         bg: Option<Phase>,
         alive: bool,
@@ -1186,15 +1125,6 @@ mod tests {
         fn queue_finalise(&mut self, job: &PendingJob) {
             self.finalised.push(job.clone());
         }
-        fn marks_begin(&mut self) {
-            self.marks = Some(Vec::new());
-        }
-        fn marks_snapshot(&self) -> Vec<f64> {
-            self.marks.clone().unwrap_or_default()
-        }
-        fn marks_end(&mut self) -> Vec<f64> {
-            self.marks.take().unwrap_or_default()
-        }
         fn fps_start(&mut self, pid: u32, game_id: Option<u64>, _q: Option<i64>) {
             self.calls.push(format!("fps_start {pid} {game_id:?}"));
         }
@@ -1278,10 +1208,6 @@ mod tests {
             step(&mut s, &mut h, 1.0);
         }
         assert_eq!(h.jobs.last().unwrap().job.champ.as_deref(), Some("Nidalee"));
-        // marks are saved with the job
-        h.marks.as_mut().unwrap().push(63.4);
-        step(&mut s, &mut h, 1.0);
-        assert_eq!(h.jobs.last().unwrap().job.marks, vec![63.4]);
         // GameEnd, then the 4 s grace
         h.events = vec![LiveEvent { id: 1, name: "GameEnd".into(), time: 900.0 }];
         step(&mut s, &mut h, 1.0);
@@ -1295,7 +1221,6 @@ mod tests {
         assert_eq!(f.job.queue, Some(420));
         assert_eq!(f.job.game_id, Some(77));
         assert_eq!(f.job.champ.as_deref(), Some("Nidalee"));
-        assert_eq!(f.job.marks, vec![63.4]);
         assert!(f.job.src.ends_with("2026-11-30 14-05.mp4"));
         assert_eq!(f.part, "rec/2026-11-30 14-05.mp4.part");
         assert!(h.calls.iter().any(|c| c == "fps_event rec_stop"));
@@ -1671,19 +1596,6 @@ mod tests {
     }
 
     #[test]
-    fn marks_rules_match_recorder_py() {
-        let mut m = None;
-        assert_eq!(add_mark(&mut m, Some(50.0)), MarkOutcome::NoGame);
-        let mut m = Some(vec![]);
-        assert_eq!(add_mark(&mut m, None), MarkOutcome::ClockNotStarted);
-        assert_eq!(add_mark(&mut m, Some(0.0)), MarkOutcome::ClockNotStarted);
-        assert_eq!(add_mark(&mut m, Some(61.04)), MarkOutcome::Added(61.0));
-        assert_eq!(add_mark(&mut m, Some(63.9)), MarkOutcome::TooSoon);
-        assert_eq!(add_mark(&mut m, Some(64.0)), MarkOutcome::Added(64.0));
-        assert_eq!(m, Some(vec![61.0, 64.0]));
-    }
-
-    #[test]
     fn job_paths() {
         let p = Path::new("G:\\x\\.recording\\2026-11-30 14-05.mp4.part");
         assert_eq!(job_path(p), PathBuf::from("G:\\x\\.recording\\2026-11-30 14-05.job.json"));
@@ -1988,7 +1900,7 @@ mod tests {
     }
 
     #[test]
-    fn fortnite_off_leaves_league_alone_and_marks_are_per_game() {
+    fn fortnite_off_leaves_league_alone() {
         let mut s = Supervisor::new(true);
         let mut h = Fake::new();
         h.gate_set = gate(true, true, false);

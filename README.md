@@ -1,7 +1,7 @@
 # rift-recorder
 
 A small Windows tray app that records every League of Legends game and every Fortnite match by itself, and a review
-window to watch them back with the game's own timeline: kills, deaths, objectives, your marks and your notes.
+window to watch them back with the game's own timeline: kills, deaths, objectives, your notes, and clips you cut to share.
 
 - **Records without touching the game.** The picture comes from Windows.Graphics.Capture of the League window (no
   hook, no injection, nothing loaded into League). It is encoded on your NVIDIA GPU (NVENC H.264) and written as a
@@ -18,7 +18,8 @@ window to watch them back with the game's own timeline: kills, deaths, objective
   knocks come from Fortnite's own replay file, so they need Fortnite's replay recording on (see [Fortnite](#fortnite)).
 - **On/off switch.** A tray menu to turn recording off, or just League or just Fortnite, without quitting; it takes
   effect within a second, and a recording in progress is stopped and saved.
-- **Mark key.** Press F3 in game (any F-key, in settings) to flag a moment; it shows as a gold marker in review.
+- **Clips.** In the review window, trim any moment of a recording into its own MP4 (exact frame, no re-encode, saved in
+  seconds) and copy it straight into Discord. Clips live in `Clips\` and are never deleted by the disk caps.
 - **Disk caps.** Ranked games are kept up to a size you choose (200 GB by default, oldest deleted first); only the
   newest few unranked games are kept. Anything you star (move into `Kept`) is never deleted.
 - **Review window** (`rift-review.exe`): a library of your games by champion with results and stats, split by queue
@@ -26,11 +27,11 @@ window to watch them back with the game's own timeline: kills, deaths, objective
   scrub bar showing kills, deaths and objectives from the League client's match history, jump to the next death with
   `D`, notes stamped at the moment, audio track switching, frame stepping, and a settings page for everything above.
 
-![The review window: a ranked game with the timeline of deaths, kills, objectives, marks and notes under the video](docs/screenshots/review.png)
+![The review window: a ranked game with the timeline of deaths, kills, objectives and notes under the video](docs/screenshots/review.png)
 
 | Library (split by queue) | Settings |
 |---|---|
-| ![Library of games with results, K/D/A, CS and marks](docs/screenshots/library.png) | ![Settings, video section](docs/screenshots/settings.png) |
+| ![Library of games with results, K/D/A, and CS](docs/screenshots/library.png) | ![Settings, video section](docs/screenshots/settings.png) |
 
 Screenshots: real games in the review window (demo mode).
 
@@ -92,11 +93,14 @@ Send ([Feedback and updates](#feedback-and-updates)).
   the menu: *Recording on*, *Record League*, *Record Fortnite* (tick or untick; the same switches are in the review
   window's Recorder menu), then open the recordings folder, the log, the review window, or quit. Double-click opens the
   review window.
-- **In game:** press the mark key (F3) when something happens you want to look at later.
 - **After the game:** open the review window. Pick a game; the bar under the video shows kills, deaths, objectives and
-  your marks. `Space` play/pause (always, also right after you clicked a marker or a row), `←`/`→` 5 s, `,`/`.` one frame, `D`/`Shift+D` next/previous death, `N` write a note at
+  your notes. `Space` play/pause (always, also right after you clicked a marker or a row), `←`/`→` 5 s, `,`/`.` one frame, `D`/`Shift+D` next/previous death, `N` write a note at
   this moment, `F` full screen, `T` the big timeline, `[`/`]` speed, `M` mute, `Backspace` back to before the last
   jump. The audio track is picked in the player.
+- **Clips:** press `C` (or the scissors) at a moment, drag the two handles (or `I`/`O` for in/out), pick the sound
+  (Mix, Game only, ...), name it, `Enter` to save. Hover a kill or death on the timeline for *Clip this*. The *Clips*
+  tab in the library plays them; *Copy for Discord* puts the file on the clipboard, so `Ctrl+V` in Discord attaches it.
+  A 30 s clip at the default quality is about 45 MB.
 
 ## Fortnite
 
@@ -107,10 +111,9 @@ Send ([Feedback and updates](#feedback-and-updates)).
   first is recorded.
 - **Deaths** are marked from the log. **Kills and knocks** (with the weapon) and your placement come from the replay
   file Fortnite writes after the match, so turn on Fortnite's replay recording: *Settings > Game > Replays*
-  (*Record Replays*). With it off you still get the video, your death and your marks, just no kills.
+  (*Record Replays*). With it off you still get the video, and your death, just no kills.
 - **Sound:** Fortnite mutes its own audio while its window is not in front, unless its background-audio option is on
   (*Settings > Audio*). Alt-tab away mid-match and the *Game* track goes quiet in the recording too.
-- **Your marks:** F3 works in Fortnite too.
 - **Disk:** the `Fortnite\` folder has its own cap (`recording.fortniteCapGB`, 100 GB by default, oldest first), apart from
   League's. Games you move into `Kept` are never deleted.
 
@@ -138,7 +141,6 @@ set them by hand in `settings.json` under `integrations`. The review window keep
 - *Command to run when something fails* (`integrations.alertCommand`): any program, run with one line of JSON on its
   input (`{"event":"set","key":"rift-recorder:record-failed","text":"..."}`, later `{"event":"clear",...}`). For example
   a small PowerShell script that posts `text` to a Discord webhook. Test it with `rift-recorder.exe alert-test`.
-- *Send marks over UDP* (`integrations.streamConsolePing`): each mark press also sends `clip` to `127.0.0.1:47811`.
 - *Hand games to an FPS logger* (`integrations.fpsLog`): for an external frame-time logger; leave it off.
 
 ## How it works

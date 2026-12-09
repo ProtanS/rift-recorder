@@ -27,7 +27,7 @@ cargo test -p rift-core -p rift-league -p rift-mux -p rift-review -p rift-app   
   checks every decision. Keep it passing.
 - `crates/mux` tests use `ffprobe`/`ffmpeg` on `PATH` to check that what we write decodes.
 - `rift-recorder.exe tray --test-root D:\some\empty\folder --simulate fixtures/sim/ranked.json --console` runs a whole
-  simulated game against a test window without League: its own folders, its own hotkey (Ctrl+Shift+Alt+F3), nothing
+  simulated game against a test window without League: its own folders, nothing
   of a real install touched.
 - `rift-recorder.exe record --testsrc --seconds 10 --out test.mp4` records a test pattern (needs an NVIDIA GPU).
 

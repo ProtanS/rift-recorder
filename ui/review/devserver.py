@@ -21,6 +21,10 @@ POST /api/update/relaunch is logged and makes this "window" the new version. ?up
 /api/feedback (contract "Feedback box"): GET .../diagnostics = a mock attachment; POST answers after --fb ok|slow|fail|429
 (or ?fb= in the page URL): slow = 4 s then ok, fail = {"ok":false,"error"} (502), 429 = too many reports. Reports are logged.
 Two Fortnite recordings (sidecar game "fortnite", events with kills, knocks, a knocked and deaths) are in every non-empty library.
+Clips (contract CONTRACT-clips.md): GET /api/clip/<id>/estimate (bytes ~ length x 1.25 MB/s + 20 KB/s per audio track), POST
+/api/clip/<id> (adds to an in-memory Clips list; the file is the demo clip), GET /api/clips, GET /media/clip/<name>, POST
+/api/clips/<name>/copy|reveal (logged), DELETE /api/clips/<name>. --clips N seeds N mock clips; ?clip=slow|busy|fail|old in the
+page URL: slow = the cut takes 2.5 s, busy = 409, fail = 500 with an io error, old = every clip route 404 (an exe without clips).
 --real adds Jason's 9 real games of 2026-12-01/02 (fixtures/raw/wave3: ranked solo 420 x3, flex 440 x3, ARAM Mayhem 2400 x3;
 player names scrubbed) and two MOCK stat-less files: a flex game whose sidecar has the recorder's queue field (client closed)
 and a Practice Tool clip (sidecar queue 3140), so the library's queue/mode separation can be judged with real numbers.
@@ -58,12 +62,13 @@ class Store:
         self.lock = threading.Lock()
         self.games = {}     # id -> {"entry": library entry, "game", "timeline", "me", "lcu"}
         self.notes = {}     # id -> [note]
+        self.clips = []     # the Clips folder, newest first: clip objects (+ "_side": the sidecar the exe would write)
         if empty:
             return
         g = load("lcu-games-4000001310-ranked.json")
         t = load("lcu-game-timelines-4000001310-ranked.json")
         sc = load("sidecar-NA1_4000001310.json")
-        sc["marks"] = [{"t": 491.0, "game_s": 491.0}, {"t": 904.0, "game_s": 904.0}]  # MOCK F3 marks (the real game had none)
+        sc["marks"] = [{"t": 491.0, "game_s": 491.0}, {"t": 904.0, "game_s": 904.0}]  # MOCK old F3 marks: the UI must ignore them (marks removed 2026-12-09)
         me = next(p for p in g["participants"] if p["participantId"] == 2)
         opp = next(p for p in g["participants"] if p["teamId"] != me["teamId"] and 11 in (p["spell1Id"], p["spell2Id"]))
         s = me["stats"]
@@ -249,6 +254,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_file(full, TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
 
     def media(self, rest):
+        if rest.startswith("clip/"):
+            name = rest[len("clip/"):]
+            if not clip_name_ok(name):
+                return self.error(400, "not a clip file name")
+            with STORE.lock:
+                ok = any(c["name"] == name for c in STORE.clips)
+            return self.send_file(CLIP, "video/mp4") if ok else self.error(404, "no such clip")
         m = re.fullmatch(r"(.+)/track/(\d+)\.m4a", rest)
         gid = m.group(1) if m else rest
         if gid not in STORE.games:
@@ -298,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
                 SETTINGS = fill(b, DEFAULT_SETTINGS)    # unknown keys are kept
                 return self.send_json(settings_reply())
             if seg[:1] == ["window"] and verb == "POST":
-                ok = (len(seg) == 2 and seg[1] in ("minimize", "maximize", "restore", "close", "drag")) or \
+                ok = (len(seg) == 2 and seg[1] in ("minimize", "maximize", "restore", "close", "drag", "show", "fullscreen", "unfullscreen")) or \
                      (len(seg) == 3 and seg[1] == "resize" and seg[2] in ("n", "s", "e", "w", "ne", "nw", "se", "sw"))
                 if not ok:
                     return self.error(400, "unknown window action")
@@ -313,7 +325,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"library": g["entry"], "game": g["game"], "timeline": g["timeline"], "me": g["me"],
                                            "notes": STORE.notes.get(gid, []), "lcu": g["lcu"]})
                 if seg[0] == "tracks" and verb == "GET":
-                    return self.send_json([{"n": 1, "name": "Mix"}, {"n": 2, "name": "Game"}, {"n": 3, "name": "Spotify"}, {"n": 4, "name": "Discord"}])
+                    return self.send_json([{"n": 1, "name": "Mix", "silent": False}, {"n": 2, "name": "Game", "silent": False},
+                                           {"n": 3, "name": "Spotify", "silent": True}, {"n": 4, "name": "Discord", "silent": False}])   # MOCK: no music played
                 if seg[0] == "keep" and verb == "POST":
                     b = self.body()
                     if not isinstance(b, dict) or not isinstance(b.get("kept"), bool):
@@ -353,6 +366,76 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"ok": True})
             if seg == ["_window-log"] and verb == "GET":   # devserver only: lets a test check the title-bar buttons
                 return self.send_json(WINDOW_LOG)
+            if seg == ["_clip-log"] and verb == "GET":     # devserver only: copy / reveal / delete calls, for the tests
+                return self.send_json(CLIP_LOG)
+            if seg[:1] in (["clip"], ["clips"]):
+                return self.clip_api(seg, verb)
+        return self.error(404 if verb == "GET" else 405, "no such endpoint")
+
+    def clip_mode(self):
+        from urllib.parse import parse_qs
+        return (parse_qs(urlsplit(self.headers.get("Referer") or "").query).get("clip") or [ARGS.clip])[0]
+
+    def clip_api(self, seg, verb):
+        """The clip routes of CONTRACT-clips.md (called with STORE.lock held)."""
+        from urllib.parse import parse_qs
+        mode = self.clip_mode()
+        if mode == "old":
+            return self.error(404, "no such endpoint")
+        if seg[0] == "clip" and len(seg) in (2, 3):
+            g = STORE.games.get(seg[1])
+            if not g:
+                return self.error(404, "no such game")
+            if len(seg) == 3 and seg[2] == "estimate" and verb == "GET":
+                q = parse_qs(urlsplit(self.path).query)
+                try:
+                    a, b, audio = float(q["start"][0]), float(q["end"][0]), q.get("audio", ["mix"])[0]
+                except (KeyError, ValueError):
+                    return self.error(400, "start and end must be seconds")
+                bad = clip_range_error(g, a, b)
+                if bad:
+                    return self.error(400, bad)
+                return self.send_json({"bytes": clip_bytes(a, b, audio), "videoStart": float(int(a))})
+            if len(seg) == 2 and verb == "POST":
+                body = self.body()
+                if not isinstance(body, dict) or not all(isinstance(body.get(k), (int, float)) for k in ("start", "end")):
+                    return self.error(400, "body must be {\"start\": s, \"end\": s, \"audio\", \"title\"}")
+                a, b, audio, title = float(body["start"]), float(body["end"]), body.get("audio", "mix"), str(body.get("title") or "")
+                if not (audio in ("mix", "all") or (isinstance(audio, int) and 1 <= audio <= 5)):
+                    return self.error(400, "audio must be mix, all or a track number")
+                bad = clip_range_error(g, a, b)
+                if bad:
+                    return self.error(400, bad)
+                if mode == "busy":
+                    return self.error(409, "a clip is already being cut")
+                if mode in ("slow", "fail"):
+                    STORE.lock.release()
+                    try:
+                        time.sleep(2.5 if mode == "slow" else 0.8)
+                    finally:
+                        STORE.lock.acquire()
+                if mode == "fail":
+                    return self.error(500, "Access is denied. (os error 5)")
+                c = make_clip(g, a, b, audio, title)
+                STORE.clips.insert(0, c)
+                sys.stderr.write("clip saved: %s\n" % c["name"])
+                return self.send_json({"ok": True, "clip": public_clip(c)})
+            return self.error(405, "no such endpoint")
+        if seg == ["clips"] and verb == "GET":
+            return self.send_json([public_clip(c) for c in STORE.clips])
+        if seg[0] == "clips" and len(seg) in (2, 3):
+            name = seg[1]
+            if not clip_name_ok(name):
+                return self.error(400, "not a clip file name")
+            c = next((x for x in STORE.clips if x["name"] == name), None)
+            if not c:
+                return self.error(404, "no such clip")
+            if len(seg) == 3 and seg[2] in ("copy", "reveal") and verb == "POST":
+                CLIP_LOG.append(seg[2] + " " + name); sys.stderr.write("clip %s: %s\n" % (seg[2], name))
+                return self.send_json({"ok": True})
+            if len(seg) == 2 and verb == "DELETE":
+                STORE.clips.remove(c); CLIP_LOG.append("delete " + name); sys.stderr.write("clip deleted: %s\n" % name)
+                return self.send_json({"ok": True})
         return self.error(404 if verb == "GET" else 405, "no such endpoint")
 
     def feedback(self, referer):
@@ -384,10 +467,10 @@ DEFAULT_SETTINGS = {
     "recording": {"home": "", "leagueFolder": "", "championCapGB": 200, "unrankedKeep": 3, "enabled": True,
                   "games": {"league": True, "fortnite": True}, "fortniteCapGB": 100,
                   "recordQueues": {"rankedSolo": True, "rankedFlex": True, "normal": True, "aram": True, "arena": True, "other": True},
-                  "markKey": "F3", "trimLoadingScreen": True},
+                  "trimLoadingScreen": True},
     "video": {"cq": 22, "maxMbps": 12, "fps": 60, "keyframeSeconds": 1},
     "audio": {"spotifyExe": "Spotify.exe", "discordExe": "Discord.exe", "micInMix": True},
-    "integrations": {"streamConsolePing": False, "fpsLog": False, "alertCommand": ""},
+    "integrations": {"fpsLog": False, "alertCommand": ""},
     "updates": {"auto": True},
     "review": {"leadDeath": 8, "leadKill": 5, "leadNote": 3, "leadMark": 10, "defaultAudio": "Mix", "defaultSpeed": 1,
                "timelineInFullscreen": False, "openOn": "library"},
@@ -395,8 +478,8 @@ DEFAULT_SETTINGS = {
 SETTINGS = json.loads(json.dumps(DEFAULT_SETTINGS))   # the fake settings.json, in memory
 # keys the fake "installed recorder" honours (the rest get the "recorder update needed" tag)
 RECORDER_READS = ["recording.enabled", "recording.games", "recording.fortniteCapGB", "recording.home", "recording.championCapGB", "recording.unrankedKeep", "recording.recordQueues",
-                  "recording.markKey", "recording.trimLoadingScreen", "video.cq", "video.maxMbps", "video.fps",
-                  "audio.micInMix", "integrations.streamConsolePing"]   # not listed: keyframeSeconds, the two exe names, alertCommand, fpsLog
+                  "recording.trimLoadingScreen", "video.cq", "video.maxMbps", "video.fps",
+                  "audio.micInMix"]   # not listed: keyframeSeconds, the two exe names, alertCommand, fpsLog
 RANGES = {"recording.championCapGB": (20, 4000), "recording.fortniteCapGB": (10, 4000), "recording.unrankedKeep": (0, 50), "video.cq": (15, 35), "video.maxMbps": (4, 60),
           "video.keyframeSeconds": (1, 4), "review.leadDeath": (0, 30), "review.leadKill": (0, 30), "review.leadNote": (0, 30), "review.leadMark": (0, 30)}
 
@@ -429,14 +512,12 @@ def validate_settings(b):
     q = get("recording.recordQueues")
     if not isinstance(q, dict) or not all(isinstance(q.get(n), bool) for n in DEFAULT_SETTINGS["recording"]["recordQueues"]):
         return "recording.recordQueues", "must be on/off for every queue"
-    if get("recording.markKey") not in ["F%d" % i for i in range(1, 13)]:
-        return "recording.markKey", "must be F1 to F12"
     if get("video.fps") not in (30, 60):
         return "video.fps", "must be 30 or 60"
     for k in ("audio.spotifyExe", "audio.discordExe"):
         if not isinstance(get(k), str) or not get(k).strip():
             return k, "can't be empty"
-    for k in ("recording.enabled", "recording.games.league", "recording.games.fortnite", "recording.trimLoadingScreen", "audio.micInMix", "integrations.streamConsolePing", "review.timelineInFullscreen", "updates.auto"):   # discordAlerts retired (fpsLog / alertCommand since public-prep)
+    for k in ("recording.enabled", "recording.games.league", "recording.games.fortnite", "recording.trimLoadingScreen", "audio.micInMix", "review.timelineInFullscreen", "updates.auto"):   # discordAlerts retired (fpsLog / alertCommand since public-prep)
         if not isinstance(get(k), bool):
             return k, "must be on or off"
     if get("review.defaultAudio") not in ("Mix", "Game", "Game+Discord", "Game+Spotify", "Game+Spotify+Discord"):
@@ -521,6 +602,71 @@ def update_reply(referer):
             "appliedFrom": "0.2.0" if UPD["appliedAt"] else None, "appliedAt": UPD["appliedAt"], "reviewVersion": UPD["review"]}
 
 
+CLIP_LOG = []
+
+
+def game_length(g):
+    e = g["entry"]
+    return float((e.get("sidecar") or {}).get("duration_s") or (e.get("match") or {}).get("gameDuration") or 1800)
+
+
+def clip_range_error(g, a, b):
+    if not (b > a):
+        return "the end must be after the start"
+    if b - a < 1 or b - a > 600:
+        return "a clip is 1 second to 10 minutes long"
+    if a < 0 or b > game_length(g) + 0.5:
+        return "the clip must be inside the recording"
+    return None
+
+
+def clip_bytes(a, b, audio):
+    tracks = 3 if audio == "all" else 1        # the mock's non-silent tracks: Mix, Game, Discord
+    return int((b - a) * (1_250_000 + 20_000 * tracks) + 48_000)
+
+
+def clip_name_ok(name):
+    return bool(name) and name.lower().endswith(".mp4") and "/" not in name and "\\" not in name and ".." not in name and name.strip() == name
+
+
+def make_clip(g, a, b, audio, title):
+    """The exe's naming rule: '<YYYY-MM-DD HH-MM> <Champion|Fortnite> <name>.mp4', invalid characters removed, max 80,
+    empty = 'clip m-ss'; an existing name gets ' (2)', ' (3)' ..."""
+    e = g["entry"]; sc = e.get("sidecar") or {}
+    fort = e.get("game") == "fortnite" or sc.get("game") == "fortnite"
+    champ = "Fortnite" if fort else (sc.get("champion") or "League")
+    when = sc.get("recorded") or e["modified"][:16].replace("T", " ").replace(":", "-")
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title).strip()[:80].strip() or "clip %d-%02d" % (int(a) // 60, int(a) % 60)
+    stem = f"{when} {champ} {clean}"
+    names = {c["name"] for c in STORE.clips}
+    name, n = stem + ".mp4", 2
+    while name in names:
+        name, n = f"{stem} ({n}).mp4", n + 1
+    return {"name": name, "title": title.strip() or clean, "bytes": clip_bytes(a, b, audio), "seconds": round(b - a, 3), "created": int(time.time()),
+            "source": e["id"], "game": "fortnite" if fort else "league", "champion": champ,
+            "_side": {"source": e["id"], "sourceFile": e["path"], "start": a, "end": b, "audio": audio, "created": int(time.time()), "title": title}}
+
+
+def public_clip(c):
+    return {k: v for k, v in c.items() if not k.startswith("_")}
+
+
+def seed_clips(n):
+    """--clips N: mock clips over the library's games, newest first (sizes from the estimate rule; one fits in 10 MB)."""
+    picks = [("NA1_4000001310", 1069.0, 1094.0, "Triple kill 17m59"), ("NA1_4000001310", 1442.0, 1448.8, "Kill on Amumu 24m02"),
+             ("2026-12-07 21-05 Fortnite", 1095.0, 1113.0, "2 elims 18m21"), ("NA1_5689000001", 600.0, 620.0, "Baron steal 10m00"),
+             ("NA1_4000001310", 300.0, 329.9, "Outplay in river 5m00"), ("2026-12-07 20-31 Fortnite", 200.0, 216.0, "Death 3m32"),
+             ("NA1_4000001310", 880.0, 900.0, "")]
+    now = int(time.time())
+    for i, (gid, a, b, title) in enumerate(picks[:n]):
+        g = STORE.games.get(gid)
+        if not g:
+            continue
+        c = make_clip(g, a, b, "mix", title)
+        c["created"] = c["_side"]["created"] = now - 3600 * (i * 9 + 1)
+        STORE.clips.append(c)
+
+
 TRACKS = {}
 TRACK_DIR = tempfile.mkdtemp(prefix="rift-review-tracks-")
 
@@ -552,6 +698,8 @@ if __name__ == "__main__":
     ap.add_argument("--no-fortnite-found", action="store_true", help="/api/recorder says fortniteFound false")
     ap.add_argument("--video", default=CLIP, help="file served as every recording (default: the demo clip)")
     ap.add_argument("--busy", action="append", default=[], help="game id whose Keep answers 409")
+    ap.add_argument("--clips", type=int, default=0, help="seed N mock clips into the Clips folder")
+    ap.add_argument("--clip", default="ok", choices=["ok", "slow", "busy", "fail", "old"], help="how POST /api/clip answers (a page's ?clip= overrides it)")
     ARGS = ap.parse_args()
     if not re.fullmatch(r"[0-9a-f]{32}", ARGS.token):
         sys.exit("--token must be 32 lowercase hex chars")
@@ -561,6 +709,8 @@ if __name__ == "__main__":
     if ARGS.real and not ARGS.empty:
         STORE.add_real()
     STORE.busy = set(ARGS.busy)
+    if ARGS.clips and not ARGS.empty:
+        seed_clips(ARGS.clips)
     WINDOW_LOG = []
     srv = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)
     srv.daemon_threads = True

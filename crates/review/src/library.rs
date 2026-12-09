@@ -1,6 +1,6 @@
 //! The recordings library: scan G:\LeagueReview, ids, and keep/unkeep (move into Kept\ and back).
 use crate::util::iso_utc;
-use rift_core::config::{FORTNITE_DIR, KEPT_DIR_NAME, RANKED_QUEUES, UNRANKED_DIR_NAME};
+use rift_core::config::{CLIPS_DIR_NAME, FORTNITE_DIR, KEPT_DIR_NAME, RANKED_QUEUES, UNRANKED_DIR_NAME};
 use rift_core::naming::champ_folder;
 use serde_json::{json, Value};
 use std::fs;
@@ -135,14 +135,15 @@ fn videos_in(dir: &Path, folder: &str, out: &mut Vec<Entry>) {
     }
 }
 
-/// All games: *.mp4 directly in `home` and one level down in every folder that is not a dot-folder. Newest first.
+/// All games: *.mp4 directly in `home` and one level down in every folder that is not a dot-folder and not Clips\ (the
+/// clips Jason cut are not games; they have their own list). Newest first.
 pub fn scan(home: &Path) -> Vec<Entry> {
     let mut out = Vec::new();
     videos_in(home, "", &mut out);
     if let Ok(rd) = fs::read_dir(home) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !e.metadata().map_or(false, |m| m.is_dir()) {
+            if name.starts_with('.') || name.eq_ignore_ascii_case(CLIPS_DIR_NAME) || !e.metadata().map_or(false, |m| m.is_dir()) {
                 continue;
             }
             videos_in(&e.path(), &name, &mut out);
@@ -314,6 +315,22 @@ mod tests {
         assert_eq!(g[2].match_id.as_deref(), Some("NA1_4000000232"));
         assert_eq!(g[3].folder, "");
         assert_eq!(g[0].match_id, None);
+    }
+
+    /// Clips\\ holds the clips Jason cut, not games: never in the library, with or without a sidecar, in any letter case.
+    #[test]
+    fn clips_folder_is_not_in_the_library() {
+        let t = fake_home();
+        let h = &t.0;
+        put(&h.join("Clips").join("2026-12-08 20-14 Rengar flash.mp4"), "clip", 9500);
+        put(&h.join("Clips").join("2026-12-08 20-14 Rengar flash.json"), r#"{"source":"NA1_4000001310","start":1,"end":9}"#, 9500);
+        put(&h.join("clips").join("lower.mp4"), "clip", 9600);
+        put(&h.join("CLIPS").join("upper.mp4"), "clip", 9700);
+        let g = scan(h);
+        let ids: Vec<&str> = g.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["2026-11-30 aram", "NA1_4000001310", "NA1_4000000232", "loose"], "same four games as without Clips");
+        assert!(find(h, "2026-12-08 20-14 Rengar flash").is_none());
+        assert!(g.iter().all(|e| !e.rel.to_ascii_lowercase().starts_with("clips/")));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! State shared between the tray (UI thread), the supervisor, the switch check, the finaliser and the post-game thread.
 use crate::logic::Phase;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub struct Shared {
@@ -24,16 +24,12 @@ pub struct Shared {
     pub fortnite_up: AtomicBool,
     /// the version of a downloaded, verified update waiting to be applied
     pub update_ready: Mutex<Option<String>>,
-    /// QPC (100 ns) of tick 0 of the Fortnite recording that runs, 0 = none: a mark's time is seconds since then
-    pub fortnite_t0: AtomicI64,
     phase: AtomicU8,
     pub finalising: AtomicUsize,
     pub pg_active: AtomicBool,
     pub status: Mutex<String>,
     /// the tray window (HWND as isize), 0 until created
     pub hwnd: AtomicIsize,
-    /// game-time marks while a game is being recorded (None otherwise)
-    pub marks: Mutex<Option<Vec<f64>>>,
     /// queue.json: the finaliser enqueues, the post-game round rewrites
     pub queue_lock: Mutex<()>,
 }
@@ -53,13 +49,11 @@ impl Shared {
             auto_update: AtomicBool::new(true),
             fortnite_up: AtomicBool::new(false),
             update_ready: Mutex::new(None),
-            fortnite_t0: AtomicI64::new(0),
             phase: AtomicU8::new(0),
             finalising: AtomicUsize::new(0),
             pg_active: AtomicBool::new(false),
             status: Mutex::new(String::new()),
             hwnd: AtomicIsize::new(0),
-            marks: Mutex::new(None),
             queue_lock: Mutex::new(()),
         }
     }

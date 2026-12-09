@@ -6,7 +6,7 @@ use crate::config::{AppConfig, FPS_TASK};
 use crate::finalise;
 use crate::fps::Fps;
 use crate::host::RealHost;
-use crate::inputs::{live_game_time, Inputs, RealInputs, SimClock, SimInputs};
+use crate::inputs::{Inputs, RealInputs, SimClock, SimInputs};
 use crate::logic::{Phase, Supervisor};
 use crate::shared::{status_line, Shared};
 use crate::simscript;
@@ -155,7 +155,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let switch_ctl = |sh: &Arc<Shared>| SwitchCtl { off_file: cfg.paths.off_file(), shared: sh.clone(), fake: fake_switch.clone() };
 
     let (fin_tx, fin_rx) = mpsc::channel();
-    let (marks_tx, marks_rx) = mpsc::channel::<()>();
 
     // finaliser (and the crash recovery of parts left by a killed run)
     for jf in finalise::pending(&live.paths) {
@@ -187,42 +186,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         };
         std::thread::Builder::new().name("postgame".into()).spawn(move || workers::postgame(paths, sh2, al, tools)).map_err(|e| e.to_string())?;
     }
-    // marks (hotkey) and, when simulating, the scheduled presses
-    {
-        let sh2 = sh.clone();
-        let gt: Box<dyn Fn() -> Option<f64> + Send> = match &clock {
-            Some(c) => {
-                let c = c.clone();
-                Box::new(move || c.game_time())
-            }
-            // a Fortnite recording: seconds since its tick 0 (League: the Live Client's clock)
-            None => {
-                let sh3 = sh.clone();
-                Box::new(move || {
-                    let t0 = sh3.fortnite_t0.load(Ordering::SeqCst);
-                    if t0 != 0 {
-                        Some(((rift_capture::qpc_100ns() - t0) as f64 / 1e7).max(0.1))
-                    } else {
-                        live_game_time()
-                    }
-                })
-            }
-        };
-        std::thread::Builder::new().name("marks".into()).spawn(move || workers::marks(marks_rx, sh2, gt)).map_err(|e| e.to_string())?;
-        if let Some(c) = &clock {
-            let (c, tx) = (c.clone(), marks_tx.clone());
-            std::thread::spawn(move || {
-                let mut pending: Vec<f64> = c.games.iter().flat_map(|g| g.marks_at.clone()).collect();
-                pending.sort_by(|a, b| a.total_cmp(b));
-                for t in pending {
-                    while c.t() < t {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    let _ = tx.send(());
-                }
-            });
-        }
-    }
     // simulated switch only (a --simulate script's switch_off_at); real runs never ask Regimen
     if fake_switch.is_some() {
         let ctl = switch_ctl(&sh);
@@ -251,7 +214,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         });
     }
-    tray::run(sh.clone(), cfg.clone(), marks_tx)?;
+    tray::run(sh.clone(), cfg.clone())?;
     applog::info("rift-recorder exited");
     Ok(())
 }

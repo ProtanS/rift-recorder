@@ -1,18 +1,16 @@
-//! The tray: a hidden window that owns the notification icon, the menu, the mark hotkey (RegisterHotKey, delivered as
-//! WM_HOTKEY) and the shutdown messages (WM_ENDSESSION). Runs the message loop on the main thread; every other thread
-//! talks to it through `Shared` and PostMessage.
+//! The tray: a hidden window that owns the notification icon, the menu and the shutdown messages
+//! (WM_ENDSESSION). Runs the message loop on the main thread; every other thread talks to it through `Shared` and PostMessage.
 use crate::applog;
-use crate::config::{AppConfig, CONSOLE_UDP};
+use crate::config::AppConfig;
 use crate::logic::Phase;
 use crate::shared::Shared;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -20,7 +18,6 @@ pub const CLASS: &str = "RiftRecorderTray";
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_UPDATE: u32 = WM_APP + 2;
 const WM_EXIT: u32 = WM_APP + 3;
-const WM_REHOTKEY: u32 = WM_APP + 4;
 pub const ID_OPEN_REC: usize = 1001;
 pub const ID_OPEN_LOG: usize = 1002;
 pub const ID_QUIT: usize = 1003;
@@ -46,19 +43,15 @@ fn open_review() {
 /// (Jason 2026-12-01); the shell sends DOWN, UP, DBLCLK, UP, and the UP after DBLCLK is skipped.
 const MENU_TIMER: usize = 1;
 static SKIP_NEXT_UP: AtomicBool = AtomicBool::new(false);
-const HOTKEY_ID: i32 = 1;
 
 struct Ctx {
     sh: Arc<Shared>,
     cfg: AppConfig,
-    marks_tx: Mutex<Sender<()>>,
     icons: [isize; 4],
 }
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// the virtual key registered as the mark hotkey now (0 = none)
-static CUR_VK: AtomicU32 = AtomicU32::new(0);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -144,39 +137,6 @@ pub fn poke(sh: &Shared) {
     if h != 0 {
         unsafe {
             let _ = PostMessageW(Some(HWND(h as *mut _)), WM_UPDATE, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-/// The mark key setting may have changed (a game is starting): have the tray window re-register the hotkey.
-pub fn rehotkey(sh: &Shared) {
-    let h = sh.hwnd.load(Ordering::SeqCst);
-    if h != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_REHOTKEY, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-/// On the tray thread (a hotkey belongs to the thread of its window): move the hotkey to `recording.markKey`. If the new
-/// key is taken by another app, the old one is put back.
-unsafe fn apply_hotkey(hwnd: HWND, c: &Ctx) {
-    let Some(want) = crate::live::get().map(|a| a.hotkey_vk) else { return };
-    let cur = CUR_VK.load(Ordering::SeqCst);
-    if want == cur {
-        return;
-    }
-    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
-    match RegisterHotKey(Some(hwnd), HOTKEY_ID, HOT_KEY_MODIFIERS(c.cfg.hotkey_mods), want) {
-        Ok(()) => {
-            CUR_VK.store(want, Ordering::SeqCst);
-            applog::info(&format!("mark hotkey is now {}", c.cfg.hotkey_label(want)));
-        }
-        Err(e) => {
-            applog::error(&format!("couldn't register the {} mark hotkey from the settings (another app has it?): {e}; keeping {}", c.cfg.hotkey_label(want), c.cfg.hotkey_label(cur)));
-            if cur != 0 {
-                let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID, HOT_KEY_MODIFIERS(c.cfg.hotkey_mods), cur);
-            }
         }
     }
 }
@@ -274,16 +234,6 @@ pub fn request_quit(sh: &Shared, fast: bool) {
     poke(sh);
 }
 
-/// recorder.py: each press goes to Stream Console as one UDP datagram (production only), then the mark is taken.
-fn on_hotkey(c: &Ctx) {
-    if c.cfg.udp_ping && crate::live::get().map_or(false, |a| a.s.integrations.stream_console_ping) {
-        if let Ok(s) = std::net::UdpSocket::bind(("127.0.0.1", 0)) {
-            let _ = s.send_to(b"clip", CONSOLE_UDP);
-        }
-    }
-    let _ = c.marks_tx.lock().map(|tx| tx.send(()));
-}
-
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(c) = CTX.get() else { return DefWindowProcW(hwnd, msg, wp, lp) };
     match msg {
@@ -327,16 +277,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             show_menu(hwnd, c);
             LRESULT(0)
         }
-        WM_HOTKEY => {
-            on_hotkey(c);
-            LRESULT(0)
-        }
         WM_UPDATE => {
             notify(hwnd, NIM_MODIFY, c);
-            LRESULT(0)
-        }
-        WM_REHOTKEY => {
-            apply_hotkey(hwnd, c);
             LRESULT(0)
         }
         WM_QUERYENDSESSION => LRESULT(1),
@@ -357,7 +299,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             notify(hwnd, NIM_DELETE, c);
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -369,15 +310,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// Create the window + icon + hotkey and run the message loop until the window is destroyed.
-pub fn run(sh: Arc<Shared>, cfg: AppConfig, marks_tx: Sender<()>) -> Result<(), String> {
+/// Create the window + icon and run the message loop until the window is destroyed.
+pub fn run(sh: Arc<Shared>, cfg: AppConfig) -> Result<(), String> {
     unsafe {
         let icons = [make_icon(Look::Idle), make_icon(Look::Recording), make_icon(Look::Busy), make_icon(Look::Off)];
         let port = cfg.lock_port;
-        let first = crate::live::get().map_or(cfg.hotkey_vk, |a| a.hotkey_vk); // recording.markKey (test mode: the test chord)
-        let (mods, vks) = (cfg.hotkey_mods, std::iter::once(first).chain(Some(cfg.hotkey_vk).filter(|v| *v != first)).chain(cfg.hotkey_fallbacks.clone()).collect::<Vec<u32>>());
-        let labels: Vec<String> = vks.iter().map(|&v| cfg.hotkey_label(v)).collect();
-        if CTX.set(Ctx { sh: sh.clone(), cfg, marks_tx: Mutex::new(marks_tx), icons }).is_err() {
+        if CTX.set(Ctx { sh: sh.clone(), cfg, icons }).is_err() {
             return Err("tray already running".into());
         }
         let c = CTX.get().expect("just set");
@@ -393,21 +331,6 @@ pub fn run(sh: Arc<Shared>, cfg: AppConfig, marks_tx: Sender<()>) -> Result<(), 
         sh.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
         TASKBAR_CREATED.store(RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())), Ordering::Relaxed);
         notify(hwnd, NIM_ADD, c);
-        let mut registered = false;
-        for (vk, name) in vks.iter().zip(&labels) {
-            match RegisterHotKey(Some(hwnd), HOTKEY_ID, HOT_KEY_MODIFIERS(mods), *vk) {
-                Ok(()) => {
-                    applog::info(&format!("mark hotkey {name} ready"));
-                    CUR_VK.store(*vk, Ordering::SeqCst);
-                    registered = true;
-                    break;
-                }
-                Err(e) => applog::error(&format!("couldn't register the {name} mark hotkey (another app has it?): {e}")),
-            }
-        }
-        if !registered {
-            applog::error("no mark hotkey could be registered: marks are off");
-        }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&m);

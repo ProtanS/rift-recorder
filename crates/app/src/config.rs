@@ -8,30 +8,13 @@ use std::path::{Path, PathBuf};
 pub const LOCK_PORT: u16 = 47811;
 /// Test mode uses another port (and must never exit just because recorder.py holds 47811).
 pub const TEST_LOCK_PORT: u16 = 47821;
-/// Settings integrations.streamConsolePing sends each mark press here as the UDP datagram "clip" (a stream tool can
-/// listen; the port is recorder.py's, where Jason's Stream Console listens).
-pub const CONSOLE_UDP: (&str, u16) = ("127.0.0.1", 47811);
 pub const FPS_TASK: &str = "League FPS Log";
-
-pub const MOD_ALT: u32 = 0x0001;
-pub const MOD_CONTROL: u32 = 0x0002;
-pub const MOD_SHIFT: u32 = 0x0004;
-pub const MOD_NOREPEAT: u32 = 0x4000;
-pub const VK_F3: u32 = 0x72;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub test_root: Option<PathBuf>,
     pub paths: Paths,
     pub lock_port: u16,
-    pub hotkey_mods: u32,
-    pub hotkey_vk: u32,
-    /// "Ctrl+Shift+Alt+" in test mode, "" in production (see `hotkey_label`)
-    pub hotkey_prefix: &'static str,
-    /// other F-keys to try with the same modifiers when the first is taken by another app (test mode only)
-    pub hotkey_fallbacks: Vec<u32>,
-    /// may forward mark presses over UDP (production only; settings integrations.streamConsolePing decides)
-    pub udp_ping: bool,
     /// may hand games to the FPS logger (production only; settings integrations.fpsLog decides)
     pub fps_handoff: bool,
     /// may run the alert command (production only, `--alerts` in test mode; settings integrations.alertCommand decides)
@@ -142,12 +125,6 @@ impl AppConfig {
             status_file,
             paths,
             lock_port: if test { TEST_LOCK_PORT } else { LOCK_PORT },
-            // test mode: a chord League and the usual overlays never use (Ctrl+F3 is League's champion-interaction key)
-            hotkey_mods: if test { MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT } else { MOD_NOREPEAT },
-            hotkey_vk: VK_F3,
-            hotkey_prefix: if test { "Ctrl+Shift+Alt+" } else { "" },
-            hotkey_fallbacks: if test { vec![0x78, 0x79, 0x7A] } else { Vec::new() }, // F9, F10, F11
-            udp_ping: !test,
             fps_handoff: !test,
             alerts: !test || flag("--alerts"),
             log_file,
@@ -162,11 +139,6 @@ impl AppConfig {
             no_audio: flag("--no-audio"),
             quit_after: arg(args, "--quit-after").and_then(|s| s.parse().ok()),
         })
-    }
-
-    /// "Ctrl+Shift+Alt+F3" / "F3"
-    pub fn hotkey_label(&self, vk: u32) -> String {
-        format!("{}F{}", self.hotkey_prefix, vk.saturating_sub(0x6F))
     }
 
     pub fn test_mode(&self) -> bool {
@@ -186,9 +158,7 @@ mod tests {
     fn production_defaults_match_recorder_py() {
         let c = AppConfig::parse(&a(&["tray"]), Path::new(r"C:\Users\player")).unwrap();
         assert_eq!(c.lock_port, 47811);
-        assert_eq!((c.hotkey_mods, c.hotkey_vk, c.hotkey_label(c.hotkey_vk)), (MOD_NOREPEAT, 0x72, "F3".to_string()));
-        assert!(c.hotkey_fallbacks.is_empty(), "production owns F3 or says so");
-        assert!(c.udp_ping && c.fps_handoff && c.alerts, "allowed; the settings decide (all off by default)");
+        assert!(c.fps_handoff && c.alerts, "allowed; the settings decide (all off by default)");
         assert_eq!(c.paths.originals, Path::new(r"C:\Users\player").join("Videos").join("Rift Recorder"));
         assert_eq!(c.paths.review, c.paths.originals.join(".review"));
         assert_eq!(c.paths.state, Path::new(r"C:\Users\player").join(".league-recorder"));
@@ -200,10 +170,7 @@ mod tests {
         let c = AppConfig::parse(&a(&["tray", "--test-root", r"G:\RECORDINGS\rift-test"]), Path::new(r"C:\Users\player")).unwrap();
         assert_eq!(c.lock_port, TEST_LOCK_PORT);
         assert_ne!(c.lock_port, LOCK_PORT);
-        assert_eq!(c.hotkey_mods & (MOD_CONTROL | MOD_SHIFT | MOD_ALT), MOD_CONTROL | MOD_SHIFT | MOD_ALT, "not Ctrl+F3: League's");
-        assert_eq!(c.hotkey_label(c.hotkey_vk), "Ctrl+Shift+Alt+F3");
-        assert_eq!(c.hotkey_label(c.hotkey_fallbacks[0]), "Ctrl+Shift+Alt+F9");
-        assert!(!c.udp_ping && !c.fps_handoff && !c.alerts);
+        assert!(!c.fps_handoff && !c.alerts);
         assert_eq!(c.paths.originals, Path::new(r"G:\RECORDINGS\rift-test").join("RECORDINGS").join("League"));
         assert_eq!(c.paths.review, Path::new(r"G:\RECORDINGS\rift-test").join("LeagueReview"));
         assert!(c.paths.state.starts_with(r"G:\RECORDINGS\rift-test"));

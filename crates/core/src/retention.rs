@@ -45,16 +45,18 @@ fn stat_all(paths: Vec<PathBuf>) -> io::Result<Vec<(PathBuf, u64, SystemTime)>> 
         .collect()
 }
 
-/// Ranked originals: .mp4 directly in ORIGINALS and one level down in its champion folders. Kept, Unranked, Fortnite and
-/// every dot-folder (the app's `.recording`, where finalised files wait for their move) are not part of it.
+/// Ranked originals: .mp4 directly in ORIGINALS and one level down in its champion folders. Kept, Unranked, Fortnite,
+/// Clips (the clips Jason cut: never counted, never deleted) and every dot-folder (the app's `.recording`, where finalised files wait for their move) are not part of it.
 pub fn original_videos(paths: &Paths) -> io::Result<Vec<PathBuf>> {
     let mut vids = mp4s_in(&paths.originals)?;
     let kept = paths.kept();
     let unranked = paths.unranked();
     let fortnite = paths.fortnite();
+    let clips = paths.clips();
     for d in entries(&paths.originals)? {
         let hidden = d.file_name().map_or(false, |n| n.to_string_lossy().starts_with('.'));
-        if d.is_dir() && d != kept && d != unranked && d != fortnite && !hidden {
+        let is_clips = d.file_name().map_or(false, |n| n.to_string_lossy().eq_ignore_ascii_case(crate::config::CLIPS_DIR_NAME));
+        if d.is_dir() && d != kept && d != unranked && d != fortnite && d != clips && !is_clips && !hidden {
             vids.extend(mp4s_in(&d)?);
         }
     }
@@ -203,6 +205,27 @@ mod tests {
         assert_eq!(deleted, vec![a.clone()]);
         assert!(!exists(&a));
         assert!(exists(&b) && exists(&c));
+    }
+
+    /// Jason's clips live in <home>\\Clips: they are neither counted against the 200 GB cap nor ever deleted by it.
+    #[test]
+    fn originals_never_count_or_delete_clips() {
+        let dir = TempDir::new("orig-clips");
+        let p = Paths::under(dir.path());
+        let clip = p.clips().join("2026-12-09 20-00 Talon flash.mp4");
+        let clip_json = p.clips().join("2026-12-09 20-00 Talon flash.json");
+        let other_case = p.originals.join("clips").join("x.mp4");
+        let game = p.originals.join("Talon").join("g.mp4");
+        file_at(&clip, 1000, 1); // the oldest and the biggest: the first thing a size cap would take
+        file_at(&clip_json, 10, 1);
+        file_at(&other_case, 1000, 1);
+        file_at(&game, 100, 5000);
+        assert_eq!(original_videos(&p).unwrap(), vec![game.clone()]);
+        let deleted = prune_originals(&p, &HashSet::new(), 50, false).unwrap();
+        assert_eq!(deleted, vec![game.clone()], "only the game goes, and the clips' size is not counted");
+        assert!(exists(&clip) && exists(&clip_json) && exists(&other_case));
+        assert!(prune_originals(&p, &HashSet::new(), 0, false).unwrap().is_empty());
+        assert!(exists(&clip) && exists(&clip_json));
     }
 
     #[test]

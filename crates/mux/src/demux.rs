@@ -18,7 +18,7 @@ fn unsupported(msg: &str) -> io::Error {
 }
 
 /// The moov payload of `path` and whether the file is fragmented.
-fn read_moov(f: &mut File) -> io::Result<(Vec<u8>, bool)> {
+pub(crate) fn read_moov(f: &mut File) -> io::Result<(Vec<u8>, bool)> {
     let len = f.metadata()?.len();
     let (mut pos, mut moov, mut moof) = (0u64, None, false);
     while pos + 8 <= len {

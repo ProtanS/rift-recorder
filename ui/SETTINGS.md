@@ -28,7 +28,6 @@ recording:
   the League caps never count the Fortnite folder)
 - `recordQueues`: {"rankedSolo": true, "rankedFlex": true, "normal": true, "aram": true, "arena": true, "other": true}
   (replays/spectate are never recorded)
-- `markKey`: "F3" → F1..F12 (RegisterHotKey, no modifiers)
 - `trimLoadingScreen`: true
 video (NVENC H.264, applies from the next game):
 - `cq`: 22 → 15..35 (lower = better quality, bigger files)
@@ -47,7 +46,6 @@ PUTs the whole file it read, so these keys survive its saves.
   on stdin: `{"event":"set","key":"rift-recorder:<key>","text":"rift-recorder: ..."}` or `{"event":"clear","key":...}`;
   exit code 0 = delivered. The same key at most every 6 h. Empty = no alerts. Test: `rift-recorder alert-test`.
   The recorder's log shows only `(set)`, never the command (it may hold a webhook token).
-- `streamConsolePing`: false (each mark press also sends the UDP datagram `clip` to 127.0.0.1:47811)
 - `fpsLog`: false (each game: `<state>\fps\current.json` + `schtasks /run /tn "League FPS Log"`, plus rec_start/rec_stop
   events; for an external FPS logger)
 - `discordAlerts` (until 2026-12-01): no longer read; an old file keeps it as an unknown key

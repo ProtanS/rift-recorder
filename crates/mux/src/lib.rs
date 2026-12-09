@@ -10,6 +10,7 @@
 //! first pts is 0 and no edit list is needed.
 
 pub mod annexb;
+pub mod clip;
 mod boxes;
 pub mod demux;
 mod finalize;

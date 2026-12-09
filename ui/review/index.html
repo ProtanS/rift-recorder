@@ -40,11 +40,15 @@
       <div class="seek" id="seek" tabindex="0" role="slider" aria-label="Seek" aria-valuemin="0"></div>
       <div class="transport" id="transport"></div>
       <section class="timeline" id="timeline"></section>
+      <!-- clip mode (C): the trim strip takes the analysis timeline's place -->
+      <section class="clippanel" id="clipPanel" aria-label="Clip: trim"></section>
     </main>
     <aside class="side" id="side">
       <div class="game-head" id="gameHead"></div>
       <nav class="tabs" id="tabs"></nav>
       <div class="tab-body" id="tabBody"></div>
+      <!-- clip mode: the clip's title, sound, size and Save take the tabs' place -->
+      <section class="clipform" id="clipForm" aria-label="New clip"></section>
       <section class="notes" id="notes"></section>
     </aside>
   </div>
@@ -52,6 +56,10 @@
   <!-- library state: main view -->
   <main class="libview" id="libview"></main>
   <aside class="libside" id="libside"></aside>
+
+  <!-- clips view (Library / Clips): every saved clip, play, copy for Discord, show in folder, delete -->
+  <main class="clipview" id="clipview"></main>
+  <aside class="clipside" id="clipside"></aside>
 
   <!-- settings view: main area, one file for the recorder and this app (ui/SETTINGS.md) -->
   <main class="setview" id="setview"></main>

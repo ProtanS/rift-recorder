@@ -27,9 +27,6 @@ pub struct SimGame {
     pub game_end_at: Option<f64>,
     /// the game window closes
     pub window_close_at: f64,
-    /// F3 presses (simulation seconds)
-    #[serde(default)]
-    pub marks_at: Vec<f64>,
     /// Regimen switches off at this time (None = stays on)
     #[serde(default)]
     pub switch_off_at: Option<f64>,
@@ -90,7 +87,7 @@ mod tests {
     use super::*;
 
     const TEXT: &str = r#"[{"name":"ranked","game_id":5689999001,"queue":420,"champion":"Rengar","window_at":2,"session_at":3,
-        "clock_zero_at":8,"champion_at":14,"game_end_at":22,"window_close_at":30,"marks_at":[12,16]}]"#;
+        "clock_zero_at":8,"champion_at":14,"game_end_at":22,"window_close_at":30}]"#;
 
     #[test]
     fn timeline_follows_the_game() {

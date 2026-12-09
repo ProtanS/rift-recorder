@@ -67,8 +67,6 @@ pub struct Recording {
     pub champion_cap_gb: i64,
     pub unranked_keep: i64,
     pub record_queues: RecordQueues,
-    /// F1..F12
-    pub mark_key: String,
     pub trim_loading_screen: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -128,8 +126,6 @@ pub struct Audio {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Integrations {
-    /// each mark press also sends the UDP datagram "clip" to 127.0.0.1:47811 (a stream tool can listen there)
-    pub stream_console_ping: bool,
     /// hand each game to an external FPS logger: `<state>\fps\current.json` + the scheduled task "League FPS Log"
     pub fps_log: bool,
     /// a command run for each alert (a recording that failed, ...) with one JSON line on stdin; empty = no alerts
@@ -178,7 +174,6 @@ impl Default for Recording {
             champion_cap_gb: crate::config::ORIGINALS_MAX_GB as i64,
             unranked_keep: crate::config::UNRANKED_KEEP as i64,
             record_queues: RecordQueues::default(),
-            mark_key: "F3".into(), // crates/app/src/config.rs VK_F3
             trim_loading_screen: true,
             extra: Map::new(),
         }
@@ -201,7 +196,7 @@ impl Default for Audio {
 }
 impl Default for Integrations {
     fn default() -> Self {
-        Integrations { stream_console_ping: false, fps_log: false, alert_command: String::new(), extra: Map::new() }
+        Integrations { fps_log: false, alert_command: String::new(), extra: Map::new() }
     }
 }
 impl Default for Review {
@@ -222,14 +217,6 @@ impl Default for Review {
 
 pub fn defaults() -> Settings {
     Settings::default()
-}
-
-impl Settings {
-    /// Windows virtual-key code of `recording.markKey` (F1 = 0x70 .. F12 = 0x7B), None if not F1..F12.
-    pub fn mark_vk(&self) -> Option<u32> {
-        let n: u32 = self.recording.mark_key.strip_prefix('F')?.parse().ok()?;
-        (1..=12).contains(&n).then(|| 0x70 + n - 1)
-    }
 }
 
 /// Loads the file. Missing = defaults. Corrupt = defaults, and the bad file is renamed to `settings.json.bad-<unix time>`
@@ -399,9 +386,6 @@ pub fn validate(s: &Settings) -> Result<(), (String, String)> {
     range("recording.championCapGB", s.recording.champion_cap_gb, 20, 4000)?;
     range("recording.fortniteCapGB", s.recording.fortnite_cap_gb, 10, 4000)?;
     range("recording.unrankedKeep", s.recording.unranked_keep, 0, 50)?;
-    if s.mark_vk().is_none() {
-        return Err(("recording.markKey".into(), "must be F1 to F12".into()));
-    }
     range("video.cq", s.video.cq, 15, 35)?;
     range("video.maxMbps", s.video.max_mbps, 4, 60)?;
     if s.video.fps != 30 && s.video.fps != 60 {
@@ -444,10 +428,9 @@ mod tests {
         assert_eq!(v["recording"]["recordQueues"]["rankedSolo"], true);
         assert_eq!(v["review"]["defaultSpeed"], 1.0);
         assert!(validate(&Settings::default()).is_ok());
-        assert_eq!(Settings::default().mark_vk(), Some(0x72));
         let d = Settings::default();
         assert!(d.recording.home.is_empty() && d.recording.league_folder.is_empty(), "a stranger's first run uses the default folders");
-        assert!(!d.integrations.stream_console_ping && !d.integrations.fps_log && d.integrations.alert_command.is_empty(), "no integration is on by default");
+        assert!(!d.integrations.fps_log && d.integrations.alert_command.is_empty(), "no integration is on by default");
         assert_eq!(settings_path(Path::new("C:/u")), Path::new("C:/u").join(".rift-recorder").join("settings.json"));
     }
 
@@ -502,6 +485,27 @@ mod tests {
         fs::write(&p, "{ nope").unwrap();
         assert!(set_bool(&p, &["recording", "enabled"], true).is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "{ nope");
+    }
+
+    #[test]
+    fn removed_mark_keys_load_and_survive_a_save() {
+        // recording.markKey and integrations.streamConsolePing were removed (the in-game mark is gone): an old file still
+        // loads, the values are no longer validated (any value is fine), and saving writes them back untouched
+        let d = tempdir("oldmark");
+        let p = d.path().join(FILE_NAME);
+        fs::write(&p, r#"{"recording":{"markKey":"F13","championCapGB":55},"integrations":{"streamConsolePing":true,"fpsLog":true}}"#).unwrap();
+        let s = load(&p);
+        assert!(validate(&s).is_ok(), "a markKey of F13 is no longer an error");
+        assert_eq!((s.recording.champion_cap_gb, s.integrations.fps_log), (55, true));
+        assert_eq!(s.recording.extra.get("markKey"), Some(&json!("F13")));
+        assert_eq!(s.integrations.extra.get("streamConsolePing"), Some(&json!(true)));
+        save(&p, &s).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!((&v["recording"]["markKey"], &v["integrations"]["streamConsolePing"]), (&json!("F13"), &json!(true)));
+        // a fresh default file does not write them
+        save(&p, &Settings::default()).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v["recording"].get("markKey").is_none() && v["integrations"].get("streamConsolePing").is_none());
     }
 
     #[test]
@@ -561,8 +565,6 @@ mod tests {
         bad(&|s| s.recording.champion_cap_gb = 4001, "recording.championCapGB");
         bad(&|s| s.recording.unranked_keep = 51, "recording.unrankedKeep");
         bad(&|s| s.recording.unranked_keep = -1, "recording.unrankedKeep");
-        bad(&|s| s.recording.mark_key = "F13".into(), "recording.markKey");
-        bad(&|s| s.recording.mark_key = "G".into(), "recording.markKey");
         bad(&|s| s.video.cq = 14, "video.cq");
         bad(&|s| s.video.cq = 36, "video.cq");
         bad(&|s| s.video.max_mbps = 3, "video.maxMbps");
@@ -581,9 +583,7 @@ mod tests {
         let mut ok = Settings::default();
         ok.video.fps = 30;
         ok.review.default_speed = 0.25;
-        ok.recording.mark_key = "F12".into();
         assert!(validate(&ok).is_ok());
-        assert_eq!(ok.mark_vk(), Some(0x7B));
     }
 
     #[test]

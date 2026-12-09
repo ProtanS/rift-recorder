@@ -74,13 +74,23 @@
     // feedback box (contract "Feedback box")
     "feedback-open": { view: "library", fbOpen: { kind: "bug", text: "The Fortnite match from last night has no audio on the Discord track, the other three tracks are fine.", name: "Lukas", diag: true, peek: true, state: "" } },
     "feedback-sent": { view: "library", fbOpen: { kind: "suggestion", text: "Could the library show my Fortnite placement?", name: "", diag: false, peek: false, state: "" }, fb: "ok" },
+    // clips (2026-12-09): clip mode on the demo game's 17:59 kill, from C at the playhead, Fortnite, full screen, saved; the Clips view
+    "review-clip": { clip: "kill" },
+    "review-clip-key": { clip: "key" },
+    "review-clip-fullscreen": { fs: true, clip: "kill" },
+    "review-clip-fortnite": { fn: true, open: "fn", clip: "kill" },
+    "review-clip-saved": { clip: "kill", save: true },
+    "review-clip-pop": { pop: true },
+    "clips": { view: "clips" },
+    "clips-empty": { view: "clips", clips: "empty" },
+    "clips-delete": { view: "clips", del: true },
     "feedback-failed": { view: "library", fbOpen: { kind: "bug", text: "Review window freezes when I scrub fast in full screen.", name: "", diag: true, peek: false, state: "" }, fb: "failed" },
   };
   // UI preferences that survive a reload (localStorage is per origin: the exe's port changes per run, so not across restarts)
   const PREF = (() => { try { return JSON.parse(localStorage.getItem("rr.ui") || "{}"); } catch (e) { return {}; } })();
   const pref = (k, v) => { PREF[k] = v; try { localStorage.setItem("rr.ui", JSON.stringify(PREF)); } catch (e) { /* storage off */ } };
-  // the mark key as saved in Settings (A3): every user-visible "F3" says this instead; CSS class names stay "f3"
-  const MK = () => (typeof SET !== "undefined" && SET.saved && SET.saved.recording && SET.saved.recording.markKey) || "F3";
+  // (the in-game mark key and its marks are gone, 2026-12-09: clips are made from the recording after the game; old sidecars
+  // still carry "marks" and /api/game still returns them, the UI ignores them)
   const ST = REAL ? {} : (STATES[params.get("state")] || STATES.review);
   const S = {
     view: REAL ? "library" : ST.view || "review",
@@ -88,11 +98,11 @@
     tab: ST.tab || "glance",
     audio: new Set(ST.audio || ["Mix"]),
     speed: 1, playing: false, hoverGs: null,
-    selId: null, openId: null, fChamp: "", fMarked: false, fKept: false,
+    selId: null, openId: null, fChamp: "", fKept: false,
     mode: REAL ? PREF.mode || "all" : ST.mode || "all", stick: null,   // the library's queue tab (wave 3); stick = a row kept in view after its queue became known
     recording: !!ST.recording, recorder: "idle", version: "",
     game: REAL ? PREF.game || "all" : ST.game || "all",   // the library's game filter (All / League / Fortnite), only shown with Fortnite games
-    notes: [], marks: [], editing: null,
+    notes: [], editing: null,
     vol: 0.8, muted: false, max: false,
     libLoading: REAL, libError: null,
     // fix wave 2: library rail collapsed to icons by default (more width for the video), full screen, its timeline toggle
@@ -217,11 +227,8 @@
       dmgRank = myTeam.slice().sort((a, b) => b.damage - a.damage).indexOf(ME) + 1;
     }
     S.notes = g.notes;
-    S.marks = g.marks.map(m => ({ t: m.t }));
     if (!same) { S.editing = null; S.hoverGs = null; if (REAL) S.audio = new Set(["Mix"]); }
   }
-  // an F3 mark counts as filled once a note sits on it
-  const openMarks = () => S.marks.filter(m => !S.notes.some(n => Math.abs(n.t - m.t) < 1.5));
 
   function getVM(id) {
     if (!REAL) return Promise.resolve(id === D.game.matchId ? D.game : null);
@@ -251,11 +258,25 @@
   function calm(el) { if (!el) return; el.classList.add("calm"); requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove("calm"))); }
   /* ---------- toast ---------- */
   let toastTimer = null;
-  function toast(msg, bad, act, ms) {
-    let t = $("#toast"); if (!t) { t = h("div", "toast"); t.id = "toast"; }
+  // act: one {label, fn} shown as a link (e.g. "What's new"), or a list shown as buttons ({label, fn, icon, pri}: the saved
+  // clip's Copy / Show in folder); sub = a quieter second line. The toast stays while the pointer is on it.
+  function toast(msg, bad, act, ms, sub) {
+    let t = $("#toast");
+    if (!t) { t = h("div", "toast"); t.id = "toast"; t.setAttribute("role", "status");
+      t.addEventListener("pointerenter", () => clearTimeout(toastTimer));
+      t.addEventListener("pointerleave", () => { if (t.classList.contains("show")) { clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = "toast"; }, 2500); } }); }
     const host = document.fullscreenElement || document.body; if (t.parentNode !== host) { host.appendChild(t); void t.offsetWidth; }   // visible in full screen too; reflow so the first one slides in
-    t.className = "toast show" + (bad ? " bad" : ""); t.textContent = msg;
-    if (act) { const b = h("button", "lnk toast-act", esc(act.label)); b.type = "button"; b.onclick = () => { t.className = "toast"; act.fn(); }; t.appendChild(b); }   // e.g. "What's new"
+    const acts = !act ? [] : Array.isArray(act) ? act : [act], btns = Array.isArray(act);
+    t.className = "toast show" + (bad ? " bad" : "") + (btns ? " rich" : ""); t.textContent = "";
+    const body = h("div", "toast-b"); body.appendChild(h("div", "toast-m")).textContent = msg;
+    if (sub) body.appendChild(h("div", "toast-s")).textContent = sub;
+    t.appendChild(body);
+    if (acts.length) {
+      const row = btns ? h("div", "toast-acts") : t;
+      acts.forEach(a => { const b = h("button", btns ? `btn sm ${a.pri ? "pri" : "ghost"} toast-act` : "lnk toast-act", (a.icon || "") + esc(a.label)); b.type = "button";
+        b.onclick = () => { t.className = "toast"; a.fn(); }; row.appendChild(b); });
+      if (btns) t.appendChild(row);
+    }
     clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = "toast"; }, ms || 5000);
   }
 
@@ -264,11 +285,11 @@
     const crumb = !G ? "" : G.statless ? esc(G.champion) : `${esc(G.champion)} vs ${esc(G.opponent)}`;
     $("#tbSet").classList.toggle("on", S.view === "settings");
     const LIB = `<button class="crumb-lnk" type="button" title="Back to the library">Library</button>`;
-    $("#tbCrumb").innerHTML = S.view === "settings" ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Settings` : S.view === "review" && G
+    $("#tbCrumb").innerHTML = S.view === "settings" ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Settings` : S.view === "clips" ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Clips` : S.view === "review" && G
       ? `<span class="sep">/</span>${LIB}<span class="sep">/</span>Review<span class="sep">/</span>${crumb}${G.matchId && !G.statless ? `<span class="sep">/</span><span class="mono" style="font-size:12px">${esc(G.matchId)}</span>` : ""}`
       : `<span class="sep">/</span>Library`;
-    // the recorder's state lives on the Recorder button next to the gear (recButton); while it records, the mark key is named here
-    const st = recState() === "recording" ? `<span>${esc(MK())} marks a moment</span>` : "";
+    // the recorder's state lives on the Recorder button next to the gear (recButton)
+    const st = "";
     if ($("#tbStatus").innerHTML !== st) $("#tbStatus").innerHTML = st;
     recButton(); updButton();
     document.body.classList.toggle("maxed", S.max);
@@ -410,7 +431,7 @@
   function kdaHTML(k) { return `${k[0]}<span class="s">/</span><span class="d">${k[1]}</span><span class="s">/</span>${k[2]}`; }
   function counts(g) {
     const n = g.notes;
-    return `<span class="cnt"><span class="${g.marks ? "has" : "zero"}">${ic("mark", g.marks ? COL.mark : "#5a546b", 12)}${g.marks}</span>${n == null ? "" : `<span class="${n ? "hasn" : "zero"}">${ic("note", n ? COL.note : "#5a546b", 12)}${n}</span>`}</span>`;
+    return n == null ? "" : `<span class="cnt"><span class="${n ? "hasn" : "zero"}" title="${plural(n, "note")}">${ic("note", n ? COL.note : "#5a546b", 12)}${n}</span></span>`;
   }
   const keptTag = g => g.kept ? `<span class="kept-tag" title="Kept: never deleted automatically">${ic("star", COL.mark, 12)}Kept</span>` : "";
   const rowTint = g => isFn(g) ? "nost fn" : !g.kda ? "nost" : g.result === "Victory" ? "win" : "loss";
@@ -491,6 +512,9 @@
       const sp = [0.25, 0.5, 1, 1.5, 2]; S.speed = sp[(sp.indexOf(S.speed) + 1) % sp.length];
       VID().playbackRate = S.speed; Object.values(AUD).forEach(a => { a.playbackRate = S.speed; }); transport();
     });
+    const cb = h("button", "clip-btn" + (CL.on ? " on" : ""), `${UIC.scissors(15)}<span class="t">${CL.on ? "Clipping" : "Clip"}</span><kbd>C</kbd>`);
+    cb.title = CL.on ? "Leave clip mode without saving (C or Esc)" : "Clip a moment: trim it and save a video for Discord (C)";
+    cb.setAttribute("aria-pressed", CL.on); cb.onclick = () => CL.on ? clipClose() : clipFromKey(); tr.appendChild(cb);
     tr.appendChild(h("div", "tgrow"));
     const custom = !S.audio.has("Mix");
     const au = h("div", "audio" + (custom ? " custom" : "")); au.appendChild(h("span", "lbl-caps", "Audio"));
@@ -557,7 +581,7 @@
   // widths changed (full screen, timeline toggle, rail toggle): measure again and redraw what depends on them
   function afterLayout() {
     curW = 0; SK.w = 0;
-    requestAnimationFrame(() => { if (S.view !== "review" || !G) return; if (timelineShown()) { try { timeline(); } catch (e) { /* no game */ } } seekPaint(true); });
+    requestAnimationFrame(() => { if (S.view !== "review" || !G) return; if (timelineShown() && !CL.on) { try { timeline(); } catch (e) { /* no game */ } } seekPaint(true); if (CL.on) clipStrip(); });
   }
 
   /* ================= TIMELINE (wave 3 redesign, W5, 2026-12-03) ================= */
@@ -620,7 +644,7 @@
         const lo = e.kind === "death" || e.kind === "knocked", quiet = e.kind === "knock" || e.kind === "knocked" || (e.kind === "kill" && e.credited === false);
         const m = mk("em " + e.kind + (lo ? " lo" : " hi") + (quiet ? " quiet" : ""), ic(e.kind, evColor(e), quiet ? 12 : 14), e.game_s, `${m_ss(e.game_s)}  ${e.label}`, e.t);
         (lo ? down : up).push({ gs: e.game_s, w: 0, el: m });
-        you.appendChild(m);
+        you.appendChild(evHook(m, e));
       });
       spread(up, 13); spread(down, 13);
     }
@@ -634,7 +658,7 @@
         const lo = e.kind === "death";
         const m = mk("em " + e.kind + (lo ? " lo" : " hi"), ic(e.kind, evColor(e), e.kind === "assist" ? 12 : 14), e.game_s, `${m_ss(e.game_s)}  ${e.label}`, e.t - 2);
         (lo ? down : up).push({ gs: e.game_s, w: 0, el: m });
-        you.appendChild(m);
+        you.appendChild(evHook(m, e));
       });
       spread(up, 13); spread(down, 13);
 
@@ -655,12 +679,12 @@
           `${m_ss(e.game_s)}  ${e.label}${g.n > 1 ? " ×" + g.n : ""} · ${side === "unk" ? "taker unclear in the game data" : side === "ours" ? "our team took it" : "their team took it"}${e.mine ? " · you took part" : ""}`, e.t - 3);
         if (g.n > 1) m.insertAdjacentHTML("beforeend", `<span class="n">×${g.n}</span>`);   // the count takes room to the right
         rowsP[side].push({ gs: e.game_s, w: g.n > 1 ? 16 : 0, el: m });
-        obj.appendChild(m);
+        obj.appendChild(evHook(m, e));
       });
       Object.values(rowsP).forEach(r => spread(r, 15));
     }
 
-    // NOTES + F3 marks: the note's text runs to the right while there is room before the next one
+    // NOTES: the note's text runs to the right while there is room before the next one
     add(h("div", "ln-label", `<span>Notes</span>`), FN ? 3 : NS ? 2 : 4);
     const nl = add(h("div", "lane notes3"), FN ? 3 : NS ? 2 : 4);
     nl.id = "notesLane";
@@ -709,17 +733,15 @@
   function notesLane(nl) {
     nl.querySelectorAll(".mk").forEach(x => x.remove());
     const W = nl.clientWidth || Math.max(300, $("#timeline").clientWidth - LABW);
-    const items = openMarks().filter(x => gsOf(x.t) <= DUR + 1).map(x => ({ t: x.t, f3: true, text: `${MK()} mark` }))
-      .concat(S.notes.filter(x => gsOf(x.t) <= DUR + 1).map(x => ({ t: x.t, f3: false, text: x.text })))
-      .sort((a, b) => a.t - b.t);
+    const items = S.notes.filter(x => gsOf(x.t) <= DUR + 1).map(x => ({ t: x.t, text: x.text })).sort((a, b) => a.t - b.t);
     items.forEach((x, i) => {
       const gs = gsOf(x.t), px = Math.max(0, Math.min(DUR, gs)) / DUR * W;
       const next = items[i + 1] ? Math.max(0, Math.min(DUR, gsOf(items[i + 1].t))) / DUR * W : W;
       const room = Math.min(next, W) - px - 22;
-      const cl = x.f3 ? "nt f3" : "nt";
-      const m = h("button", "mk " + cl, ic(x.f3 ? "mark" : "note", x.f3 ? COL.mark : COL.note, 12) + (room >= 44 ? `<span class="tx" style="max-width:${Math.min(320, room).toFixed(0)}px">${esc(x.text)}</span>` : ""));
+      const cl = "nt";
+      const m = h("button", "mk " + cl, ic("note", COL.note, 12) + (room >= 44 ? `<span class="tx" style="max-width:${Math.min(320, room).toFixed(0)}px">${esc(x.text)}</span>` : ""));
       m.style.left = pct(gs);
-      m.title = `${m_ss(gs)}  ${x.f3 ? MK() + " mark, no note yet" : x.text}`;
+      m.title = `${m_ss(gs)}  ${x.text}`;
       m.onclick = ev => { ev.stopPropagation(); jump(x.t, leadOf(cl)); };
       nl.appendChild(m);
     });
@@ -849,12 +871,13 @@
     clearTimeout(maxTimer);
     maxTimer = setTimeout(() => { const m2 = innerWidth >= screen.availWidth - 12 && innerHeight >= screen.availHeight - 12; if (m2 !== S.max) { S.max = m2; titlebar(); } }, 150);
   }
-  addEventListener("resize", () => { syncMax(); curW = 0; SK.w = 0; updateCursor(true); seekPaint(true); });
+  let clipRz = 0;
+  addEventListener("resize", () => { syncMax(); curW = 0; SK.w = 0; updateCursor(true); seekPaint(true); if (CL.on) { cancelAnimationFrame(clipRz); clipRz = requestAnimationFrame(clipStrip); } });
 
   /* ================= SEEK BAR (fix wave 2) ================= */
   // Regimen's seek bar (games.py .seek, the player Jason used for months): a 6 px track right under the video with the
-  // buffered and played parts, drag to scrub with live seeking, the time under the pointer, notes and F3 marks on the bar,
-  // his kills/deaths and the objectives in a slim lane under it; a mark = jump with its lead-in. Compositor-cheap: the
+  // buffered and played parts, drag to scrub with live seeking, the time under the pointer, notes on the bar,
+  // his kills/deaths and the objectives in a slim lane under it; a marker = jump with its lead-in. Compositor-cheap: the
   // played part and the knob move by transform, written only when their pixel changes. Spans the whole video.
   const SK = { w: 0, px: -1, sec: -1, played: null, knob: null };
   function span() {
@@ -865,9 +888,10 @@
   const spanPct = t => { const [lo, hi] = span(); return ((Math.max(lo, Math.min(hi, t)) - lo) / (hi - lo) * 100).toFixed(3) + "%"; };
   function seekbar() {
     const sk = $("#seek");
-    sk.innerHTML = `<div class="sk-track"><i class="sk-buf"></i><i class="sk-played"></i></div><i class="sk-knob"></i><div class="sk-tip"></div>`;
+    sk.innerHTML = `<div class="sk-track"><i class="sk-buf"></i><i class="sk-played"></i></div><i class="sk-knob"></i><div class="sk-tip"></div>
+      <div class="sk-clip" hidden><i class="skc-dim l"></i><i class="skc-dim r"></i><i class="skc-band"></i><b class="skh in" data-h="a" title="Clip start: drag to trim (I sets it at the playhead)"></b><b class="skh out" data-h="b" title="Clip end: drag to trim (O sets it at the playhead)"></b></div>`;
     SK.played = $(".sk-played", sk); SK.knob = $(".sk-knob", sk); SK.w = 0;
-    seekMarks(); seekBuffered(); seekPaint(true);
+    seekMarks(); seekBuffered(); seekPaint(true); seekClipPaint();
   }
   function seekMarks() {
     const sk = $("#seek"); if (!sk || !G) return;
@@ -882,10 +906,6 @@
     G.events.filter(e => ["kill", "death", "knock", "knocked"].includes(e.kind) && inSpan(e.t)).forEach(e => {
       const lab = `${m_ss(e.game_s)}  ${e.label}`;
       html += `<b class="sk-e ${e.kind}" data-t="${e.t}" data-k="${e.kind}" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(e.t)}">${ic(e.kind, evColor(e), /knock/.test(e.kind) ? 10 : 12)}</b>`;
-    });
-    openMarks().filter(x => inSpan(x.t)).forEach(x => {
-      const lab = `${m_ss(gsOf(x.t))}  ${esc(MK())} mark: no note yet`;
-      html += `<b class="sk-m f3" data-t="${x.t}" data-k="f3" data-l="${esc(lab)}" aria-label="${esc(lab)}" style="left:${spanPct(x.t)}"></b>`;
     });
     S.notes.filter(x => inSpan(x.t)).forEach(x => {
       const lab = `${m_ss(gsOf(x.t))}  ${x.text}`;
@@ -925,11 +945,13 @@
     const tOf = x => { const r = sk.getBoundingClientRect(), [lo, hi] = span(); return lo + Math.max(0, Math.min(1, (x - r.left) / r.width)) * (hi - lo); };
     sk.addEventListener("pointerdown", ev => {
       if (ev.button !== 0 || !G) return;
+      const hd = CL.on && ev.target.closest(".skh"); if (hd) { startHandleDrag(ev, hd.dataset.h, sk, tOf); return; }
       const m = ev.target.closest("[data-t]");
       if (m) { ev.preventDefault(); pressMarker(ev, sk, tOf, e => seekTip(e, tOf), () => jump(+m.dataset.t, leadOf(m.dataset.k))); return; }
       startScrub(ev, sk, tOf, e => seekTip(e, tOf));
     });
     sk.addEventListener("pointermove", ev => { if (!SCR && G) seekTip(ev, tOf); });
+    sk.addEventListener("contextmenu", ev => { const m = ev.target.closest(".sk-e[data-t]"); if (!m || !G) return; const e = G.events.find(x => Math.abs(x.t - +m.dataset.t) < 0.05); if (e) { ev.preventDefault(); clipEvent(e); } });
     sk.addEventListener("pointerleave", () => { if (!SCR) sk.classList.remove("tip-on"); });
     sk.addEventListener("keydown", ev => {
       const [lo, hi] = span(), k = ev.key;
@@ -1067,7 +1089,7 @@
   function statlessPanel(b) {
     const s = h("section", "sec nostat");
     s.innerHTML = `<h4>Stats</h4><p>${statlessLine()}</p>
-      <p class="na">The video, your ${esc(MK())} marks and your notes work without stats.${G.reason === "client-closed" ? " Stats come from the League client's own match history, saved once it has them." : ""}</p>
+      <p class="na">The video, your notes and clips work without stats.${G.reason === "client-closed" ? " Stats come from the League client's own match history, saved once it has them." : ""}</p>
       ${REAL && G.reason === "client-closed" ? `<button class="btn ghost sm" id="retryStats">Try again</button>` : ""}`;
     b.appendChild(s);
     const r = $("#retryStats", s);
@@ -1159,8 +1181,10 @@
     const r = h("div", "ev " + (isObj ? objSide(e) : e.kind));
     const ch = evChamp(e);
     r.innerHTML = `<span class="tc">${m_ss(e.game_s)}</span><span class="gl">${ic(evKind(e), evColor(e), 15)}</span>
-      <span>${evText(e)}</span>${!isObj && ICON[ch] ? IMG(ICON[ch]) : "<span></span>"}`;
+      <span>${evText(e)}</span>${!isObj && ICON[ch] ? IMG(ICON[ch]) : "<span></span>"}<button class="evclip" type="button" title="Clip this: 15 s before to 5 s after" aria-label="Clip this">${UIC.scissors(13)}</button>`;
     r.onclick = () => jump(e.t, leadOf(e.kind)); kbRow(r);
+    r.querySelector(".evclip").onclick = ev => { ev.stopPropagation(); clipEvent(e); };
+    r.addEventListener("contextmenu", ev => { ev.preventDefault(); clipEvent(e); });
     return r;
   }
   function eventList(filter) {
@@ -1284,16 +1308,15 @@
   let delArm = null;
   function notes() {
     const n = $("#notes"); n.innerHTML = ""; calm(n);
-    const om = openMarks();
     const hd = h("div", "notes-hd", `<span class="lbl-caps">Notes</span>
-      <span class="c">${S.notes.length} note${S.notes.length === 1 ? "" : "s"}${om.length ? ` · <span class="f3">${om.length} ${esc(MK())} to fill</span>` : ""}</span>`);
+      <span class="c">${S.notes.length} note${S.notes.length === 1 ? "" : "s"}</span>`);
     const add = h("button", "btn pri sm", `+ Note<kbd>N</kbd>`);
     add.title = "Add a note at the cursor (N): the video pauses; Enter saves and plays on, Esc cancels";
     add.onclick = () => startNote(); hd.appendChild(add); n.appendChild(hd);
     const list = h("div", "nlist");
-    const items = [...S.notes.map(x => ({ ...x, kind: "note" })), ...om.map(x => ({ ...x, kind: "mark" }))];
+    const items = S.notes.map(x => ({ ...x, kind: "note" }));
     if (S.editing && S.editing.id == null) items.push({ t: S.editing.t, kind: "edit" });
-    if (!items.length) list.appendChild(h("div", "nempty", `No notes yet. Press <kbd>N</kbd> to write one at the cursor${REAL ? `; ${esc(MK())} marks from the game show up here too` : ""}.`));
+    if (!items.length) list.appendChild(h("div", "nempty", `No notes yet. Press <kbd>N</kbd> to write one at the cursor.`));
     items.sort((a, b) => a.t - b.t).forEach(it => {
       const editing = it.kind === "edit" || (it.kind === "note" && S.editing && S.editing.id === it.id);
       const r = h("div", "nrow " + (editing ? "edit" : it.kind));
@@ -1319,10 +1342,6 @@
         };
         const caret = S.editing.caret;
         setTimeout(() => { inp.focus(); const c = caret != null ? Math.min(caret, inp.value.length) : inp.value.length; inp.setSelectionRange(c, c); }, 0);
-      } else if (it.kind === "mark") {
-        r.innerHTML = `<span class="ic">${ic("mark", COL.mark, 12)}</span><span class="tc">${m_ss(gsOf(it.t))}</span><span class="tx"><b>${esc(MK())}</b>add what happened</span>`;
-        r.title = `Go ${CFG.leadMark} s before the mark and write what happened`;
-        r.onclick = () => { if (draftOpen()) return; S.backT = S.t; seek(it.t - CFG.leadMark); startNote(it.t); };   // seek, no autoplay: the box opens paused at the lead-in (A2)
       } else {
         r.innerHTML = `<span class="ic">${ic("note", COL.note, 12)}</span><span class="tc">${m_ss(gsOf(it.t))}</span><span class="tx">${esc(it.text)}</span>
           <span class="nact"><button class="ne" title="Edit">${ic("edit", "#C2B6EC", 12)}</button><button class="nd" title="Delete">${ic("del", "#E8566C", 12)}</button></span>`;
@@ -1436,7 +1455,7 @@
   let loop = 0;
   function playLoop() {
     cancelAnimationFrame(loop);
-    const step = () => { const v = VID(); if (!S.playing) return; if (!v.seeking && vsPend == null) { S.t = clipStart() + v.currentTime; tick(); } syncAudio(false); loop = requestAnimationFrame(step); };
+    const step = () => { const v = VID(); if (!S.playing) return; if (!v.seeking && vsPend == null) { S.t = clipStart() + v.currentTime; tick(); if (CL.on) clipLoopStep(); } syncAudio(false); loop = requestAnimationFrame(step); };
     loop = requestAnimationFrame(step);
   }
   let stallT = 0, failToast = 0;
@@ -1487,21 +1506,23 @@
       // OS media overlay, script) must not be undone by writing the stored S.t back (real-window test: seek to 300 s, Space -> 426 s).
       if (vsPend == null && !seekSkipped && v.readyState > 0 && isFinite(v.currentTime)) S.t = clipStart() + v.currentTime;
       seekSkipped = false;
+      if (CL.on && S.t >= CL.b - 0.05 && S.t <= CL.b + 0.3) S.t = CL.a;   // clip mode: play at the out point = the clip again
+      CL.prevT = S.t;
       const off = S.t - clipStart();
       if (off < 0 || (v.duration && off > v.duration)) S.t = clipStart();
       try { if (vsPend != null || Math.abs(v.currentTime - (S.t - clipStart())) > 0.05) v.currentTime = S.t - clipStart(); } catch (e) { /* not loaded */ }
       const p = v.play(); S.playing = true; playLoop();
-      // AbortError = a pause or a new seek arrived before play() finished (a mark row seeks, plays, then opens the note box): not a failure (A2)
+      // AbortError = a pause or a new seek arrived before play() finished: not a failure (A2)
       if (p && p.catch) p.catch(e => { if (e && e.name === "AbortError") return; S.playing = false; transport(); if (REAL) toast("This video can't play here (no H.264 decoder in this browser?)", true); });
     }
     transport();
   }
   let lastMin = null;
   // Jumps start a little before the moment and play, like Regimen's player (Jason used it for months): death 8 s,
-  // kill/assist/objective 5 s, note 3 s, F3 mark 10 s (a press comes after the moment). Fix wave 1b, 2026-11-30.
+  // kill/assist/objective 5 s, note 3 s. Fix wave 1b, 2026-11-30.
   function leadOf(kind) {
     const k = String(kind || "");
-    return /death|knocked/.test(k) ? CFG.leadDeath : /\bf3\b|^mark$/.test(k) ? CFG.leadMark : /\bnt\b|note/.test(k) ? CFG.leadNote : CFG.leadKill;
+    return /death|knocked/.test(k) ? CFG.leadDeath : /\bnt\b|note/.test(k) ? CFG.leadNote : CFG.leadKill;
   }
   // S.jumpT / S.jumpLead: where the last jump was aimed; a note added while the playhead is still in that lead-in is stamped there (A5). Any seek or scrub clears it.
   function jump(t, lead) { const L = lead == null ? CFG.leadNote : lead; S.backT = S.t; seek(t - L); S.jumpT = t; S.jumpLead = L; if (!S.playing) togglePlay(); }
@@ -1538,7 +1559,7 @@
   let posKey = null;
   function tick() {
     const n = $("#tNow"), nt = timeTxt(); if (n && n.textContent !== nt) n.textContent = nt;
-    seekPaint(); updateCursor(); markCurrentNote();
+    seekPaint(); updateCursor(); markCurrentNote(); if (CL.on) clipHeadPaint();
     if (!SCR) { const k = Math.floor(S.t / 5); if (k !== posKey) { posKey = k; savePos(); } }   // position per game, every 5 s
     if (G.statless) return;
     const m = cursorMin();
@@ -1592,13 +1613,13 @@
 
   /* ================= LIBRARY VIEW ================= */
   // Filters (declutter 2026-12-01, Jason: "the show champions in the library is cluttered"): one champion dropdown
-  // (every champion, stat-less games too) + Marked / Kept toggles that combine; the whole row only from 6 games.
+  // (every champion, stat-less games too) + a Kept toggle; the whole row only from 6 games.
   const FILTER_FROM = 6;
   const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
   function filtered() {
     const base = lib.filter(inMode);
     if (lib.length < FILTER_FROM || curGame() === "fortnite") return base;
-    return base.filter(g => (S.fChamp === "" || g.champion === S.fChamp) && (!S.fMarked || g.marks || g.notes) && (!S.fKept || g.kept));
+    return base.filter(g => (S.fChamp === "" || g.champion === S.fChamp) && (!S.fKept || g.kept));
   }
   function champCounts() {          // the champions of the queue tab; a picked champion with none in it stays listed (0)
     const n = {}; lib.filter(g => inMode(g) && !isFn(g)).forEach(g => { n[g.champion] = (n[g.champion] || 0) + 1; });
@@ -1613,8 +1634,8 @@
     sel.value = S.fChamp; sel.onchange = () => { S.fChamp = sel.value; libview(); };
     const tog = (key, label, title) => { const b = h("button", "fchip" + (S[key] ? " on" : ""), label); b.type = "button"; b.title = title; b.setAttribute("aria-pressed", !!S[key]);
       b.onclick = () => { S[key] = !S[key]; libview(); }; return b; };
-    f.append(sel, tog("fMarked", `${ic("mark", COL.mark, 12)}Marked`, `Only games with ${MK()} marks or notes`), tog("fKept", `${ic("star", COL.mark, 12)}Kept`, "Only kept games"));
-    if (S.fChamp || S.fMarked || S.fKept) { const c = h("button", "lnk", "Clear"); c.type = "button"; c.onclick = () => { S.fChamp = ""; S.fMarked = S.fKept = false; libview(); }; f.appendChild(c); }
+    f.append(sel, tog("fKept", `${ic("star", COL.mark, 12)}Kept`, "Only kept games"));
+    if (S.fChamp || S.fKept) { const c = h("button", "lnk", "Clear"); c.type = "button"; c.onclick = () => { S.fChamp = ""; S.fKept = false; libview(); }; f.appendChild(c); }
     return f;
   }
   function libview() {
@@ -1649,10 +1670,11 @@
     const sub = mk === "all" || gk === "fortnite" ? `${plural(nGame, gWord)}${gk !== "all" ? ` of ${lib.length}` : ""} · newest first · double-click to review`
       : `<b>${esc(MI.tab)}</b> · ${plural(counts0[mk] || 0, "game")} of ${lib.length} · double-click to review`;
     const head = h("div", "lv-head", `
-      <div><h1>Library</h1><div class="sub">${sub}</div></div>
+      <div><div class="sub">${sub}</div></div>
       ${nums || why ? `<div class="lv-stats" title="Counted from games with match stats only">${nums}${why ? `<div class="lv-stat-note">${why}</div>` : ""}</div>` : ""}`);
+    head.firstElementChild.prepend(viewTabs("library"));
     L.appendChild(head);
-    // the filter bar: queue tabs (once there are two queues) + champion / Marked / Kept (from 6 games)
+    // the filter bar: queue tabs (once there are two queues) + champion / Kept (from 6 games)
     const showFn = fnCount() > 0, showModes = (!showFn || gk === "league") && (modesUsed >= 2 || mk !== "all"), showFilter = gk !== "fortnite" && lib.length >= FILTER_FROM;
     if (showFn || showModes || showFilter) {
       const fb = h("div", "lv-bar");
@@ -1661,8 +1683,8 @@
       if (showFilter) fb.appendChild(filterRow());
       L.appendChild(fb);
     }
-    L.appendChild(h("div", "lv-cols", gk === "fortnite" ? `<span>Recording</span><span>Game</span><span>Result</span><span>Elims · deaths</span><span>Knocks</span><span>Length</span><span>Marks · notes</span><span></span>`
-      : `<span>Recording</span><span>${anyFn ? "Champion / game" : "Champion"}</span><span>Result</span><span>K / D / A</span><span>CS</span><span>Length</span><span>Marks · notes</span><span></span>`));
+    L.appendChild(h("div", "lv-cols", gk === "fortnite" ? `<span>Recording</span><span>Game</span><span>Result</span><span>Elims · deaths</span><span>Knocks</span><span>Length</span><span>Notes</span><span></span>`
+      : `<span>Recording</span><span>${anyFn ? "Champion / game" : "Champion"}</span><span>Result</span><span>K / D / A</span><span>CS</span><span>Length</span><span>Notes</span><span></span>`));
     // the game being recorded right now (GET /api/recorder): League or Fortnite, with its running clock
     const rs = recState(), live = REC.st || {};
     if ((rs === "recording" || rs === "finishing") && (gk === "all" || gk === (live.game === "fortnite" ? "fortnite" : "league"))) {
@@ -1673,7 +1695,7 @@
         <div><div class="res" style="color:${fin ? "var(--mark)" : "var(--bad)"}">${fin ? "Finishing" : "Live"}</div><div>${fin ? "the video is being saved" : fnLive ? "Fortnite" : "in game"}</div></div>
         <div class="na">${fin ? "" : fnLive ? "Elims after the match" : "Stats after the game"}</div><div></div>
         <div><div class="len" ${fin ? "" : "data-el"}>${fin ? "–" : clockTxt(recSince())}</div><div>${fin ? "" : "so far"}</div></div>
-        <div><div style="font-size:12px;color:var(--tx2);margin-top:4px">${fin ? "Shows up below when it's done" : `Press ${esc(MK())} in game to mark a moment`}</div></div><div></div>`));
+        <div><div style="font-size:12px;color:var(--tx2);margin-top:4px">${fin ? "Shows up below when it's done" : "Clip moments from it after the game"}</div></div><div></div>`));
     }
     if (!rows.length) L.appendChild(h("div", "na", `<p style="padding:20px 4px;font-size:14px">${!lib.some(inMode) ? `No ${esc(MI.tab)} games yet.` : "No games match these filters."}</p>`));
     let day = null;
@@ -1711,7 +1733,7 @@
           <div><div class="kda">${kdaHTML(g.kda)}</div><div>${ratio} KDA</div></div>
           <div class="cs"><span class="v">${g.csPerMin.toFixed(1)}</span> <span class="l">CS/m</span></div>
           <div><div class="len">${lenTxt(g.durationS)}</div><div>${g.durationS ? Math.round(g.durationS / 60) + " min" : ""}</div></div>
-          <div>${counts(g)}<span class="kc-in">${keptTag(g)}</span>${!REAL && i === 0 && !S.recording && !S.fChamp && !S.fMarked && !S.fKept ? '<div class="newline" style="font-size:12px;color:var(--tx2);margin-top:4px">New · ready ' + D.state.lastGameReadyS + ' s after the game</div>' : ""}</div>
+          <div>${counts(g)}<span class="kc-in">${keptTag(g)}</span>${!REAL && i === 0 && !S.recording && !S.fChamp && !S.fKept ? '<div class="newline" style="font-size:12px;color:var(--tx2);margin-top:4px">New · ready ' + D.state.lastGameReadyS + ' s after the game</div>' : ""}</div>
           <div class="kc">${keptTag(g)}</div>`;
       } else {
         r.innerHTML = `${thumb}${who}
@@ -1759,13 +1781,13 @@
       <p>Play a League game or a Fortnite match. rift-recorder records it by itself: nothing to press, nothing to start.</p>
       <ol>
         <li><b>1</b><span>The recorder waits in the tray and starts when the game loads.</span></li>
-        <li><b>2</b><span>Press <kbd>${esc(MK())}</kbd> in game to mark a moment you want to look at later.</span></li>
-        <li><b>3</b><span>About 40 s after the game ends it shows up here with your stats, ready to review.</span></li>
+        <li><b>2</b><span>About 40 s after the game ends it shows up here with your stats, ready to review.</span></li>
+        <li><b>3</b><span>Open it, press <kbd>C</kbd> on a moment, trim it and save a clip you can paste straight into Discord.</span></li>
       </ol>
       <div class="empty-status"><i class="sdot ${["idle", "recording"].includes(S.recorder) ? "ok" : ""}"></i>${S.recorder === "unknown" ? "Recorder status unknown" : S.recorder === "idle" ? "Recorder on · waiting for your next game" : `Recorder ${esc(S.recorder)}`}</div>
     </div>`;
     $("#app").classList.add("is-empty");
-    $(".empty").insertAdjacentHTML("beforeend", `<p class="na" style="font-size:13px;margin-top:18px">Each game then appears as a row with champion and opponent, result, K / D / A, CS per minute, length, and your ${esc(MK())} marks and notes. Select one for the at-a-glance numbers and a Keep button; open it to review the video with the timeline and stats.</p>`);
+    $(".empty").insertAdjacentHTML("beforeend", `<p class="na" style="font-size:13px;margin-top:18px">Each game then appears as a row with champion and opponent, result, K / D / A, CS per minute, length and your notes. Select one for the at-a-glance numbers and a Keep button; open it to review the video with the timeline and stats.</p>`);
   }
   function libside() {
     const s = $("#libside"); s.innerHTML = "";
@@ -1897,15 +1919,14 @@
   const DEF_SETTINGS = {
     v: 1,
     recording: { home: "", leagueFolder: "", championCapGB: 200, unrankedKeep: 3, enabled: true, games: { league: true, fortnite: true }, fortniteCapGB: 100,
-      recordQueues: { rankedSolo: true, rankedFlex: true, normal: true, aram: true, arena: true, other: true }, markKey: "F3", trimLoadingScreen: true },
+      recordQueues: { rankedSolo: true, rankedFlex: true, normal: true, aram: true, arena: true, other: true }, trimLoadingScreen: true },
     video: { cq: 22, maxMbps: 12, fps: 60, keyframeSeconds: 1, captureCursor: true },
     audio: { spotifyExe: "Spotify.exe", discordExe: "Discord.exe", micInMix: true },
-    integrations: { streamConsolePing: false, fpsLog: false, alertCommand: "" },
+    integrations: { fpsLog: false, alertCommand: "" },   // streamConsolePing: no longer read (contract "Mark removal"); kept untouched if the file has it
     review: { leadDeath: 8, leadKill: 5, leadNote: 3, leadMark: 10, defaultAudio: "Mix", defaultSpeed: 1, timelineInFullscreen: false, openOn: "library" },
     updates: { auto: true },
   };
   const CFG = { ...DEF_SETTINGS.review };      // the review settings in force right now (leadOf, defaults at game open, startup)
-  const FKEYS = Array.from({ length: 12 }, (_, i) => "F" + (i + 1));
   // Settings v2 (2026-12-01, Jason: "the settings are confusing"): saves by itself (no Save / Revert / unsaved dialog),
   // plain labels, one "applies from the next game" per section instead of on every row, no defaults column (a Reset
   // link appears only next to a changed value), video quality as presets with the raw numbers under Advanced.
@@ -1913,13 +1934,12 @@
     ["aram", "ARAM", "queues 450, 2400"], ["arena", "Arena", "queues 1700, 1710"], ["other", "Everything else", "Practice Tool, custom games, events"]];
   const AUDIO_OPTS = ["Mix", "Game", "Game+Discord", "Game+Spotify", "Game+Spotify+Discord"];
   const CQ_PRESETS = [[26, "Smaller files"], [22, "Balanced"], [18, "Sharper"]];
-  const LEADS = [["review.leadDeath", "Deaths"], ["review.leadKill", "Kills and objectives"], ["review.leadNote", "Notes"], ["review.leadMark", "Marks"]];
+  const LEADS = [["review.leadDeath", "Deaths"], ["review.leadKill", "Kills and objectives"], ["review.leadNote", "Notes"]];
   const NEXT = "Applies from your next game.", NOW = "Applies right away.";
   const SECTIONS = [
-    { id: "recording", name: "Recording", advNote: "League install folder", about: "What gets recorded, and how you mark a moment in game.", when: NEXT, rec: true, fields: [
+    { id: "recording", name: "Recording", advNote: "League install folder", about: "What gets recorded.", when: NEXT, rec: true, fields: [
       // one source of truth (2026-12-08): on / off, the two games and League's game modes live in the Recorder menu
       { key: "recording.recordQueues", type: "pointer", label: "What to record", why: "Recording on or off, League and Fortnite, and which League game modes: all in the Recorder menu, the button left of the gear in the title bar. Those apply within a second." },
-      { key: "recording.markKey", type: "fkey", label: "Mark key", why: "Press it in game to flag a moment. It shows up as a gold marker when you review. Other programs can't use this key while the recorder runs." },
       { key: "recording.trimLoadingScreen", type: "toggle", label: "Skip the loading screen", why: "The video starts when the game starts, not at the loading screen." },
       { key: "recording.leagueFolder", type: "path", empty: true, adv: true, ph: "Found by itself", label: "League install folder", why: "Only if League is installed somewhere unusual and the recorder can't see the client. Leave it empty: it checks C:\\Riot Games\\League of Legends, then where the Riot Client says League is." },
     ] },
@@ -1943,7 +1963,7 @@
       { key: "audio.discordExe", type: "text", label: "Program for the Discord track", why: "Usually Discord.exe." },
     ] },
     { id: "review", name: "Playback", about: "How this window plays your games.", when: NOW, rec: false, fields: [
-      { key: "review.leads", type: "leads", label: "Start jumps early", why: "Clicking a death, kill, note or mark starts this many seconds before it, so you see what led up to it." },
+      { key: "review.leads", type: "leads", label: "Start jumps early", why: "Clicking a death, kill or note starts this many seconds before it, so you see what led up to it." },
       { key: "review.defaultAudio", type: "seg", label: "Audio when a game opens", opts: AUDIO_OPTS.map(a => [a, a.replace(/\+/g, " + ")]), why: "You can still switch tracks in the player." },
       { key: "review.defaultSpeed", type: "seg", label: "Speed when a game opens", opts: [0.25, 0.5, 1, 1.5, 2].map(x => [x, x + "×"]), why: "" },
       { key: "review.timelineInFullscreen", type: "toggle", label: "Big timeline open in full screen", why: "Otherwise it stays hidden until you press T or ▲ Timeline." },
@@ -1954,7 +1974,7 @@
       { key: "updates.version", type: "updinfo", label: "Version", why: "" },
     ] },
     // No Connections section (Jason 2026-12-06: "the connections part you can just remove"): integrations.alertCommand,
-    // streamConsolePing and fpsLog are for one person's setup. They stay settings.json keys that the recorder honours and
+    // fpsLog are for one person's setup (streamConsolePing retired 2026-12-09 with the marks). They stay settings.json keys that the recorder honours and
     // this panel keeps untouched when it saves (it PUTs the whole file it read); README "Settings" documents them.
   ];
   SECTIONS.forEach(s => s.fields.forEach(f => { f.sec = s; }));
@@ -2139,11 +2159,6 @@
       const b = h("button", "sw" + (val ? " on" : ""), `<i></i><span>${val ? "On" : "Off"}</span>`); b.type = "button"; b.setAttribute("role", "switch"); b.setAttribute("aria-checked", !!val); b.setAttribute("aria-label", f.label);
       b.onclick = () => { const nv = !getp(SET.work, f.key); b.classList.toggle("on", nv); b.setAttribute("aria-checked", nv); $("span", b).textContent = nv ? "On" : "Off"; setVal(f, f.key, nv, {}); };
       mid.appendChild(b);
-    } else if (f.type === "fkey") {
-      const s = h("select", "inp sel"); s.setAttribute("aria-label", f.label);
-      FKEYS.forEach(k => { const o = h("option", "", k); o.value = k; if (k === val) o.selected = true; s.appendChild(o); });
-      s.onchange = () => setVal(f, f.key, s.value, { redraw: true }); mid.appendChild(s);
-      if (/^F[1-5]$/.test(val) && val !== getp(SET.defaults, f.key)) mid.appendChild(h("div", "fnote", "F1–F5 also move League's camera to a teammate"));
     } else if (f.type === "seg" || f.type === "quality") {
       const opts = f.type === "quality" ? CQ_PRESETS.concat(CQ_PRESETS.some(o => o[0] === val) ? [] : [[val, "Custom (CQ " + val + ")"]]) : f.opts;
       const g = h("div", "seg"); g.setAttribute("role", "radiogroup"); g.setAttribute("aria-label", f.label);
@@ -2336,7 +2351,7 @@
     const el = $("#rmNow"); if (!el) return;
     const st = recState(), s = REC.st || {}, game = GAME_NAME[s.game] || "", on = gamesOn().map(k => GAME_NAME[k]);
     let title, sub, cls = st;
-    if (st === "recording") { title = `Recording ${game || "a game"} <span class="mono rel" data-el>${clockTxt(recSince())}</span>`; sub = `Press ${esc(MK())} in game to mark a moment. It stops by itself when the ${s.game === "fortnite" ? "match" : "game"} ends.`; }
+    if (st === "recording") { title = `Recording ${game || "a game"} <span class="mono rel" data-el>${clockTxt(recSince())}</span>`; sub = `It stops by itself when the ${s.game === "fortnite" ? "match" : "game"} ends; clip your moments from it afterwards.`; }
     else if (st === "finishing") { title = `Saving the last ${game ? game + " " : ""}${s.game === "fortnite" ? "match" : "game"}`; sub = `Finishing the video${s.game === "league" ? " and loading the match stats" : s.game === "fortnite" ? " and reading the replay for your kills" : ""}. It shows up in the library when it's done.`; }
     else if (st === "idle" && on.length) { title = "Waiting for a game"; sub = `Starts by itself when a ${on.join(" or ")} ${on.length > 1 || on[0] === "Fortnite" ? "match" : "game"} loads.`; }
     else if (st === "idle") { cls = "off"; title = "Both games are off"; sub = "Recording is on, but League and Fortnite are both switched off below, so nothing is recorded."; }
@@ -2691,31 +2706,754 @@
     addEventListener("resize", fbPlace);
   }
 
+  /* ================= CLIPS (2026-12-09, contract CONTRACT-clips.md) ================= */
+  // Jason: "i want to be able to clip moments ... make clips from the vods". After a game he opens the recording, picks a
+  // moment, trims it, saves a clip he and his friends paste straight into Discord. Clip mode (C or the scissors) puts
+  // two gold handles on the seek bar and swaps the analysis timeline for a zoomed trim strip (a filmstrip of the window
+  // around the clip, the events in it, big handles), and the right column's tabs for the clip's form (title, sound, size,
+  // Save). Gold = "things you keep" (the Kept star's colour), free since the F3 marks are gone. Times here are the
+  // player's S.t (video seconds + clipStart); the API takes media seconds (video.currentTime) = S.t - clipStart().
+  // (no Discord-limit note: Jason 2026-12-09 "remove"; the size is shown plain. Sizes in binary MB, like Explorer.)
+  const CLIP_MIN = 1, CLIP_MAX = 600;
+  const CL = { on: false, a: 0, b: 0, audio: "mix", title: "", auto: true, est: null, estKey: "", estErr: "", estT: 0, estSeq: 0,
+    saving: false, err: "", w0: 0, w1: 0, W: 0, drag: null, prevT: null, list: null, listErr: "", sel: null, built: false, headPx: -1 };
+  const fmtBytes = n => n == null || !isFinite(n) ? "–" : n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + " KB"
+    : n < 100 * 1024 * 1024 ? (n / 1048576).toFixed(1) + " MB" : n < 1024 ** 3 ? Math.round(n / 1048576) + " MB" : (n / 1024 ** 3).toFixed(2) + " GB";
+  const tenths = t => { const g = Math.max(0, t), s = Math.floor(g); return m_ss(s) + "." + Math.floor((g - s) * 10); };
+  const clipLen = () => CL.b - CL.a;
+  const media = t => Math.round((t - clipStart()) * 1000) / 1000;
+  const UIC = {
+    scissors: (s = 16) => `<svg viewBox="0 0 16 16" width="${s}" height="${s}" aria-hidden="true"><circle cx="4.2" cy="4.4" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="4.2" cy="11.6" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6.1 5.6 14.5 12.4M6.1 10.4 14.5 3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+    copy: '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.8 5.2V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.9c0 .7.5 1.2 1.2 1.2h1.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+    folder: '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3.2l1.5 1.6H13c.7 0 1.2.5 1.2 1.2v6.3c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+    trash: '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.8 4.3h10.4M6.3 4.3V2.8h3.4v1.5M4.2 4.3l.7 9h6.2l.7-9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+    play: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4.5 2.8v10.4L13 8z" fill="currentColor"/></svg>',
+    game: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2 3.5h12v9H2z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6.5 6v4l3.5-2z" fill="currentColor"/></svg>',
+  };
+
+  // ---- the API (real mode) or an in-page stand-in (demo states for screenshots)
+  const DEMO_CLIPS = [
+    { name: "2026-11-26 21-17 Rengar Triple kill 17m59.mp4", title: "Triple kill 17m59", bytes: 31_800_000, seconds: 24.6, created: 1796849400, source: "NA1_4000001310", game: "league", champion: "Rengar", _thumb: "demo/media/frame-1079.jpg" },
+    { name: "2026-11-26 21-17 Rengar Kill on Amumu 24m06.mp4", title: "Kill on Amumu 24m06", bytes: 8_600_000, seconds: 6.8, created: 1796849100, source: "NA1_4000001310", game: "league", champion: "Rengar", _thumb: "demo/media/frame-1446.jpg" },
+    { name: "2026-11-26 20-31 Nidalee Baron steal 28m40.mp4", title: "Baron steal 28m40", bytes: 26_200_000, seconds: 20, created: 1796845200, source: "DEMO_0", game: "league", champion: "Nidalee", _thumb: "demo/media/frame-846.jpg" },
+    { name: "2026-11-25 19-05 Fortnite 2 elims 10m55.mp4", title: "2 elims 10m55", bytes: 22_400_000, seconds: 18, created: 1796760000, source: "2026-11-25 19-05 Fortnite", game: "fortnite", champion: "Fortnite", _thumb: "" },
+    { name: "2026-11-24 22-10 Nidalee Outplay in river 9m12.mp4", title: "Outplay in river 9m12", bytes: 38_100_000, seconds: 29.9, created: 1796674200, source: "DEMO_1", game: "league", champion: "Nidalee", _thumb: "demo/media/frame-491.jpg" },
+  ];
+  const clipApi = {
+    async estimate(id, start, end, audio) {
+      if (REAL) return API.get(`clip/${enc(id)}/estimate?start=${start}&end=${end}&audio=${enc(audio)}`);
+      await new Promise(r => setTimeout(r, 120));
+      const n = (G.audioTracks || []).length, per = audio === "all" ? Math.max(1, n) : 1;
+      return { bytes: Math.round((end - start) * (1_290_000 + per * 24_000) + 60_000), videoStart: Math.floor(start) };
+    },
+    async save(id, body) {
+      if (REAL) return API.call("POST", "clip/" + enc(id), body);
+      await new Promise(r => setTimeout(r, 900));
+      const champ = G.fortnite ? "Fortnite" : G.champion, name = `${String(G.date || "2026-11-26 21:17").replace(":", "-")} ${champ} ${body.title || "clip"}.mp4`;
+      const c = { name, title: body.title, bytes: (await this.estimate(id, body.start, body.end, body.audio)).bytes, seconds: body.end - body.start, created: Math.floor(Date.now() / 1000), source: G.id, game: G.fortnite ? "fortnite" : "league", champion: champ, _thumb: G.video && G.video.posters ? Object.values(G.video.posters)[0] : "" };
+      DEMO_CLIPS.unshift(c); return { ok: true, clip: c };
+    },
+    async list() { if (REAL) return API.get("clips"); return ST.clips === "empty" ? [] : DEMO_CLIPS.slice(); },
+    async act(name, what) { if (REAL) return API.call("POST", `clips/${enc(name)}/${what}`); return { ok: true }; },
+    async del(name) {
+      if (REAL) return API.call("DELETE", "clips/" + enc(name));
+      const i = DEMO_CLIPS.findIndex(c => c.name === name); if (i >= 0) DEMO_CLIPS.splice(i, 1); return { ok: true };
+    },
+  };
+  const clipSrc = c => REAL ? "../media/clip/" + enc(c.name) : (c._thumb ? "" : "");
+  async function clipsLoad() {
+    try { const l = await clipApi.list(); CL.list = Array.isArray(l) ? l : []; CL.listErr = ""; }
+    catch (e) { CL.listErr = e.status === 404 ? "old" : netMsg(e); if (!CL.list) CL.list = null; }
+    return CL.list;
+  }
+
+  // ---- the title it starts with: what happened in the range, and when (game clock). The file name already carries the
+  // date and the champion ("2026-11-26 21-17 Rengar Triple kill 17m59.mp4"), so the title doesn't repeat them; ":" can't
+  // be in a Windows file name, so the time reads 17m59.
+  const MULTI = ["", "Kill", "Double kill", "Triple kill", "Quadra kill", "Penta kill"];
+  const gTime = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0"); };
+  function clipAutoTitle() {
+    const evs = (G.events || []).filter(e => e.t >= CL.a - 0.5 && e.t <= CL.b + 0.5);
+    if (G.fortnite) {
+      const hasCred = evs.some(e => typeof e.credited === "boolean");
+      const el = hasCred ? evs.filter(e => e.credited === true) : evs.filter(e => e.kind === "kill");
+      if (el.length) return `${el.length === 1 ? "Elim" : el.length + " elims"} ${gTime(el[0].game_s)}`;
+      const kn = evs.filter(e => e.kind === "knock"); if (kn.length) return `${kn.length === 1 ? "Knock" : kn.length + " knocks"} ${gTime(kn[0].game_s)}`;
+      const d = evs.find(e => e.kind === "death" || e.kind === "knocked"); if (d) return `${d.kind === "death" ? "Death" : "Knocked"} ${gTime(d.game_s)}`;
+      return `Clip ${gTime(gsOf(CL.a))}`;
+    }
+    const kills = evs.filter(e => e.kind === "kill");
+    // League's multikills: each kill within 10 s of the one before (a penta allows 30 s after the quadra)
+    let best = [], run = [];
+    kills.forEach(k => { const last = run[run.length - 1]; run = last && k.t - last.t <= (run.length === 4 ? 30 : 10) ? run.concat(k) : [k]; if (run.length > best.length) best = run; });
+    if (best.length >= 2) return `${MULTI[Math.min(5, best.length)]} ${gTime(best[0].game_s)}`;
+    if (kills.length >= 2) return `${kills.length} kills ${gTime(kills[0].game_s)}`;
+    if (kills.length === 1) { const v = evChamp(kills[0]); return `${v ? "Kill on " + v : "Kill"} ${gTime(kills[0].game_s)}`; }
+    const ob = evs.find(e => e.kind === "objective" && e.ours) || evs.find(e => e.kind === "objective");
+    if (ob) return `${ob.ours === false ? "Enemy " + ob.label.toLowerCase() : ob.label} ${gTime(ob.game_s)}`;
+    const as = evs.filter(e => e.kind === "assist"); if (as.length) return `${as.length === 1 ? "Assist" : as.length + " assists"} ${gTime(as[0].game_s)}`;
+    const d = evs.find(e => e.kind === "death"); if (d) return `${d.label} ${gTime(d.game_s)}`;
+    return `Clip ${gTime(gsOf(CL.a))}`;
+  }
+  // what the recorder will name the file (contract: "<YYYY-MM-DD HH-MM> <Champion|Fortnite> <name>.mp4", Windows-invalid
+  // characters dropped, max 80, empty = "clip m-ss")
+  const fileSafe = t => String(t || "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "").trim().slice(0, 80).trim();
+  function clipFileName() {
+    const row = openRow(), rec = row && row.sidecar && row.sidecar.recorded ? row.sidecar.recorded : String(G.date || "").replace(/ (\d\d):(\d\d)$/, " $1-$2");
+    const g = Math.max(0, Math.floor(gsOf(CL.a)));
+    return [rec, G.fortnite ? "Fortnite" : G.champion, fileSafe(CL.title) || `clip ${Math.floor(g / 60)}-${String(g % 60).padStart(2, "0")}`];
+  }
+
+  // ---- the audio choice: Mix, one track, or all (non-silent) tracks; starts as what he is listening to now
+  function clipAudioOpts() {
+    const tr = (G.audioTracks || [{ id: 1, name: "Mix" }]);
+    const o = [{ v: "mix", label: "Mix", why: "Everything as you heard it, on one track: plays the same in Discord and everywhere." }];
+    tr.filter(t => t.id !== 1 && t.name !== "Mix").forEach(t => o.push({ v: t.id, label: t.name + " only",
+      why: t.name === "Game" ? "Only the game's sound: no voice chat, no music." : `Only the ${t.name} track.` }));
+    if (tr.length > 1) o.push({ v: "all", label: "All tracks", why: "Every track kept separately, Mix first, for editing later. Discord and most players only play the first (Mix)." });
+    return o;
+  }
+  function clipDefaultAudio() {
+    const picked = (G.audioTracks || []).filter(t => t.name !== "Mix" && S.audio.has(t.name));
+    return !S.audio.has("Mix") && picked.length === 1 ? picked[0].id : "mix";
+  }
+
+  // ---- open / close
+  // C (or the scissors) at the playhead: 20 s before to 10 s after (contract). Right after a jump to an event (a click on a
+  // kill plays its lead-in), C clips that event instead: 15 s before to 5 s after, like "Clip this".
+  function clipFromKey() {
+    if (S.jumpT != null && S.jumpLead != null && S.t >= S.jumpT - S.jumpLead - 1 && S.t <= S.jumpT + 6) {
+      const e = (G.events || []).reduce((best, x) => Math.abs(x.t - S.jumpT) < 3.5 && (!best || Math.abs(x.t - S.jumpT) < Math.abs(best.t - S.jumpT)) ? x : best, null);
+      if (e) return clipEvent(e);
+    }
+    clipOpen(S.t - 20, S.t + 10, false);
+  }
+  function clipEvent(e) { evPopHide(true); clipOpen(e.t - 15, e.t + 5, true); }
+  function clipOpen(a, b, preview) {
+    if (!G || S.view !== "review") return;
+    if (draftOpen()) return;
+    if (S.editing) endNote(false);
+    const [lo, hi] = span(), want = b - a;
+    if (a < lo) { b = Math.min(hi, b + (lo - a)); a = lo; }
+    if (b > hi) { a = Math.max(lo, a - (b - hi)); b = hi; }
+    if (b - a < CLIP_MIN) { toast("This recording is too short to clip.", true); return; }
+    Object.assign(CL, { on: true, a, b, audio: clipDefaultAudio(), auto: true, est: null, estKey: "", estErr: "", saving: false, err: "", w0: 0, w1: 0, built: false, prevT: null });
+    CL.title = clipAutoTitle();
+    if (want > b - a + 0.5) { /* clamped at the start or end of the recording: nothing to say, the handles show it */ }
+    clipWindow(true);
+    PL().classList.add("clipping"); $("#app").classList.add("clipping");
+    transport(); clipPanel(); clipForm(); seekClipPaint();
+    if (preview || S.t < a - 0.05 || S.t > b) { S.backT = S.t; seek(a); if (preview && REAL && !S.playing) togglePlay(); }
+    clipEstimate(0);
+    requestAnimationFrame(() => { const t = $("#cfTitle"); if (t && !viaKey) t.blur(); });
+  }
+  function clipClose() {
+    if (!CL.on) return;
+    CL.on = false; CL.drag = null; clearTimeout(CL.estT); CL.estSeq++; CL.gen = (CL.gen || 0) + 1;
+    PL().classList.remove("clipping"); $("#app").classList.remove("clipping");
+    fsStop();
+    const p = $("#clipPanel"); if (p) p.innerHTML = ""; const f = $("#clipForm"); if (f) f.innerHTML = "";
+    seekClipPaint();
+    if (S.view === "review" && G) { transport(); afterLayout(); }
+  }
+
+  // ---- the trim strip's window: the clip with room either side (at least 15 s, or 3/4 of its length), kept until the
+  // clip nears an edge or gets lost in it; the wheel zooms around the pointer
+  function clipWindow(force) {
+    const [lo, hi] = span(), len = clipLen(), pad = Math.max(15, len * 0.75);
+    if (!force && CL.w1 > CL.w0) {
+      const W = CL.w1 - CL.w0, m = W * 0.05;
+      if (CL.a >= CL.w0 + m && CL.b <= CL.w1 - m && len >= W * 0.1) return false;
+    }
+    let w0 = CL.a - pad, w1 = CL.b + pad;
+    if (w0 < lo) { w1 = Math.min(hi, w1 + (lo - w0)); w0 = lo; }
+    if (w1 > hi) { w0 = Math.max(lo, w0 - (w1 - hi)); w1 = hi; }
+    CL.w0 = w0; CL.w1 = Math.max(w0 + 2, w1);
+    return true;
+  }
+  function clipZoom(f, atT) {
+    const [lo, hi] = span(), W = CL.w1 - CL.w0, nw = Math.max(Math.max(6, clipLen() * 1.08), Math.min(hi - lo, W * f));
+    if (Math.abs(nw - W) < 0.01) return;
+    const c = atT != null ? atT : (CL.a + CL.b) / 2, k = (c - CL.w0) / W;
+    let w0 = c - k * nw, w1 = w0 + nw;
+    if (w0 < lo) { w1 += lo - w0; w0 = lo; } if (w1 > hi) { w0 -= w1 - hi; w1 = hi; }
+    // the clip stays in view: zooming in never pushes a handle out of the strip
+    if (CL.a < w0) { w1 -= w0 - CL.a; w0 = CL.a; } if (CL.b > w1) { w0 += CL.b - w1; w1 = CL.b; }
+    CL.w0 = Math.max(lo, w0); CL.w1 = Math.min(hi, w1);
+    clipStrip();
+  }
+
+  // ---- changing the range: a = in, b = out. Dragging one handle never moves the other: it stops 1 s from it, or where
+  // the clip would pass 10 minutes.
+  function clipSetEdge(which, t) {
+    const [lo, hi] = span();
+    if (which === "a") CL.a = Math.max(lo, Math.max(CL.b - CLIP_MAX, Math.min(CL.b - CLIP_MIN, t)));
+    else CL.b = Math.min(hi, Math.min(CL.a + CLIP_MAX, Math.max(CL.a + CLIP_MIN, t)));
+  }
+  // I / O at the playhead: the other end gives way when needed (an in after the out keeps the clip's length)
+  function clipKeySet(which) {
+    const [lo, hi] = span(), t = S.t, len = clipLen();
+    if (which === "a") { CL.a = Math.max(lo, Math.min(t, hi - CLIP_MIN)); if (CL.b - CL.a < CLIP_MIN) CL.b = Math.min(hi, CL.a + len); if (CL.b - CL.a > CLIP_MAX) CL.b = CL.a + CLIP_MAX; if (CL.b - CL.a < CLIP_MIN) CL.b = CL.a + CLIP_MIN; }
+    else { CL.b = Math.min(hi, Math.max(t, lo + CLIP_MIN)); if (CL.b - CL.a < CLIP_MIN) CL.a = Math.max(lo, CL.b - len); if (CL.b - CL.a > CLIP_MAX) CL.a = CL.b - CLIP_MAX; if (CL.b - CL.a < CLIP_MIN) CL.a = CL.b - CLIP_MIN; }
+    clipChanged(true);
+    const el = $(which === "a" ? "#cpIn" : "#cpOut"); if (el) { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); }
+  }
+  // after any change: positions now; the window, the size and the title once the hand is off the mouse
+  function clipChanged(settled) {
+    seekClipPaint(); clipPaintRange(); clipReadouts();
+    if (!settled) return;
+    if (CL.auto) { CL.title = clipAutoTitle(); const t = $("#cfTitle"); if (t && t.value !== CL.title) t.value = CL.title; clipFileLine(); }
+    clipInList();
+    if (clipWindow(false)) clipStrip();
+    clipEstimate();
+  }
+
+  // ---- size: GET /estimate, debounced; the old number stays (dimmed) while a new one is on its way, so nothing jumps
+  function clipEstimate(ms) {
+    clearTimeout(CL.estT);
+    const key = `${media(CL.a)}|${media(CL.b)}|${CL.audio}`;
+    if (key === CL.estKey && CL.est != null) return;
+    const box = $("#cfSize"); if (box) box.classList.add("pending");
+    CL.estT = setTimeout(async () => {
+      const seq = ++CL.estSeq;
+      try {
+        const r = await clipApi.estimate(G.id, media(CL.a), media(CL.b), String(CL.audio));
+        if (seq !== CL.estSeq || !CL.on) return;
+        CL.est = r && isFinite(r.bytes) ? +r.bytes : null; CL.estKey = key; CL.estErr = "";
+      } catch (e) {
+        if (seq !== CL.estSeq || !CL.on) return;
+        CL.est = null; CL.estKey = ""; CL.estErr = e.status === 404 ? "this rift-review can't estimate yet" : e.status === 400 ? (e.message || "bad range") : "size unknown";
+      }
+      clipSizePaint();
+    }, ms == null ? 280 : ms);
+  }
+
+  // ---- save
+  async function clipSave() {
+    if (!CL.on || CL.saving) return;
+    const t = $("#cfTitle"); if (t) CL.title = t.value;
+    CL.saving = true; CL.err = ""; clipFormState();
+    const body = { start: media(CL.a), end: media(CL.b), audio: CL.audio, title: CL.title.trim() };
+    let r; const gen = CL.gen;
+    try { r = await clipApi.save(G.id, body); }
+    catch (e) {
+      CL.saving = false;
+      CL.err = e.status === 409 ? "Another clip is still being saved. Wait a moment, then press Save again."
+        : e.status === 400 ? "Can't save this clip: " + (e.message || "the range isn't valid") + "."
+        : e.status === 404 ? "This rift-review can't save clips yet (it needs the update with clips)."
+        : /failed to fetch|networkerror|load failed/i.test(String(e.message)) ? "Couldn't save the clip: rift-review isn't answering (close and reopen it)."
+        : "Couldn't save the clip: " + (e.message || "unknown error") + ".";
+      if (CL.on && CL.gen === gen) clipFormState();
+      return;
+    }
+    const c = (r && r.clip) || null;
+    if (c) { CL.list = [c].concat((CL.list || []).filter(x => x.name !== c.name)); CL.sel = c.name; }
+    if (CL.gen === gen) clipClose(); else CL.saving = false; // a new clip was started meanwhile: leave it open
+    clipSavedToast(c);
+  }
+  function clipSavedToast(c) {
+    if (!c) { toast("Clip saved."); return; }
+    toast(`Clip saved: ${c.title || c.name}`, false, [
+      { label: "Copy for Discord", icon: UIC.copy, pri: true, fn: () => clipCopy(c) },
+      { label: "Show in folder", icon: UIC.folder, fn: () => clipReveal(c) },
+    ], 12000, `${m_ss(c.seconds || 0)} · ${fmtBytes(c.bytes)}`);
+  }
+  async function clipCopy(c) {
+    try { const r = await clipApi.act(c.name, "copy"); if (r && r.ok === false) throw new Error(r.error || "not copied"); toast("Copied: paste it in Discord", false, null, 4000, "Ctrl+V in a Discord message attaches the file"); }
+    catch (e) { toast(e.status === 404 ? "That clip isn't in the Clips folder any more." : "Couldn't copy the clip: " + netMsg(e), true); if (e.status === 404) clipsRefresh(); }
+  }
+  async function clipReveal(c) {
+    try { await clipApi.act(c.name, "reveal"); }
+    catch (e) { toast(e.status === 404 ? "That clip isn't in the Clips folder any more." : "Couldn't open the folder: " + netMsg(e), true); if (e.status === 404) clipsRefresh(); }
+  }
+
+  // ---- loop: crossing the out point while playing goes back to the in point; play at (or just past) the out point starts
+  // the clip again. Seeking away by hand is never pulled back.
+  function clipLoopStep() {
+    if (!CL.on || CL.drag) { CL.prevT = S.t; return; }
+    const p = CL.prevT; CL.prevT = S.t;
+    if (p != null && p < CL.b - 0.01 && S.t >= CL.b - 0.01 && S.t - p < 1.5) { seek(CL.a); CL.prevT = CL.a; }
+  }
+
+  /* ---- the seek bar: a gold band with a handle at each end (contract: "two handles on the seek bar") ---- */
+  function seekClipPaint() {
+    const o = $("#seek .sk-clip"); if (!o) return;
+    o.hidden = !CL.on; if (!CL.on) return;
+    const pa = spanPct(CL.a), pb = spanPct(CL.b);
+    o.querySelector(".skc-dim.l").style.width = pa;
+    o.querySelector(".skc-dim.r").style.left = pb;
+    const band = o.querySelector(".skc-band"); band.style.left = pa; band.style.width = `calc(${pb} - ${pa})`;
+    o.querySelector(".skh.in").style.left = pa; o.querySelector(".skh.out").style.left = pb;
+  }
+
+  // handle drags (seek bar and trim strip): the video follows the handle frame by frame, so he sees exactly where it cuts;
+  // paused it stays on that frame; if it was playing it plays on from the in point (or 3 s before the out point)
+  function startHandleDrag(ev, which, el, tOf) {
+    ev.preventDefault(); ev.stopPropagation(); evPopHide(true);
+    try { el.setPointerCapture(ev.pointerId); } catch (e) { /* synthetic */ }
+    const was = S.playing; if (was) togglePlay();
+    const x0 = ev.clientX, a0 = CL.a, b0 = CL.b, t0 = tOf(ev.clientX);
+    CL.drag = { which, was }; document.body.classList.add("cdrag"); PL().classList.add("cdragging");
+    const hd = el.closest(".cp-strip, #seek"); if (hd) hd.classList.add("dragging-" + which);
+    const move = e => {
+      if (which === "ab") {                           // the band: both ends move together
+        const [lo, hi] = span(), d = Math.max(lo - a0, Math.min(hi - b0, tOf(e.clientX) - t0));
+        CL.a = a0 + d; CL.b = b0 + d; scrubTo(CL.a);
+      } else { clipSetEdge(which, tOf(e.clientX)); scrubTo(CL[which]); }
+      clipChanged(false); clipHeadPaint(true);
+    };
+    const end = () => {
+      el.removeEventListener("pointermove", move); el.removeEventListener("pointerup", end); el.removeEventListener("pointercancel", end);
+      document.body.classList.remove("cdrag"); PL().classList.remove("cdragging"); if (hd) hd.classList.remove("dragging-" + which);
+      CL.drag = null; vsPend = null;
+      if (Math.abs(ev.clientX - x0) < 1 && which === "ab") { seek(t0); } // a click on the band's grip = seek there
+      else if (was) { seek(which === "b" ? Math.max(CL.a, CL.b - 3) : CL.a); togglePlay(); }
+      else seek(which === "ab" ? CL.a : CL[which]);
+      CL.prevT = S.t; clipChanged(true); savePos();
+    };
+    el.addEventListener("pointermove", move); el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
+    move(ev);
+  }
+
+  /* ---- the trim strip (in the analysis timeline's place) ---- */
+  function clipPanel() {
+    const P = $("#clipPanel"); if (!P) return;
+    P.innerHTML = `
+      <div class="cp-lab"><span class="cp-cap">${UIC.scissors(13)}Clip</span><span class="cp-len mono" id="cpLen"></span><span class="cp-range mono" id="cpRange"></span></div>
+      <div class="cp-ruler" id="cpRuler"></div>
+      <div class="cp-strip" id="cpStrip">
+        <div class="cp-film" id="cpFilm"></div>
+        <i class="cp-dim l" id="cpDimL"></i><i class="cp-dim r" id="cpDimR"></i>
+        <div class="cp-box" id="cpBox"><i class="cp-grip" title="Drag to move the whole clip"></i></div>
+        <b class="cp-h in" data-h="a" title="In: drag to trim the start (I sets it at the playhead)"><span class="cp-ht" id="cpHtA"></span></b>
+        <b class="cp-h out" data-h="b" title="Out: drag to trim the end (O sets it at the playhead)"><span class="cp-ht" id="cpHtB"></span></b>
+        <i class="cp-head" id="cpHead"></i>
+      </div>
+      <div class="cp-evlab">Events</div>
+      <div class="cp-ev" id="cpEv"></div>
+      <div class="cp-bar">
+        <button class="cpb" id="cpIn" type="button" title="Set the start at the playhead (I)"><kbd>I</kbd>In <b class="mono" id="cpInT"></b></button>
+        <button class="cpb" id="cpOut" type="button" title="Set the end at the playhead (O)"><kbd>O</kbd>Out <b class="mono" id="cpOutT"></b></button>
+        <button class="cpb play" id="cpPlay" type="button" title="Play the clip from its start; it loops until you save or cancel">${UIC.play}Play clip</button>
+        <span class="cp-hint">Drag the gold handles. <kbd>,</kbd> <kbd>.</kbd> step one frame, the wheel zooms.</span>
+        <span class="cp-zoom"><button class="cpb sq" id="cpZo" type="button" title="Zoom out (wheel down)">−</button><button class="cpb sq" id="cpZi" type="button" title="Zoom in (wheel up)">+</button></span>
+      </div>`;
+    const strip = $("#cpStrip"), tOf = x => { const r = strip.getBoundingClientRect(); return CL.w0 + Math.max(0, Math.min(1, (x - r.left) / r.width)) * (CL.w1 - CL.w0); };
+    strip.addEventListener("pointerdown", ev => {
+      if (ev.button !== 0) return;
+      const hnd = ev.target.closest(".cp-h"); if (hnd) return startHandleDrag(ev, hnd.dataset.h, strip, tOf);
+      if (ev.target.closest(".cp-grip")) return startHandleDrag(ev, "ab", strip, tOf);
+      S.hoverGs = null; startScrub(ev, strip, tOf);
+    });
+    strip.addEventListener("wheel", ev => { ev.preventDefault(); clipZoom(ev.deltaY > 0 ? 1.25 : 0.8, tOf(ev.clientX)); }, { passive: false });
+    $("#cpEv").addEventListener("click", ev => { const m = ev.target.closest("[data-t]"); if (m) { seek(+m.dataset.t - 2); if (!S.playing) togglePlay(); } });
+    $("#cpIn").onclick = () => clipKeySet("a"); $("#cpOut").onclick = () => clipKeySet("b");
+    $("#cpPlay").onclick = () => { seek(CL.a); if (!S.playing) togglePlay(); };
+    $("#cpZo").onclick = () => clipZoom(1.5); $("#cpZi").onclick = () => clipZoom(1 / 1.5);
+    CL.built = true;
+    requestAnimationFrame(() => clipStrip());
+  }
+  // everything that depends on the window: ticks, events, the filmstrip, then the range and the playhead
+  function clipStrip() {
+    const strip = $("#cpStrip"); if (!CL.on || !strip) return;
+    const W = strip.clientWidth, H = strip.clientHeight; if (!W) return;
+    CL.W = W;
+    const w0 = CL.w0, w1 = CL.w1, span_ = w1 - w0, px = t => (t - w0) / span_ * W;
+    // ruler: a step that leaves >= 70 px between labels
+    const step = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find(s => s / span_ * W >= 70) || 900;
+    let rh = "";
+    for (let t = Math.ceil(gsOf(w0) / step) * step; t <= gsOf(w1); t += step) {
+      const x = px(t + OFF); rh += `<i class="cp-tick" style="left:${x.toFixed(1)}px"></i>${x > 18 && x < W - 18 ? `<span class="cp-tl" style="left:${x.toFixed(1)}px">${mmss(t)}</span>` : ""}`;
+    }
+    for (let t = Math.ceil(gsOf(w0) / (step / 5)) * (step / 5); t <= gsOf(w1); t += step / 5) if (Math.round(t / step * 1000) % 1000) rh += `<i class="cp-tick s" style="left:${px(t + OFF).toFixed(1)}px"></i>`;
+    $("#cpRuler").innerHTML = rh;
+    // events in the window (his kills, deaths, assists, knocks; objectives smaller), clickable
+    const inW = e => e.t >= w0 && e.t <= w1;
+    $("#cpEv").innerHTML = (G.events || []).filter(e => inW(e) && (["kill", "death", "assist", "knock", "knocked"].includes(e.kind) || e.kind === "objective")).map(e =>
+      `<button class="cp-e ${e.kind}" data-t="${e.t}" style="left:${px(e.t).toFixed(1)}px" title="${esc(m_ss(e.game_s) + "  " + e.label)}">${ic(evKind(e), evColor(e), e.kind === "objective" || /knock|assist/.test(e.kind) ? 11 : 13)}</button>`).join("")
+      + S.notes.filter(inW).map(n => `<button class="cp-e note" data-t="${n.t}" style="left:${px(n.t).toFixed(1)}px" title="${esc(m_ss(gsOf(n.t)) + "  " + n.text)}">${ic("note", COL.note, 10)}</button>`).join("");
+    // filmstrip tiles
+    const tw = Math.max(40, Math.round(H * 16 / 9)), n = Math.ceil(W / tw), film = $("#cpFilm"), dpr = Math.min(2, devicePixelRatio || 1);
+    film.innerHTML = "";
+    const jobs = [];
+    for (let i = 0; i < n; i++) {
+      const x = i * tw, t = w0 + Math.min(W, x + tw / 2) / W * span_, key = Math.round(t * 2) / 2;
+      const c = h("canvas", "cp-tile"); c.width = Math.round(tw * dpr); c.height = Math.round(H * dpr); c.style.left = x + "px"; c.style.width = tw + "px"; c.dataset.k = key;
+      film.appendChild(c);
+      if (!fsDraw(c, key)) jobs.push({ key, t: key });
+    }
+    const mid = (CL.a + CL.b) / 2; jobs.sort((p, q) => Math.abs(p.t - mid) - Math.abs(q.t - mid));
+    fsQueue(jobs);
+    clipPaintRange(); clipReadouts(); clipHeadPaint(true);
+  }
+  function clipPaintRange() {
+    if (!CL.on || !CL.W) return;
+    const W = CL.W, px = t => (t - CL.w0) / (CL.w1 - CL.w0) * W, xa = Math.max(-2, Math.min(W + 2, px(CL.a))), xb = Math.max(-2, Math.min(W + 2, px(CL.b)));
+    const box = $("#cpBox"); if (!box) return;
+    box.style.transform = `translateX(${xa.toFixed(1)}px)`; box.style.width = Math.max(0, xb - xa).toFixed(1) + "px";
+    $("#cpDimL").style.width = Math.max(0, xa).toFixed(1) + "px"; $("#cpDimR").style.left = xb.toFixed(1) + "px";
+    $("#cpStrip .cp-h.in").style.transform = `translateX(${xa.toFixed(1)}px)`; $("#cpStrip .cp-h.out").style.transform = `translateX(${xb.toFixed(1)}px)`;
+  }
+  function clipHeadPaint(force) {
+    const hd = $("#cpHead"); if (!hd || !CL.W) return;
+    const x = Math.round((S.t - CL.w0) / (CL.w1 - CL.w0) * CL.W), out = x < -1 || x > CL.W + 1;
+    if (x === CL.headPx && !force) return; CL.headPx = x;
+    hd.style.transform = `translateX(${x}px)`; hd.style.visibility = out ? "hidden" : "";
+  }
+  // the numbers that follow the handles (both panels), written as text only
+  function clipReadouts() {
+    const set = (id, v) => { const e = document.getElementById(id); if (e && e.textContent !== v) e.textContent = v; };
+    const len = clipLen(), lenTxt = len < 60 ? len.toFixed(1).replace(/\.0$/, "") + " s" : m_ss(len) + (len % 1 >= 0.05 ? "." + Math.floor((len % 1) * 10) : "");
+    set("cpLen", lenTxt); set("cfLen", lenTxt);
+    set("cpRange", `${tenths(gsOf(CL.a))} – ${tenths(gsOf(CL.b))}`);
+    set("cpInT", tenths(gsOf(CL.a))); set("cpOutT", tenths(gsOf(CL.b)));
+    set("cfRange", `${tenths(gsOf(CL.a))} – ${tenths(gsOf(CL.b))}`);
+    set("cpHtA", tenths(gsOf(CL.a))); set("cpHtB", tenths(gsOf(CL.b)));
+    const cap = $("#cfLenCap"); if (cap) cap.classList.toggle("max", len >= CLIP_MAX - 0.05);
+  }
+
+  /* ---- filmstrip: one hidden muted <video> on the same file seeks to each tile's time and draws it into a small canvas.
+     Tiles are cached by half-second, nearest the clip first, one seek at a time; the strip works without them. ---- */
+  const FS = { v: null, src: "", q: [], busy: false, cache: new Map(), gen: 0 };
+  function fsVideo() {
+    const src = asset(G.video && G.video.src);
+    if (!src) return null;
+    if (!FS.v) { FS.v = document.createElement("video"); FS.v.muted = true; FS.v.preload = "auto"; FS.v.playsInline = true; FS.v.crossOrigin = null; }
+    if (FS.src !== src) { FS.src = src; FS.cache.clear(); FS.v.src = src; }
+    return FS.v;
+  }
+  function fsDraw(c, key) {
+    const img = FS.cache.get(FS.src + "|" + key); if (!img) return false;
+    const x = c.getContext("2d"); x.drawImage(img, 0, 0, c.width, c.height); c.classList.add("ok"); return true;
+  }
+  function fsQueue(jobs) { FS.gen++; FS.q = jobs.map(j => ({ ...j, gen: FS.gen })); fsPump(); }
+  function fsStop() { FS.q = []; FS.gen++; if (FS.v) { FS.v.removeAttribute("src"); try { FS.v.load(); } catch (e) { /* */ } FS.src = ""; } }
+  const once = (el, name, ms) => new Promise(res => { let t = 0; const f = () => { clearTimeout(t); el.removeEventListener(name, f); res(true); }; el.addEventListener(name, f); t = setTimeout(() => { el.removeEventListener(name, f); res(false); }, ms); });
+  async function fsPump() {
+    if (FS.busy || !CL.on) return;
+    const job = FS.q.shift(); if (!job) return;
+    const v = fsVideo(); if (!v) return;
+    FS.busy = true;
+    try {
+      if (v.readyState < 1 && !(await once(v, "loadedmetadata", 5000))) { FS.q = []; return; }
+      const mt = job.t - clipStart();
+      if (mt < 0 || mt > v.duration + 0.1) return;            // outside this file (demo clip): the tile stays empty
+      v.currentTime = Math.min(Math.max(0, v.duration - 0.05), mt);
+      if (!(await once(v, "seeked", 2500))) return;
+      if (job.gen !== FS.gen && !document.querySelector(`#cpFilm canvas[data-k="${job.key}"]`)) return;
+      const k = FS.src + "|" + job.key, H = 90, W = 160, c = document.createElement("canvas"); c.width = W; c.height = H;
+      c.getContext("2d").drawImage(v, 0, 0, W, H);
+      FS.cache.set(k, c); if (FS.cache.size > 240) FS.cache.delete(FS.cache.keys().next().value);
+      document.querySelectorAll(`#cpFilm canvas[data-k="${job.key}"]`).forEach(t => fsDraw(t, job.key));
+    } catch (e) { /* a frame that can't be drawn just stays empty */ }
+    finally { FS.busy = false; if (CL.on && FS.q.length) setTimeout(fsPump, 0); }
+  }
+
+  /* ---- the right column: the clip's form (the tabs and notes step aside while clipping) ---- */
+  function clipForm() {
+    const F = $("#clipForm"); if (!F) return;
+    const row = openRow(), from = G.fortnite ? "Fortnite" : G.statless ? esc(G.champion) : `${esc(G.champion)} vs ${esc(G.opponent)}`;
+    F.innerHTML = `
+      <div class="cf-head"><span class="cf-cap">${UIC.scissors(14)}New clip</span><span class="cf-from">from ${from}${row ? " · " + dayKey(row.date) : ""}</span>
+        <button class="cf-x" type="button" title="Cancel (Esc)" aria-label="Cancel the clip">${ic("del", "currentColor", 12)}</button></div>
+      <div class="cf-len"><span class="v mono" id="cfLen"></span><span class="r"><span class="mono" id="cfRange"></span><small id="cfLenCap">game time · up to 10 minutes</small></span></div>
+      <label class="cf-lbl" for="cfTitle">Title</label>
+      <input class="inp cf-title" id="cfTitle" maxlength="80" spellcheck="false" autocomplete="off" placeholder="What happened?">
+      <div class="cf-file" id="cfFile" title="The file name your friends see in Discord"></div>
+      <div class="cf-lbl">Sound</div>
+      <div class="seg cf-audio" id="cfAudio" role="radiogroup" aria-label="Sound"></div>
+      <div class="cf-why" id="cfAudioWhy"></div>
+      <div class="cf-lbl">Size</div>
+      <div class="cf-size" id="cfSize"><span class="v mono" id="cfSizeV">…</span><span class="cf-szw" id="cfSzW"></span></div>
+      <div class="cf-in" id="cfIn"></div>
+      <div class="cf-err" id="cfErr" role="alert" hidden></div>
+      <div class="cf-foot">
+        <button class="btn pri cf-save" id="cfSave" type="button"><span class="cf-st">Save clip</span><kbd>Enter</kbd><i class="cf-prog"></i></button>
+        <button class="btn ghost" id="cfCancel" type="button">Cancel<kbd>Esc</kbd></button>
+      </div>
+      <div class="cf-keys"><kbd>C</kbd> clip mode <kbd>I</kbd> <kbd>O</kbd> in / out at the playhead <kbd>Space</kbd> plays the clip on a loop</div>`;
+    const t = $("#cfTitle"); t.value = CL.title;
+    t.oninput = () => { CL.title = t.value; CL.auto = !t.value.trim() ? true : false; clipFileLine(); };
+    t.onkeydown = ev => {
+      ev.stopPropagation();
+      if (ev.key === "Enter") { ev.preventDefault(); clipSave(); }
+      else if (ev.key === "Escape") { ev.preventDefault(); t.blur(); }
+    };
+    t.onblur = () => { if (!t.value.trim()) { CL.auto = true; CL.title = clipAutoTitle(); t.value = CL.title; clipFileLine(); } };
+    const seg = $("#cfAudio");
+    clipAudioOpts().forEach(o => {
+      const b = h("button", "segb" + (String(o.v) === String(CL.audio) ? " on" : ""), esc(o.label)); b.type = "button"; b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(o.v) === String(CL.audio)); b.dataset.v = o.v;
+      b.onclick = () => { CL.audio = o.v; seg.querySelectorAll(".segb").forEach(x => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-checked", on); }); $("#cfAudioWhy").textContent = o.why; clipEstimate(120); };
+      seg.appendChild(b);
+    });
+    $("#cfAudioWhy").textContent = (clipAudioOpts().find(o => String(o.v) === String(CL.audio)) || {}).why || "";
+    $("#cfSave").onclick = clipSave; $("#cfCancel").onclick = () => clipClose(); $(".cf-x", F).onclick = () => clipClose();
+    clipReadouts(); clipFileLine(); clipSizePaint(); clipFormState(); clipInList();
+    F.classList.remove("enter"); void F.offsetWidth; F.classList.add("enter");
+  }
+  // what the clip holds: his kills, deaths, assists, knocks and the objectives inside the range (click = see it)
+  function clipInList() {
+    const el = $("#cfIn"); if (!el) return;
+    const evs = (G.events || []).filter(e => e.t >= CL.a && e.t <= CL.b && e.kind !== "building");
+    const html = !evs.length ? "" : `<div class="cf-lbl">In this clip</div>` + evs.slice(0, 6).map(e =>
+      `<button class="cf-ev" type="button" data-t="${e.t}"><span class="mono">${m_ss(e.game_s)}</span>${ic(evKind(e), evColor(e), 13)}<span class="tx">${evText(e)}</span></button>`).join("")
+      + (evs.length > 6 ? `<div class="cf-more">and ${evs.length - 6} more</div>` : "");
+    if (el._h === html) return; el._h = html; el.innerHTML = html;
+    el.querySelectorAll("[data-t]").forEach(b => b.onclick = () => { seek(Math.max(CL.a, +b.dataset.t - 2)); if (!S.playing) togglePlay(); });
+  }
+  function clipFileLine() {
+    const el = $("#cfFile"); if (!el) return;
+    const [d, who, name] = clipFileName();
+    el.innerHTML = `<span class="d">${esc(d ? d + " " + who : who)} </span><b>${esc(name)}</b><span class="d">.mp4</span>`;
+  }
+  function clipSizePaint() {
+    const box = $("#cfSize"); if (!box) return;
+    box.classList.remove("pending");
+    const v = $("#cfSizeV"), w = $("#cfSzW");
+    if (CL.est == null) { v.textContent = CL.estErr ? "–" : "…"; w.textContent = CL.estErr ? CL.estErr : ""; return; }
+    v.textContent = "≈ " + fmtBytes(CL.est); w.textContent = CL.audio === "all" ? "all tracks" : "";
+  }
+  function clipFormState() {
+    const F = $("#clipForm"); if (!F) return;
+    F.classList.toggle("saving", CL.saving);
+    const s = $("#cfSave"); if (s) { s.disabled = CL.saving; $(".cf-st", s).textContent = CL.saving ? "Saving…" : "Save clip"; }
+    F.querySelectorAll("#cfTitle, #cfAudio .segb, #cfCancel").forEach(x => { x.disabled = CL.saving; });
+    const e = $("#cfErr"); if (e) { e.hidden = !CL.err; e.textContent = CL.err; }
+  }
+
+  /* ---- "Clip this" on the timeline's events: a small card over the marker on hover or focus (right-click clips at once) ---- */
+  const EP = { el: null, show: 0, hide: 0, mk: null };
+  function evPop(mk, e) {
+    clearTimeout(EP.hide); clearTimeout(EP.show);
+    EP.show = setTimeout(() => {
+      if (SCR || CL.on || !mk.isConnected) return;
+      let el = EP.el; if (!el) { el = EP.el = h("div", "evpop"); el.setAttribute("role", "tooltip"); document.body.appendChild(el);
+        el.addEventListener("pointerenter", () => clearTimeout(EP.hide)); el.addEventListener("pointerleave", () => evPopHide()); }
+      EP.mk = mk;
+      el.innerHTML = `<div class="ep-t"><span class="mono">${m_ss(e.game_s)}</span>${evText(e)}</div><button class="ep-clip" type="button">${UIC.scissors(13)}Clip this<span>15 s before · 5 s after</span></button>`;
+      $(".ep-clip", el).onclick = () => clipEvent(e);
+      const r = mk.getBoundingClientRect(); el.classList.add("on");
+      const w = el.offsetWidth, x = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2));
+      const above = r.top - el.offsetHeight - 6 > 40;
+      el.style.left = x + "px"; el.style.top = (above ? r.top - el.offsetHeight - 6 : r.bottom + 6) + "px"; el.classList.toggle("below", !above);
+    }, 160);
+  }
+  function evPopHide(now) {
+    clearTimeout(EP.show); clearTimeout(EP.hide);
+    const go = () => { if (EP.el) EP.el.classList.remove("on"); EP.mk = null; };
+    if (now) go(); else EP.hide = setTimeout(go, 220);
+  }
+  function evHook(m, e) {
+    m.removeAttribute("title"); m.setAttribute("aria-label", `${m_ss(e.game_s)} ${e.label}`); m._ev = e;
+    m.addEventListener("pointerenter", () => evPop(m, e)); m.addEventListener("pointerleave", () => evPopHide());
+    m.addEventListener("focus", () => { if (viaKey) evPop(m, e); }); m.addEventListener("blur", () => evPopHide());
+    m.addEventListener("pointerdown", () => evPopHide(true));
+    m.addEventListener("contextmenu", ev => { ev.preventDefault(); ev.stopPropagation(); clipEvent(e); });
+    m.addEventListener("keydown", ev => { if ((ev.key === "c" || ev.key === "C") && !ev.ctrlKey && !ev.altKey && !ev.metaKey) { ev.preventDefault(); ev.stopPropagation(); clipEvent(e); } });
+    return m;
+  }
+
+  /* ================= CLIPS VIEW (from the library: Games | Clips) ================= */
+  const THUMB = new Map();                  // clip name -> data URL of its first frame (this session)
+  const TQ = { q: [], busy: 0 };
+  function viewTabs(cur) {
+    const n = CL.list ? CL.list.length : null;
+    const d = h("div", "lv-vt"); d.setAttribute("role", "tablist"); d.setAttribute("aria-label", "Library");
+    [["library", "Games", null], ["clips", "Clips", n]].forEach(([v, label, c]) => {
+      const b = h("button", "vt" + (v === cur ? " on" : ""), `${label}${c != null ? `<span class="n">${c}</span>` : ""}`);
+      b.type = "button"; b.setAttribute("role", "tab"); b.setAttribute("aria-selected", v === cur); b.onclick = () => { if (S.view !== v) setView(v); };
+      d.appendChild(b);
+    });
+    return d;
+  }
+  async function clipsRefresh() { await clipsLoad(); if (S.view === "clips") clipsView(); else if (S.view === "library" && !S.libLoading) { const vt = $("#libview .lv-vt"); if (vt) vt.replaceWith(viewTabs("library")); } }
+  const clipRowOf = c => lib.find(g => g.id === c.source) || null;
+  const clipDay = c => { const d = new Date((c.created || 0) * 1000); return isFinite(d) ? `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} ${MON[d.getMonth()]} ${d.getDate()}` : ""; };
+  const clipTimeOf = c => { const d = new Date((c.created || 0) * 1000); return isFinite(d) ? String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") : ""; };
+  const clipIcon = (c, size) => {
+    if (c.game === "fortnite") return fnIcon(size, "cc-gi");
+    const r = clipRowOf(c);
+    return r && r.championIcon ? IMG(r.championIcon, `class="cc-gi" width="${size}" height="${size}"`) : `<span class="cc-gi none" style="width:${size}px;height:${size}px">${gg("league", "#8C85A0", Math.round(size * .6))}</span>`;
+  };
+  function clipsView() {
+    const V = $("#clipview"); V.innerHTML = ""; calm(V);
+    $("#app").classList.remove("is-empty");
+    const head = h("div", "lv-head cv-head");
+    const left = h("div"); left.appendChild(viewTabs("clips"));
+    const list = CL.list || [], total = list.reduce((a, c) => a + (+c.bytes || 0), 0);
+    left.appendChild(h("div", "sub", CL.list == null ? (CL.listErr ? `Couldn't read the clips: ${esc(CL.listErr === "old" ? "this rift-review is older than clips" : CL.listErr)}` : "Loading your clips…")
+      : list.length ? `${plural(list.length, "clip")} · ${fmtBytes(total)} · newest first · in the Clips folder of your recordings` : "Clips you save from your games land here"));
+    head.appendChild(left);
+    V.appendChild(head);
+    if (CL.list == null) { clipsSide(); return; }
+    if (!list.length) { V.appendChild(clipsEmpty()); clipsSide(); return; }
+    if (!list.find(c => c.name === CL.sel)) CL.sel = list[0].name;
+    let day = null, grid = null;
+    list.forEach(c => {
+      const dk = clipDay(c);
+      if (dk !== day) { day = dk; V.appendChild(h("div", "lv-day", `<span>${esc(dk)}</span><span></span>`)); grid = h("div", "cv-grid"); V.appendChild(grid); }
+      const th = THUMB.get(c.name) || (!REAL && c._thumb ? asset(c._thumb) : "");
+      const card = h("div", "cc" + (c.name === CL.sel ? " sel" : "")); card.dataset.name = c.name;
+      card.innerHTML = `<div class="cc-th">${th ? `<img src="${esc(th)}" alt="" class="ld">` : c.game === "fortnite" ? `<span class="cc-ph">${gg("fortnite", "#3A3450", 40)}</span>` : `<span class="cc-ph">${UIC.scissors(30)}</span>`}
+          <span class="cc-play">${UIC.play}</span><span class="cc-len mono">${m_ss(c.seconds || 0)}</span></div>
+        <div class="cc-t" title="${esc(c.title || c.name)}">${esc(c.title || c.name.replace(/\.mp4$/i, ""))}</div>
+        <div class="cc-m">${clipIcon(c, 18)}<span class="w">${esc(c.game === "fortnite" ? "Fortnite" : c.champion || "League")}</span><span class="s">·</span><span>${clipTimeOf(c)}</span><span class="sz mono">${fmtBytes(c.bytes)}</span></div>`;
+      card.onclick = () => clipSelect(c.name, true);
+      kbRow(card, () => clipSelect(c.name, true));
+      grid.appendChild(card);
+      if (!th && REAL) thumbWant(c);
+    });
+    clipsSide();
+  }
+  function clipsEmpty() {
+    const e = h("div", "empty cv-empty");
+    const latest = lib.length ? lib[0] : null;
+    e.innerHTML = `<div class="empty-mark cv-mark">${UIC.scissors(40)}</div>
+      <h1>No clips yet</h1>
+      <p>Clip a moment from any game you recorded: a kill, a steal, a throw your friends need to see. It saves as a small video file you paste straight into Discord.</p>
+      <ol>
+        <li><b>1</b><span>Open a game and find the moment. Clicking a kill or death on the timeline jumps to it.</span></li>
+        <li><b>2</b><span>Press <kbd>C</kbd>, or right-click a kill and pick <i>Clip this</i>. Drag the gold handles to trim; <kbd>I</kbd> and <kbd>O</kbd> set them at the playhead.</span></li>
+        <li><b>3</b><span>Name it and <span class="kw">Save</span>. Then <span class="kw">Copy</span> it and press <kbd>Ctrl</kbd> <kbd>V</kbd> in Discord.</span></li>
+      </ol>
+      ${latest ? `<button class="btn pri" id="cvLatest" type="button">${UIC.game}Open your latest game</button><span class="cv-latest">${isFn(latest) ? "Fortnite" : esc(latest.champion)} · ${dateShort(latest.date)}</span>` : ""}`;
+    const b = $("#cvLatest", e); if (b) b.onclick = () => openGame(latest.id);
+    return e;
+  }
+  function clipsSide() {
+    const s = $("#clipside"); s.innerHTML = "";
+    const c = (CL.list || []).find(x => x.name === CL.sel);
+    if (!c) {
+      s.appendChild(h("section", "ls-sec cs-none", `<h4>Clips</h4><p class="na">${CL.list && CL.list.length === 0 ? "Your clips show up here: play them, copy them for Discord, or open their folder." : ""}</p>`));
+      return;
+    }
+    const row = clipRowOf(c);
+    const sec = h("section", "ls-sec cs-sel");
+    sec.innerHTML = `<h4>Selected clip <span>${esc(clipDay(c))} · ${clipTimeOf(c)}</span></h4>
+      <div class="cs-player">${REAL ? `<video id="csVideo" controls preload="metadata" playsinline controlslist="nodownload noplaybackrate noremoteplayback" disablepictureinpicture src="${esc(clipSrc(c))}"></video>`
+        : `<div class="cs-demo">${c._thumb ? `<img src="${esc(asset(c._thumb))}" alt="">` : ""}<span class="cc-play big">${UIC.play}</span></div>`}</div>
+      <div class="cs-title">${esc(c.title || c.name)}</div>
+      <div class="cs-meta">${clipIcon(c, 20)}<span>${esc(c.game === "fortnite" ? "Fortnite" : c.champion || "League")}</span><span class="s">·</span><span class="mono">${m_ss(c.seconds || 0)}</span><span class="s">·</span><span class="mono">${fmtBytes(c.bytes)}</span></div>
+      <div class="cs-btns">
+        <button class="btn pri" id="csCopy" type="button">${UIC.copy}Copy for Discord<kbd>Ctrl C</kbd></button>
+        <button class="btn ghost" id="csReveal" type="button">${UIC.folder}Show in folder</button>
+        <button class="btn ghost danger" id="csDel" type="button" title="Delete this clip (Del)">${UIC.trash}Delete</button>
+      </div>
+      <div class="cs-file mono" title="${esc(c.name)}">${esc(c.name)}</div>
+      ${row ? `<button class="lnk cs-src" id="csSrc" type="button">Open the game it's from: ${isFn(row) ? "Fortnite" : esc(row.champion)}${row.opponent && laneGame(row) ? " vs " + esc(row.opponent) : ""}, ${dateShort(row.date)}</button>` : ""}`;
+    s.appendChild(sec);
+    $("#csCopy").onclick = () => clipCopy(c); $("#csReveal").onclick = () => clipReveal(c); $("#csDel").onclick = () => clipDelete(c);
+    const src = $("#csSrc"); if (src) src.onclick = () => openGame(row.id);
+    const v = $("#csVideo"); if (v) { v.volume = S.vol; v.addEventListener("error", () => { if (S.view === "clips") toast("This clip can't be played (the file is missing or still being written).", true); }); }
+  }
+  function clipSelect(name, play) {
+    const same = CL.sel === name; CL.sel = name;
+    document.querySelectorAll("#clipview .cc").forEach(x => x.classList.toggle("sel", x.dataset.name === name));
+    if (!same) clipsSide();
+    const v = $("#csVideo"); if (v && play) { if (same && !v.paused) v.pause(); else v.play().catch(() => {}); }
+    const el = [...document.querySelectorAll("#clipview .cc")].find(x => x.dataset.name === name); if (el) { el.scrollIntoView({ block: "nearest" }); if (viaKey) el.focus({ preventScroll: true }); }
+  }
+  function clipDelete(c) {
+    const old = $(".gmodal"); if (old) old.remove();
+    const m = h("div", "gmodal", `<div class="gbox" role="alertdialog" aria-label="Delete this clip?"><h3>Delete this clip?</h3>
+      <p><b style="color:var(--tx)">${esc(c.title || c.name)}</b> · ${m_ss(c.seconds || 0)} · ${fmtBytes(c.bytes)}<br>The video file and its details are removed from the Clips folder. This can't be undone. The game it came from stays.</p>
+      <div class="gbtns"><button class="btn pri danger" type="button" id="cdYes">${UIC.trash}Delete clip</button><button class="btn ghost" type="button" id="cdNo">Cancel</button></div></div>`);
+    const close = () => { m.remove(); removeEventListener("keydown", esck, true); const d = $("#csDel"); if (d) d.focus({ preventScroll: true }); };
+    const esck = ev => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); close(); } };
+    addEventListener("keydown", esck, true);
+    m.addEventListener("pointerdown", ev => { if (ev.target === m) close(); });
+    document.body.appendChild(m);
+    $("#cdNo").onclick = close;
+    $("#cdYes").onclick = async () => {
+      $("#cdYes").disabled = true;
+      const pv = $("#csVideo"); if (pv) { pv.pause(); pv.removeAttribute("src"); pv.load(); } // let go of the file first (exFAT/FAT locks open files)
+      try { await clipApi.del(c.name); }
+      catch (e) { if (e.status !== 404) { close(); toast("Couldn't delete the clip: " + netMsg(e), true); return; } }
+      m.remove(); removeEventListener("keydown", esck, true);
+      const L = CL.list || [], i = L.findIndex(x => x.name === c.name);
+      CL.list = L.filter(x => x.name !== c.name); THUMB.delete(c.name);
+      CL.sel = CL.list.length ? CL.list[Math.min(i, CL.list.length - 1)].name : null;
+      clipsView(); toast("Clip deleted");
+      const nx = $("#clipview .cc.sel"); if (nx) nx.focus({ preventScroll: true });
+    };
+    $("#cdNo").focus();
+  }
+  // first frames for the grid: up to 2 hidden <video>s at a time (the side player keeps a connection free) (Chromium caps live media players), each drawn into a JPEG
+  // once and dropped
+  function thumbWant(c) { if (!TQ.q.some(x => x.name === c.name)) TQ.q.push(c); thumbPump(); }
+  function thumbPump() {
+    while (TQ.busy < 2 && TQ.q.length) thumbOne(TQ.q.shift());
+  }
+  async function thumbOne(c) {
+    TQ.busy++;
+    const v = document.createElement("video"); v.muted = true; v.preload = "metadata"; v.playsInline = true;
+    try {
+      v.src = clipSrc(c);
+      if (await once(v, "loadedmetadata", 6000)) {
+        v.currentTime = Math.min(0.05, (v.duration || 1) / 2);
+        if (await once(v, "seeked", 4000)) {
+          const cv = document.createElement("canvas"); cv.width = 384; cv.height = 216;
+          cv.getContext("2d").drawImage(v, 0, 0, cv.width, cv.height);
+          const url = cv.toDataURL("image/jpeg", 0.82); THUMB.set(c.name, url);
+          const card = [...document.querySelectorAll("#clipview .cc")].find(x => x.dataset.name === c.name);
+          if (card) { const th = $(".cc-th", card), ph = $(".cc-ph", th); if (ph) ph.outerHTML = `<img src="${url}" alt="">`; }
+        }
+      }
+    } catch (e) { /* no picture: the card keeps its placeholder */ }
+    finally { v.removeAttribute("src"); try { v.load(); } catch (e) { /* */ } TQ.busy--; thumbPump(); }
+  }
+  // clips view keys: arrows move, Enter / Space play, Delete asks, Ctrl+C copies, Esc goes back to the games
+  function clipsKey(ev) {
+    const k = ev.key, tg = ev.target;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tg.tagName) || $(".gmodal")) return false;
+    const L = CL.list || []; if (!L.length) return false;
+    const c = L.find(x => x.name === CL.sel);
+    if ((ev.ctrlKey || ev.metaKey) && (k === "c" || k === "C")) { if (c) { ev.preventDefault(); clipCopy(c); } return true; }
+    if (ev.ctrlKey || ev.altKey || ev.metaKey) return false;
+    if (k === "Delete") { if (c) { ev.preventDefault(); clipDelete(c); } return true; }
+    if ((k === "Enter" || k === " ") && !(tg.closest && tg.closest("button, video"))) { ev.preventDefault(); if (c) clipSelect(c.name, true); return true; }
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(k) || (tg.tagName === "VIDEO")) return false;
+    ev.preventDefault();
+    const cards = [...document.querySelectorAll("#clipview .cc")], i = Math.max(0, cards.findIndex(x => x.dataset.name === CL.sel));
+    const cols = (() => { const g = cards[i] && cards[i].parentElement; return g ? Math.max(1, getComputedStyle(g).gridTemplateColumns.split(" ").length) : 1; })();
+    const j = k === "Home" ? 0 : k === "End" ? cards.length - 1 : Math.max(0, Math.min(cards.length - 1, i + ({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols })[k]));
+    if (cards[j]) clipSelect(cards[j].dataset.name, false);
+    return true;
+  }
+
   /* ================= VIEW SWITCH + KEYS ================= */
     function setView(v) {
     if (S.view === "settings" && v !== "settings") settingsFlush();   // settings save by themselves; leaving writes any pending edit
     viewNow(v);
   }
   function viewNow(v) {
+    if (v !== "review") { clipClose(); evPopHide(true); }
+    if (v !== "clips") { const cv = $("#csVideo"); if (cv) cv.pause(); }
     S.view = v;
-    const app = $("#app"); app.classList.toggle("is-review", v === "review"); app.classList.toggle("is-library", v === "library"); app.classList.toggle("is-settings", v === "settings");
+    const app = $("#app"); app.classList.toggle("is-review", v === "review"); app.classList.toggle("is-library", v === "library"); app.classList.toggle("is-settings", v === "settings"); app.classList.toggle("is-clips", v === "clips");
     app.classList.remove("is-empty");      // set by the library's loading state; a deep link opens review straight from it
     if (v !== "review" && S.playing) { savePos(); VID().pause(); S.playing = false; }
     if (v !== "review" && S.fs) { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); setFs(false); }
     // not while the library is still loading: that erased a #review/<id> deep link before it was read (break-it #2)
-    if (REAL && !S.libLoading) history.replaceState(null, "", v === "review" && G ? "#review/" + enc(G.id) : v === "settings" ? "#settings" : "#library");
+    if (REAL && !S.libLoading) history.replaceState(null, "", v === "review" && G ? "#review/" + enc(G.id) : v === "settings" ? "#settings" : v === "clips" ? "#clips" : "#library");
     titlebar();
     if (v === "review") { rail(); transport(); seekbar(); gameHead(); tabs(); tabBody(); timeline(); notes(); setPoster(); lastMin = G.statless ? null : cursorMin(); }
     else if (v === "settings") settingsOpen();
+    else if (v === "clips") {
+      clipsView();
+      const was = JSON.stringify((CL.list || []).map(c => c.name));
+      clipsLoad().then(() => { if (S.view === "clips" && JSON.stringify((CL.list || []).map(c => c.name)) !== was) clipsView(); });
+    }
     else { app.classList.remove("is-empty"); libview(); }
   }
   async function openGame(id, t) {
-    if (!REAL) { S.selId = id; if (t != null) S.t = t; setView("review"); seek(S.t); return; }
+    if (!REAL) { clipClose(); S.selId = id; if (t != null) S.t = t; setView("review"); seek(S.t); return; }
     S.selId = id;
     let g;
     try { g = await getVM(id); }
     catch (e) { toast("Couldn't open this game: " + e.message, true); return; }
     const switching = S.openId !== id;     // the game in the player (G may only be bound for the library's glance)
+    if (switching) clipClose();
     if (switching && S.view === "review") savePos();
     bindGame(g);
     if (!g._tracks) { g.audioTracks = await getTracks(id); g._tracks = true; }
@@ -2732,6 +3470,7 @@
     if (ev.key === "Escape" && S.view === "settings") { ev.preventDefault(); if ($(".gmodal")) $(".gmodal").remove(); else toggleSettings(true); return; }
     const tg = ev.target;
     if (S.view === "library" && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !$(".gmodal") && libKey(ev)) return;
+    if (S.view === "clips") { if (clipsKey(ev)) return; if (ev.key === "Escape" && !$(".gmodal")) { setView("library"); return; } }
     if (SCR && ev.key !== "Escape") return;                  // no playback keys in the middle of a drag (use2 #4)
     // A7: Enter on a focused button, select or row presses that control. Space does too outside the review view; in the review
     // view Space is always play / pause, whatever was clicked last (Jason 2026-12-06). preventDefault below also stops the
@@ -2739,6 +3478,15 @@
     if ((ev.key === "Enter" || (ev.key === " " && S.view !== "review")) && tg.closest && tg.closest("button, select, [role=button], [role=switch]")) return;
     if (S.view !== "review" || tg.tagName === "INPUT" || tg.tagName === "TEXTAREA" || tg.isContentEditable || ev.ctrlKey || ev.altKey || ev.metaKey) return;
     const k = ev.key;
+    // clip mode (2026-12-09): Esc cancels, Enter saves, I / O set the ends at the playhead (Shift = go to that end); notes wait
+    if (CL.on) {
+      if (k === "Escape") { ev.preventDefault(); clipClose(); return; }
+      if (k === "Enter") { ev.preventDefault(); clipSave(); return; }
+      if (k === "i" || k === "I") { ev.preventDefault(); if (ev.shiftKey) seek(CL.a); else clipKeySet("a"); return; }
+      if (k === "o" || k === "O") { ev.preventDefault(); if (ev.shiftKey) seek(CL.b); else clipKeySet("b"); return; }
+      if (k === "n" || k === "N") { ev.preventDefault(); toast("Finish the clip first: Enter saves it, Esc cancels it"); return; }
+    }
+    if (k === "c" || k === "C") { ev.preventDefault(); if (CL.on) clipClose(); else clipFromKey(); return; }
     // Regimen parity (fix wave 1b): K play/pause, M mute, [ ] or < > speed, D / Shift+D next / previous death, Backspace = back to before the last jump
     const SP = [0.25, 0.5, 1, 1.5, 2];
     const speed = d => { const i = Math.max(0, SP.indexOf(S.speed)); S.speed = SP[Math.max(0, Math.min(SP.length - 1, i + d))]; VID().playbackRate = S.speed; Object.values(AUD).forEach(a => { a.playbackRate = S.speed; }); transport(); };
@@ -2785,7 +3533,6 @@
       const r = window.RR_FX[fx], g = RiftModel.buildGame(r, await RiftModel.dd(r.game.gameVersion));
       g.video = D.game.video; g.audioTracks = D.game.audioTracks;
       g.notes = [{ t: 300, text: "MOCK: walked into river with no vision" }, { t: 700, text: "MOCK: good gank, waited for the flash" }, { t: 712, text: "MOCK: second note close by" }, { t: 1100, text: "MOCK: should have based with 1900 gold" }].map(n => ({ ...n, t: n.t + (g.offset || 0) }));
-      g.marks = [{ t: 520 + (g.offset || 0) }, { t: 905 + (g.offset || 0) }];
       D.game = g; D.game.matchId = fx;
     }
     if (params.get("gold")) S.goldView = params.get("gold");
@@ -2797,6 +3544,7 @@
     if (ST.keep) lib[ST.sel].kept = true;
     S.selId = lib.length ? (ST.game === "fortnite" ? lib.find(isFn) : lib[ST.sel || 0]).id : null;
     await settingsLoad();
+    await clipsLoad();
     Object.entries(ST.set || {}).forEach(([k, v]) => { setp(SET.saved, k, v); setp(SET.work, k, v); });
     recWatch();
     if (ST.open === "fn") {
@@ -2810,6 +3558,13 @@
     setVideo();
     setView(S.view);
     if (ST.fs && S.view === "review") setFs(true, true);   // shots: the full-screen layout without the browser's full screen
+    if (ST.clip && S.view === "review") {
+      if (ST.clip === "key") clipOpen(S.t - 20, S.t + 10, false);
+      else { const ks = G.events.filter(e => e.kind === "kill"), e = ks.reduce((b, x) => !b || Math.abs(x.t - S.t) < Math.abs(b.t - S.t) ? x : b, null); if (e) clipEvent(e); }
+      if (ST.save) await clipSave();
+    }
+    if (ST.pop && S.view === "review") { const m = [...document.querySelectorAll("#timeline .mk.em.kill")].reduce((b, x) => !b || Math.abs(x._ev.t - S.t) < Math.abs(b._ev.t - S.t) ? x : b, null); if (m) { evPop(m, m._ev); await new Promise(r => setTimeout(r, 400)); } }
+    if (ST.del && CL.list && CL.list.length) { CL.sel = CL.list[0].name; clipsView(); clipDelete(CL.list[0]); }
     if (ST.menu) recOpen(false);
     updWatch();
     if (ST.whatsnew) whatsNew();
@@ -2850,9 +3605,11 @@
     S.selId = S.selId && lib.find(g => g.id === S.selId) ? S.selId : lib.length ? lib[0].id : null;
     if (want && lib.find(g => g.id === want)) await openGame(want);
     else if (location.hash === "#settings") { SET.prev = "library"; setView("settings"); }   // A21: the hash is read too
+    else if (location.hash === "#clips") setView("clips");
     else if (CFG.openOn === "lastGame" && lib.length) await openGame(lib[0].id);   // review setting: open on the newest game
     else setView("library");
     loadNoteCounts();
+    if (CL.list == null) clipsRefresh();          // the count on the library's Clips tab
   }
   // A21: #library / #settings / #review/<id> typed or pasted into the address work like the buttons (real mode; replaceState never fires this)
   addEventListener("hashchange", () => {
@@ -2860,6 +3617,7 @@
     const hsh = location.hash;
     if (hsh === "#settings") { if (S.view !== "settings") { SET.prev = S.view; setView("settings"); } }
     else if (hsh === "#library") { if (S.view !== "library") setView("library"); }
+    else if (hsh === "#clips") { if (S.view !== "clips") setView("clips"); }
     else { const m = hsh.match(/^#review\/(.+)$/); if (m && lib.find(g => g.id === decodeURIComponent(m[1])) && !(S.view === "review" && S.openId === decodeURIComponent(m[1]))) openGame(decodeURIComponent(m[1])); }
   });
   titlebarInit();

@@ -27,6 +27,9 @@ pub const FORTNITE_DIR: &str = "Fortnite";
 /// Oldest Fortnite originals are deleted past this (settings `recording.fortniteCapGB`).
 pub const FORTNITE_MAX_GB: u64 = 100;
 pub const KEPT_DIR_NAME: &str = "Kept";
+/// Clips Jason cuts from his recordings: `<home>\Clips`. Not a game folder: the library scan skips it and no cap or
+/// cleanup may ever delete anything in it.
+pub const CLIPS_DIR_NAME: &str = "Clips";
 pub const UNKNOWN_CHAMPION: &str = "Unknown champion";
 /// Name used in the original file name when the champion is missing or empty.
 pub const DEFAULT_CHAMP_NAME: &str = "League";
@@ -94,6 +97,11 @@ impl Paths {
     /// ORIGINALS\Kept
     pub fn kept(&self) -> PathBuf {
         self.originals.join(KEPT_DIR_NAME)
+    }
+
+    /// ORIGINALS\Clips
+    pub fn clips(&self) -> PathBuf {
+        self.originals.join(CLIPS_DIR_NAME)
     }
 
     /// state\queue.json
