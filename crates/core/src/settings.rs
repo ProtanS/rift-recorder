@@ -13,6 +13,14 @@ pub const STATE_DIR_NAME: &str = ".rift-recorder";
 pub const AUDIO_CHOICES: &[&str] = &["Mix", "Game", "Game+Discord", "Game+Spotify", "Game+Spotify+Discord"];
 pub const SPEED_CHOICES: &[f64] = &[0.25, 0.5, 1.0, 1.5, 2.0];
 pub const OPEN_ON_CHOICES: &[&str] = &["library", "lastGame"];
+/// The steps of video.dynamic, cheapest first (the ladder takes them in this order whatever order the file lists).
+pub const DYNAMIC_STEPS: &[&str] = &["preset", "resolution", "framerate"];
+/// The steps on by default. "resolution" is opt-in (2026-12-10): a recording whose picture size changes mid-file played fine
+/// in Edge without audio, but with the recording's audio tracks Chromium's playback stalled for good after a switch in 2 of 3
+/// seek runs (and 1 of 3 plain plays); see docs rift-recorder.html#gotchas2.
+pub const DYNAMIC_DEFAULT_STEPS: &[&str] = &["preset", "framerate"];
+/// video.dynamic.fastPreset choices (the normal preset is P5)
+pub const FAST_PRESETS: &[&str] = &["p1", "p2", "p3", "p4"];
 
 /// `%USERPROFILE%\.rift-recorder\settings.json`
 pub fn settings_path(userprofile: &Path) -> PathBuf {
@@ -109,8 +117,58 @@ pub struct Video {
     pub keyframe_seconds: i64,
     /// draw the mouse cursor into the recording (default on)
     pub capture_cursor: bool,
+    /// Dynamic quality: step down when the recorder falls behind (the GPU is shared), back up when it recovers
+    pub dynamic: Dynamic,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// `video.dynamic` (read when a game starts; a game keeps what it started with). The ladder: level 0 = full quality, then
+/// one level per enabled step in the order preset, resolution, framerate (each level keeps the steps before it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Dynamic {
+    pub enabled: bool,
+    /// subset of DYNAMIC_STEPS
+    pub steps: Vec<String>,
+    /// consecutive overloaded seconds before one step down
+    pub trigger_seconds: i64,
+    /// consecutive healthy seconds before one step up
+    pub recover_seconds: i64,
+    /// the preset of the "preset" step ("p1".."p4"; normal is p5)
+    pub fast_preset: String,
+    /// the height of the "resolution" step (width keeps the aspect)
+    pub low_height: i64,
+    /// the frame rate of the "framerate" step
+    pub low_fps: i64,
+    /// TEST ONLY (hidden in the UI): start at this ladder level and never move; None = automatic
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_level: Option<i64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for Dynamic {
+    fn default() -> Self {
+        Dynamic {
+            enabled: true,
+            steps: DYNAMIC_DEFAULT_STEPS.iter().map(|s| s.to_string()).collect(),
+            trigger_seconds: 3,
+            recover_seconds: 30,
+            fast_preset: "p2".into(),
+            low_height: 1080,
+            low_fps: 30,
+            force_level: None,
+            extra: Map::new(),
+        }
+    }
+}
+
+impl Dynamic {
+    /// The enabled steps in ladder order, each once (the file's order and duplicates do not matter).
+    pub fn ladder_steps(&self) -> Vec<&'static str> {
+        DYNAMIC_STEPS.iter().copied().filter(|st| self.steps.iter().any(|x| x == st)).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,7 +244,7 @@ impl Default for RecordQueues {
 }
 impl Default for Video {
     fn default() -> Self {
-        Video { cq: 22, max_mbps: 12, fps: 60, keyframe_seconds: 1, capture_cursor: true, extra: Map::new() }
+        Video { cq: 22, max_mbps: 12, fps: 60, keyframe_seconds: 1, capture_cursor: true, dynamic: Dynamic::default(), extra: Map::new() }
     }
 }
 impl Default for Audio {
@@ -392,6 +450,18 @@ pub fn validate(s: &Settings) -> Result<(), (String, String)> {
         return Err(("video.fps".into(), "must be 30 or 60".into()));
     }
     range("video.keyframeSeconds", s.video.keyframe_seconds, 1, 4)?;
+    let d = &s.video.dynamic;
+    if let Some(bad) = d.steps.iter().find(|x| !DYNAMIC_STEPS.contains(&x.as_str())) {
+        return Err(("video.dynamic.steps".into(), format!("has {bad:?}; allowed: {}", DYNAMIC_STEPS.join(", "))));
+    }
+    range("video.dynamic.triggerSeconds", d.trigger_seconds, 1, 30)?;
+    range("video.dynamic.recoverSeconds", d.recover_seconds, 5, 600)?;
+    one_of("video.dynamic.fastPreset", &d.fast_preset, FAST_PRESETS)?;
+    range("video.dynamic.lowHeight", d.low_height, 720, 1440)?;
+    range("video.dynamic.lowFps", d.low_fps, 20, 60)?;
+    if let Some(l) = d.force_level {
+        range("video.dynamic.forceLevel", l, 0, 3)?;
+    }
     exe_name("audio.spotifyExe", &s.audio.spotify_exe)?;
     exe_name("audio.discordExe", &s.audio.discord_exe)?;
     if let Err(e) = split_command(&s.integrations.alert_command) {
@@ -520,6 +590,67 @@ mod tests {
         assert!(!s.video.capture_cursor);
         assert_eq!(serde_json::to_value(&s).unwrap()["video"]["captureCursor"], false);
         assert!(s.video.extra.is_empty(), "known key, not an unknown extra");
+    }
+
+    #[test]
+    fn dynamic_quality_defaults_and_validation() {
+        let d = Dynamic::default();
+        assert_eq!((d.enabled, d.trigger_seconds, d.recover_seconds, d.fast_preset.as_str(), d.low_height, d.low_fps, d.force_level), (true, 3, 30, "p2", 1080, 30, None));
+        assert_eq!(d.ladder_steps(), vec!["preset", "framerate"]);
+        assert!(validate(&Settings::default()).is_ok());
+        // a partial object keeps the other defaults; steps come out in ladder order, once each
+        let s: Settings = serde_json::from_str(r#"{"video":{"dynamic":{"triggerSeconds":5,"steps":["framerate","preset","framerate"],"future":1}}}"#).unwrap();
+        assert_eq!((s.video.dynamic.trigger_seconds, s.video.dynamic.recover_seconds, s.video.dynamic.enabled), (5, 30, true));
+        assert_eq!(s.video.dynamic.ladder_steps(), vec!["preset", "framerate"]);
+        assert!(validate(&s).is_ok());
+        let s2: Settings = serde_json::from_str(r#"{"video":{"dynamic":{"steps":[]}}}"#).unwrap();
+        assert!(validate(&s2).is_ok() && s2.video.dynamic.ladder_steps().is_empty());
+        let bad = |f: &dyn Fn(&mut Dynamic), field: &str| {
+            let mut s = Settings::default();
+            f(&mut s.video.dynamic);
+            assert_eq!(validate(&s).unwrap_err().0, field);
+        };
+        bad(&|d| d.steps = vec!["preset".into(), "bitrate".into()], "video.dynamic.steps");
+        bad(&|d| d.trigger_seconds = 0, "video.dynamic.triggerSeconds");
+        bad(&|d| d.trigger_seconds = 31, "video.dynamic.triggerSeconds");
+        bad(&|d| d.recover_seconds = 4, "video.dynamic.recoverSeconds");
+        bad(&|d| d.recover_seconds = 601, "video.dynamic.recoverSeconds");
+        bad(&|d| d.fast_preset = "p5".into(), "video.dynamic.fastPreset");
+        bad(&|d| d.fast_preset = "fast".into(), "video.dynamic.fastPreset");
+        bad(&|d| d.low_height = 719, "video.dynamic.lowHeight");
+        bad(&|d| d.low_height = 1441, "video.dynamic.lowHeight");
+        bad(&|d| d.low_fps = 19, "video.dynamic.lowFps");
+        bad(&|d| d.low_fps = 61, "video.dynamic.lowFps");
+        bad(&|d| d.force_level = Some(4), "video.dynamic.forceLevel");
+        bad(&|d| d.force_level = Some(-1), "video.dynamic.forceLevel");
+        let mut ok = Settings::default();
+        ok.video.dynamic.force_level = Some(3);
+        ok.video.dynamic.fast_preset = "p4".into();
+        assert!(validate(&ok).is_ok());
+    }
+
+    #[test]
+    fn dynamic_quality_round_trips_and_keeps_unknown_keys() {
+        let d = tempdir("dynamic");
+        let p = d.path().join(FILE_NAME);
+        fs::write(&p, r#"{"video":{"dynamic":{"enabled":false,"lowFps":24,"forceLevel":2,"later":true}}}"#).unwrap();
+        let mut s = load(&p);
+        assert!(!s.video.dynamic.enabled);
+        assert_eq!((s.video.dynamic.low_fps, s.video.dynamic.force_level), (24, Some(2)));
+        s.video.dynamic.trigger_seconds = 4;
+        save(&p, &s).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["video"]["dynamic"]["later"], true);
+        assert_eq!((&v["video"]["dynamic"]["triggerSeconds"], &v["video"]["dynamic"]["forceLevel"]), (&json!(4), &json!(2)));
+        // the default file does not write forceLevel (test-only key)
+        save(&p, &Settings::default()).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v["video"]["dynamic"].get("forceLevel").is_none());
+        assert_eq!(v["video"]["dynamic"]["steps"], json!(["preset", "framerate"]));
+        assert_eq!(v["video"]["dynamic"]["fastPreset"], "p2");
+        // a wrong type is a corrupt file like for every other key
+        fs::write(&p, r#"{"video":{"dynamic":{"triggerSeconds":"fast"}}}"#).unwrap();
+        assert!(load_checked(&p).1.is_some());
     }
 
     #[test]

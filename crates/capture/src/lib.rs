@@ -51,6 +51,9 @@ pub use windows::Win32::Foundation::HWND as Hwnd;
 
 pub type Res<T> = Result<T, String>;
 
+pub mod scale;
+pub use scale::Scaler;
+
 /// WinRT objects obtained from a free-threaded pool are agile in practice; the windows crate just doesn't mark
 /// IDirect3DDevice Send. Used only for the device clone the FrameArrived handler needs for Recreate.
 struct SendBox<T>(T);

@@ -1,11 +1,11 @@
 //! NVENC session over a D3D11 device: BGRA (ARGB) textures in, H.264 Annex-B access units out. Sync mode, no CPU readback
 //! of pixels. See research 0b-nvenc.md §8 for the call order.
 use crate::ffi::*;
-use crate::{CodecConfig, EncodedPacket};
+use crate::{CodecConfig, EncTimes, EncodedPacket, Preset};
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use windows::core::{Interface, PCSTR, PCWSTR};
@@ -34,6 +34,11 @@ pub struct EncoderSettings {
     pub max_bitrate: u32,
     pub gop: u32,
     pub b_frames: u32,
+    /// the largest frame the session can be reconfigured to (nvEncInitializeEncoder maxEncodeWidth/Height); the capture size
+    pub max_width: u32,
+    pub max_height: u32,
+    /// the preset the session starts with (P5 = the recorder's normal)
+    pub preset: Preset,
 }
 impl EncoderSettings {
     pub fn recorder(width: u32, height: u32) -> Self {
@@ -43,7 +48,7 @@ impl EncoderSettings {
     /// The settings-file values (video.fps, video.cq, video.maxMbps, video.keyframeSeconds); `recorder` is the defaults.
     pub fn with(width: u32, height: u32, fps: u32, cq: u8, max_mbps: u32, keyframe_seconds: u32) -> Self {
         let fps = fps.max(1);
-        EncoderSettings { width, height, fps, frame_ticks: 90_000 / fps as i64, target_quality: cq, max_bitrate: max_mbps * 1_000_000, gop: fps * keyframe_seconds, b_frames: 2 }
+        EncoderSettings { width, height, fps, frame_ticks: 90_000 / fps as i64, target_quality: cq, max_bitrate: max_mbps * 1_000_000, gop: fps * keyframe_seconds, b_frames: 2, max_width: width, max_height: height, preset: Preset::P5 }
     }
 }
 
@@ -54,14 +59,25 @@ struct Slot {
     tex: ID3D11Texture2D,
     reg: Ptr,
 }
+/// The input textures of one encode size: POOL registered BGRA textures. Slot i of every pool pairs with bitstream buffer i, so
+/// the free list and the output thread do not care which pool a slot belongs to. The pool of the size the session encodes
+/// now is `pools[active]`; the others stay registered (a recording that flaps between two sizes creates each pool once).
+struct Pool {
+    w: u32,
+    h: u32,
+    slots: Vec<Slot>,
+}
 struct Pending {
     slot: usize,
     mapped: Ptr,
+    /// input timestamp of this submission (submission order = display order)
+    pts: i64,
 }
 /// What the output thread gets: handle values as usize so the message is Send.
 struct Work {
     slot: usize,
     mapped: usize,
+    pts: i64,
 }
 
 /// Output thread: nvEncLockBitstream blocks until the hardware has the picture (about 25 ms for a B-frame group at 1440p), so
@@ -77,16 +93,35 @@ struct Worker {
 pub struct NvEnc {
     fl: Box<FunctionList>,
     enc: Ptr,
+    dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
+    /// `s.width/height` = the size the session encodes now (changed by `reconfigure`); max_width/height = the capture size
     s: EncoderSettings,
-    slots: Vec<Slot>,
+    pools: Vec<Pool>,
+    active: usize,
     outs: Vec<Ptr>,
     /// Submitted, not yet confirmed ready by an NV_ENC_SUCCESS (B-frame delay).
     queue: VecDeque<Pending>,
     worker: Option<Worker>,
     submitted: u64,
     received: u64,
+    /// the current sequence configuration (`codec_config`)
     cfg: CodecConfig,
+    /// every sequence configuration so far, indexed by `EncodedPacket::config_gen`; the last is `cfg`
+    configs: Vec<CodecConfig>,
+    /// generation of the packets the output thread is delivering now (bumped by a reconfigure that changes the size)
+    gen: u32,
+    /// the newest generation whose first IDR was checked against its configuration (see `stamp`)
+    verified_gen: u32,
+    /// lines for the recorder's log (what `reconfigure` / `stamp` found worth saying); `take_notes` empties it
+    notes: Vec<String>,
+    /// the preset and frame rate the session is configured for now (`reconfigure` changes them)
+    preset: Preset,
+    cur_fps: u32,
+    /// packets drained out of the encoder by `reconfigure` (it flushes B-frame delay first): returned by the next `encode`
+    pending_out: Vec<EncodedPacket>,
+    /// where the wall time of the last `encode` call went
+    pub last: EncTimes,
     /// What the driver accepted for averageBitRate (0 = let CQ drive it).
     pub average_bitrate_used: u32,
     pub nvenc_version: (u32, u32),
@@ -103,6 +138,7 @@ type FnUnlock = unsafe extern "system" fn(Ptr, Ptr) -> i32;
 type FnSeq = unsafe extern "system" fn(Ptr, *mut SequenceParamPayload) -> i32;
 type FnMap = unsafe extern "system" fn(Ptr, *mut MapInputResource) -> i32;
 type FnUnmap = unsafe extern "system" fn(Ptr, Ptr) -> i32;
+type FnReconf = unsafe extern "system" fn(Ptr, *mut ReconfigureParams) -> i32;
 type FnDestroy = unsafe extern "system" fn(Ptr) -> i32;
 type FnRegister = unsafe extern "system" fn(Ptr, *mut RegisterResource) -> i32;
 type FnUnregister = unsafe extern "system" fn(Ptr, Ptr) -> i32;
@@ -171,15 +207,25 @@ impl NvEnc {
         let mut me = NvEnc {
             fl,
             enc: null_mut(),
+            dev: dev.clone(),
             ctx: dctx,
             s: s.clone(),
-            slots: Vec::new(),
+            pools: Vec::new(),
+            active: 0,
             outs: Vec::new(),
             queue: VecDeque::new(),
             worker: None,
             submitted: 0,
             received: 0,
             cfg: CodecConfig { width: s.width, height: s.height, sps: Vec::new(), pps: Vec::new() },
+            configs: Vec::new(),
+            gen: 0,
+            verified_gen: 0,
+            notes: Vec::new(),
+            preset: s.preset,
+            cur_fps: s.fps,
+            pending_out: Vec::new(),
+            last: EncTimes::default(),
             average_bitrate_used: 0,
             nvenc_version: (maj, min),
         };
@@ -204,6 +250,7 @@ impl NvEnc {
         }
         me.create_buffers(dev)?;
         me.read_sequence_params()?;
+        me.configs.push(me.cfg.clone());
         me.start_worker();
         Ok(me)
     }
@@ -221,32 +268,52 @@ impl NvEnc {
         }
         self.enc = enc;
 
+        let mut pc = self.make_config(self.preset, avg_bitrate, self.s.fps)?;
+        let mut ip = zeroed::<InitializeParams>();
+        self.fill_init(&mut ip, self.preset, self.s.fps, (self.s.width, self.s.height), &mut pc.preset_cfg);
+        let st = unsafe { (self.f::<FnInit>(slot::INITIALIZE_ENCODER))(self.enc, &mut *ip) };
+        self.chk("nvEncInitializeEncoder", st)
+    }
+
+    /// Seconds between keyframes (video.keyframeSeconds), recovered from the settings' gop.
+    fn keyframe_seconds(&self) -> u32 {
+        (self.s.gop / self.s.fps.max(1)).max(1)
+    }
+
+    /// The encoder config for `preset`: the driver's preset values with what the design fixes laid over them (the same for
+    /// the first init and for every reconfigure, so a preset change changes the preset and nothing else).
+    fn make_config(&self, preset: Preset, avg_bitrate: u32, fps: u32) -> Res<Box<PresetConfig>> {
         let mut pc = zeroed::<PresetConfig>();
         pc.version = PRESET_CONFIG_VER;
         pc.preset_cfg.version = CONFIG_VER;
         let st = unsafe {
-            (self.f::<FnPresetEx>(slot::GET_ENCODE_PRESET_CONFIG_EX))(self.enc, CODEC_H264_GUID, PRESET_P5_GUID, TUNING_HIGH_QUALITY, &mut *pc)
+            (self.f::<FnPresetEx>(slot::GET_ENCODE_PRESET_CONFIG_EX))(self.enc, CODEC_H264_GUID, preset.guid(), TUNING_HIGH_QUALITY, &mut *pc)
         };
         self.chk("nvEncGetEncodePresetConfigEx", st)?;
-        let mut cfg = pc.preset_cfg; // start from the preset, override what the design fixes
+        let gop = fps * self.keyframe_seconds();
+        let cfg = &mut pc.preset_cfg; // start from the preset, override what the design fixes
         cfg.version = CONFIG_VER;
         cfg.profile_guid = PROFILE_H264_HIGH_GUID;
-        cfg.gop_length = self.s.gop;
+        cfg.gop_length = gop;
         cfg.frame_interval_p = self.s.b_frames as i32 + 1;
         cfg.frame_field_mode = FRAME_FIELD_MODE_FRAME;
         let rc = &mut cfg.rc_params;
         rc.rate_control_mode = RC_VBR;
         rc.target_quality = self.s.target_quality;
         rc.target_quality_lsb = 0;
-        rc.max_bit_rate = self.s.max_bitrate;
-        rc.average_bit_rate = avg_bitrate;
-        rc.vbv_buffer_size = self.s.max_bitrate;
+        // The session always tells the driver the capture frame rate (frameRateNum feeds the SPS timing info, and the
+        // muxer's avc1 entry has one SPS), so at a lower real rate (the dynamic framerate step) the bitrate cap is scaled
+        // up by the same factor: per-frame budget = cap / assumed fps, so this keeps the real cap at video.maxMbps.
+        let k = (self.s.fps.max(1) / fps.max(1)).max(1);
+        rc.max_bit_rate = self.s.max_bitrate.saturating_mul(k);
+        rc.average_bit_rate = avg_bitrate.saturating_mul(k);
+        rc.vbv_buffer_size = self.s.max_bitrate.saturating_mul(k);
         rc.multi_pass = MULTI_PASS_DISABLED;
         bit(&mut rc.flags, RC_BIT_ENABLE_AQ, false);
         bit(&mut rc.flags, RC_BIT_ENABLE_TEMPORAL_AQ, false);
         bit(&mut rc.flags, RC_BIT_ENABLE_LOOKAHEAD, false);
         let h = &mut cfg.codec.h264;
-        h.idr_period = self.s.gop;
+        h.idr_period = gop;
         bit(&mut h.flags, H264_BIT_REPEAT_SPSPPS, true);
         // BT.601 / SMPTE 170M, limited range, signalled in the VUI
         h.vui.video_signal_type_present_flag = 1;
@@ -256,30 +323,198 @@ impl NvEnc {
         h.vui.colour_primaries = 6;
         h.vui.transfer_characteristics = 6;
         h.vui.colour_matrix = 6;
+        Ok(pc)
+    }
 
-        let mut ip = zeroed::<InitializeParams>();
+    /// NV_ENC_INITIALIZE_PARAMS for `preset` / `fps` (used by init and as the body of a reconfigure).
+    fn fill_init(&self, ip: &mut InitializeParams, preset: Preset, fps: u32, size: (u32, u32), cfg: *mut Config) {
         ip.version = INITIALIZE_PARAMS_VER;
         ip.encode_guid = CODEC_H264_GUID;
-        ip.preset_guid = PRESET_P5_GUID;
-        ip.encode_width = self.s.width;
-        ip.encode_height = self.s.height;
-        ip.dar_width = self.s.width;
-        ip.dar_height = self.s.height;
+        ip.preset_guid = preset.guid();
+        ip.encode_width = size.0;
+        ip.encode_height = size.1;
+        ip.dar_width = size.0;
+        ip.dar_height = size.1;
+        let _ = fps; // the GOP length and the bitrate cap follow `fps` (make_config); the SPS timing info stays at the capture rate
         ip.frame_rate_num = self.s.fps;
         ip.frame_rate_den = 1;
         ip.enable_encode_async = 0;
         ip.enable_ptd = 1;
-        ip.encode_config = &mut cfg;
+        ip.encode_config = cfg;
+        ip.max_encode_width = self.s.max_width;
+        ip.max_encode_height = self.s.max_height;
         ip.tuning_info = TUNING_HIGH_QUALITY;
-        let st = unsafe { (self.f::<FnInit>(slot::INITIALIZE_ENCODER))(self.enc, &mut *ip) };
-        self.chk("nvEncInitializeEncoder", st)
     }
 
+    /// Change preset, frame rate and/or coded size of the running session with nvEncReconfigureEncoder, starting a new IDR.
+    /// The B-frame pipeline is drained first (EOS), so every picture submitted before the change is output under the old
+    /// settings and the next picture begins a clean GOP; the drained packets come back from the next `encode`.
+    /// `size`: the new coded size, at most the capture size the session was created for (maxEncodeWidth/Height), even, and
+    /// BGRA textures of exactly that size must be passed to `encode` from the next call on (`size()` says what the session
+    /// expects; the input pool of that size is created on first use, or ahead of time with `prepare_size`). A size change
+    /// changes the SPS/PPS: the new configuration gets the next generation number (`EncodedPacket::config_gen`, `config_of`),
+    /// and the muxer must `switch_video` before it writes the first packet of that generation (an IDR).
+    /// `fps_hint` = the real frame rate from now on: sets the GOP length (keyframeSeconds * fps) and scales the bitrate cap; the
+    /// driver keeps being told the capture rate, because frameRateNum is in the SPS timing info (that change failed on 610.88).
+    /// For a preset / frame-rate change the SPS/PPS must stay the same: if they differ afterwards the change is reverted and Err
+    /// is returned (the muxer's avc1 entry has one SPS). Err leaves the session usable on its old settings unless the drain
+    /// itself failed.
+    pub fn reconfigure(&mut self, preset: Option<Preset>, size: Option<(u32, u32)>, fps_hint: Option<u32>) -> Res<()> {
+        let old_size = (self.s.width, self.s.height);
+        let new_size = size.unwrap_or(old_size);
+        let resize = new_size != old_size;
+        if resize {
+            let (w, h) = new_size;
+            if w < 64 || h < 64 || w & 1 != 0 || h & 1 != 0 || w > self.s.max_width || h > self.s.max_height {
+                return Err(format!("reconfigure to {w}x{h}: not an even size from 64 up to the session's {}x{}", self.s.max_width, self.s.max_height));
+            }
+        }
+        let (old_preset, old_fps) = (self.preset, self.cur_fps);
+        let (new_preset, new_fps) = (preset.unwrap_or(old_preset), fps_hint.unwrap_or(old_fps).max(1));
+        // the input pool of the new size first: a failure here leaves the session untouched
+        let new_pool = if resize { self.ensure_pool(new_size.0, new_size.1)? } else { self.active };
+        self.drain()?;
+        self.reconf_inner(new_preset, new_fps, new_size)?;
+        let (sps, pps) = match self.sequence_params() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.reconf_inner(old_preset, old_fps, old_size);
+                return Err(e);
+            }
+        };
+        if resize {
+            // the driver's SPS for the new size; `stamp` re-checks it against the first IDR's in-band copy
+            self.active = new_pool;
+            self.gen += 1;
+            self.cfg = CodecConfig { width: new_size.0, height: new_size.1, sps, pps };
+            self.configs.push(self.cfg.clone());
+        } else if sps != self.cfg.sps || pps != self.cfg.pps {
+            let why = format!("SPS/PPS changed after reconfigure to {} / {new_fps} fps", new_preset.name());
+            let _ = self.reconf_inner(old_preset, old_fps, old_size);
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    /// The size the session encodes now: `encode` wants textures of exactly this size.
+    pub fn size(&self) -> (u32, u32) {
+        (self.s.width, self.s.height)
+    }
+
+    /// The sequence configuration of packets with this `config_gen` (None for a generation that does not exist).
+    pub fn config_of(&self, gen: u32) -> Option<&CodecConfig> {
+        self.configs.get(gen as usize)
+    }
+
+    /// Lines worth logging that `reconfigure` / the packet stamping produced since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// Create and register the input pool of this size ahead of time (so the first `reconfigure` to it does not allocate
+    /// while the recorder is overloaded). Costs POOL BGRA textures: 8 x 8.3 MB at 1080p, 8 x 14.7 MB at 1440p. Idempotent.
+    pub fn prepare_size(&mut self, w: u32, h: u32) -> Res<()> {
+        self.ensure_pool(w, h).map(|_| ())
+    }
+
+    fn ensure_pool(&mut self, w: u32, h: u32) -> Res<usize> {
+        if let Some(i) = self.pools.iter().position(|p| (p.w, p.h) == (w, h)) {
+            return Ok(i);
+        }
+        let dev = self.dev.clone();
+        let pool = self.create_pool(&dev, w, h)?;
+        self.pools.push(pool);
+        Ok(self.pools.len() - 1)
+    }
+
+    fn reconf_inner(&mut self, preset: Preset, fps: u32, size: (u32, u32)) -> Res<()> {
+        let mut pc = self.make_config(preset, self.average_bitrate_used, fps)?;
+        let mut rp = zeroed::<ReconfigureParams>();
+        rp.version = RECONFIGURE_PARAMS_VER;
+        self.fill_init(&mut rp.re_init, preset, fps, size, &mut pc.preset_cfg);
+        // resetEncoder (rate-control state) + forceIDR: the next picture is an IDR under the new settings
+        bit(&mut rp.flags, RECONF_BIT_RESET_ENCODER, true);
+        bit(&mut rp.flags, RECONF_BIT_FORCE_IDR, true);
+        let st = unsafe { (self.f::<FnReconf>(slot::RECONFIGURE_ENCODER))(self.enc, &mut *rp) };
+        self.chk(&format!("nvEncReconfigureEncoder({} {fps} fps {}x{})", preset.name(), size.0, size.1), st)?;
+        self.preset = preset;
+        self.cur_fps = fps;
+        self.s.width = size.0;
+        self.s.height = size.1;
+        Ok(())
+    }
+
+    /// Tag a packet that left the output thread with the configuration generation it belongs to. Everything the thread
+    /// delivers before a reconfigure is drained (`drain`) before `gen` changes, so the current `gen` is right for whatever
+    /// arrives now. The first IDR of a generation also carries SPS/PPS in-band (repeatSPSPPS): they are compared with what
+    /// nvEncGetSequenceParams gave after the reconfigure, and the in-band ones win if they differ (they are what a decoder
+    /// will really see).
+    fn stamp(&mut self, mut p: EncodedPacket) -> EncodedPacket {
+        p.config_gen = self.gen;
+        if p.keyframe && self.gen > self.verified_gen {
+            self.verified_gen = self.gen;
+            let (sps, pps) = rift_mux::annexb::param_sets(&p.annexb);
+            if let (Some(s0), Some(p0)) = (sps.first(), pps.first()) {
+                let last = self.gen as usize + 1 == self.configs.len();
+                if let Some(c) = self.configs.get_mut(self.gen as usize) {
+                    if *s0 != c.sps || *p0 != c.pps {
+                        self.notes.push(format!("nvenc: the first IDR of generation {} carries a different SPS/PPS than nvEncGetSequenceParams gave; using the in-band ones", self.gen));
+                        c.sps = s0.clone();
+                        c.pps = p0.clone();
+                        if last {
+                            self.cfg = c.clone();
+                        }
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    /// End-of-stream the encoder and collect everything it still holds into `pending_out`; the session stays usable.
+    fn drain(&mut self) -> Res<()> {
+        if self.submitted == self.received && self.queue.is_empty() {
+            return Ok(());
+        }
+        let mut pp = zeroed::<PicParams>();
+        pp.version = PIC_PARAMS_VER;
+        pp.encode_pic_flags = PIC_FLAG_EOS;
+        let st = unsafe { (self.f::<FnEncode>(slot::ENCODE_PICTURE))(self.enc, &mut *pp) };
+        self.chk("nvEncEncodePicture(EOS)", st)?;
+        self.release_queue()?;
+        while self.received < self.submitted {
+            let r = self.worker.as_ref().ok_or("no worker")?.out_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "drain: output thread did not deliver".to_string())?;
+            self.received += 1;
+            let p = self.stamp(r?);
+            self.pending_out.push(p);
+        }
+        Ok(())
+    }
+
+    /// The first pool (the capture size) and the bitstream buffers (one per slot, shared by every pool).
     fn create_buffers(&mut self, dev: &ID3D11Device) -> Res<()> {
         for _ in 0..POOL {
+            let mut cb = zeroed::<CreateBitstreamBuffer>();
+            cb.version = CREATE_BITSTREAM_BUFFER_VER;
+            cb.size = 4 << 20; // not used by recent drivers but harmless
+            cb.memory_heap = MEMORY_HEAP_AUTOSELECT;
+            let st = unsafe { (self.f::<FnCreateBs>(slot::CREATE_BITSTREAM_BUFFER))(self.enc, &mut *cb) };
+            self.chk("nvEncCreateBitstreamBuffer", st)?;
+            self.outs.push(cb.bitstream_buffer);
+        }
+        let pool = self.create_pool(dev, self.s.width, self.s.height)?;
+        self.pools.push(pool);
+        self.active = 0;
+        Ok(())
+    }
+
+    /// POOL BGRA textures of this size, registered with the session.
+    fn create_pool(&mut self, dev: &ID3D11Device, w: u32, h: u32) -> Res<Pool> {
+        let mut slots = Vec::with_capacity(POOL);
+        for _ in 0..POOL {
             let d = D3D11_TEXTURE2D_DESC {
-                Width: self.s.width,
-                Height: self.s.height,
+                Width: w,
+                Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -290,34 +525,40 @@ impl NvEnc {
                 MiscFlags: 0,
             };
             let mut t: Option<ID3D11Texture2D> = None;
-            unsafe { dev.CreateTexture2D(&d, None, Some(&mut t)) }.map_err(|e| format!("CreateTexture2D(pool): {e}"))?;
+            unsafe { dev.CreateTexture2D(&d, None, Some(&mut t)) }.map_err(|e| format!("CreateTexture2D(pool {w}x{h}): {e}"))?;
             let tex = t.ok_or("CreateTexture2D(pool): none")?;
             let mut rr = zeroed::<RegisterResource>();
             rr.version = REGISTER_RESOURCE_VER;
             rr.resource_type = INPUT_RESOURCE_TYPE_DIRECTX;
-            rr.width = self.s.width;
-            rr.height = self.s.height;
+            rr.width = w;
+            rr.height = h;
             rr.pitch = 0;
             rr.sub_resource_index = 0;
             rr.resource_to_register = tex.as_raw();
             rr.buffer_format = BUFFER_FORMAT_ARGB;
             rr.buffer_usage = BUFFER_USAGE_INPUT_IMAGE;
             let st = unsafe { (self.f::<FnRegister>(slot::REGISTER_RESOURCE))(self.enc, &mut *rr) };
-            self.chk("nvEncRegisterResource", st)?;
-            self.slots.push(Slot { tex, reg: rr.registered_resource });
-
-            let mut cb = zeroed::<CreateBitstreamBuffer>();
-            cb.version = CREATE_BITSTREAM_BUFFER_VER;
-            cb.size = 4 << 20; // not used by recent drivers but harmless
-            cb.memory_heap = MEMORY_HEAP_AUTOSELECT;
-            let st = unsafe { (self.f::<FnCreateBs>(slot::CREATE_BITSTREAM_BUFFER))(self.enc, &mut *cb) };
-            self.chk("nvEncCreateBitstreamBuffer", st)?;
-            self.outs.push(cb.bitstream_buffer);
+            if let Err(e) = self.chk("nvEncRegisterResource", st) {
+                // do not leak the ones registered so far
+                for s in slots.drain(..) {
+                    let s: Slot = s;
+                    unsafe { (self.f::<FnUnregister>(slot::UNREGISTER_RESOURCE))(self.enc, s.reg) };
+                }
+                return Err(e);
+            }
+            slots.push(Slot { tex, reg: rr.registered_resource });
         }
-        Ok(())
+        Ok(Pool { w, h, slots })
     }
 
     fn read_sequence_params(&mut self) -> Res<()> {
+        let (sps, pps) = self.sequence_params()?;
+        self.cfg.sps = sps;
+        self.cfg.pps = pps;
+        Ok(())
+    }
+
+    fn sequence_params(&mut self) -> Res<(Vec<u8>, Vec<u8>)> {
         let mut buf = vec![0u8; 1024];
         let mut got = 0u32;
         let mut sp = zeroed::<SequenceParamPayload>();
@@ -332,9 +573,7 @@ impl NvEnc {
         if sps.is_empty() || pps.is_empty() {
             return Err(format!("nvEncGetSequenceParams: no SPS/PPS found in {got} bytes: {:02x?}", &blob[..blob.len().min(32)]));
         }
-        self.cfg.sps = sps[0].clone();
-        self.cfg.pps = pps[0].clone();
-        Ok(())
+        Ok((sps[0].clone(), pps[0].clone()))
     }
 
     fn destroy_session(&mut self) {
@@ -345,8 +584,10 @@ impl NvEnc {
             for p in std::mem::take(&mut self.queue) {
                 let _ = (self.f::<FnUnmap>(slot::UNMAP_INPUT_RESOURCE))(self.enc, p.mapped);
             }
-            for s in std::mem::take(&mut self.slots) {
-                let _ = (self.f::<FnUnregister>(slot::UNREGISTER_RESOURCE))(self.enc, s.reg);
+            for pool in std::mem::take(&mut self.pools) {
+                for s in pool.slots {
+                    let _ = (self.f::<FnUnregister>(slot::UNREGISTER_RESOURCE))(self.enc, s.reg);
+                }
             }
             for o in std::mem::take(&mut self.outs) {
                 let _ = (self.f::<FnDestroyBs>(slot::DESTROY_BITSTREAM_BUFFER))(self.enc, o);
@@ -366,7 +607,6 @@ impl NvEnc {
         let fns = self.fl.fns;
         let enc = self.enc as usize;
         let outs: Vec<usize> = self.outs.iter().map(|p| *p as usize).collect();
-        let ft = self.s.frame_ticks;
         let ftx = free_tx.clone();
         let handle = std::thread::Builder::new()
             .name("nvenc-output".into())
@@ -376,7 +616,6 @@ impl NvEnc {
                 let lock: FnLock = unsafe { std::mem::transmute(call(slot::LOCK_BITSTREAM)) };
                 let unlock: FnUnlock = unsafe { std::mem::transmute(call(slot::UNLOCK_BITSTREAM)) };
                 let unmap: FnUnmap = unsafe { std::mem::transmute(call(slot::UNMAP_INPUT_RESOURCE)) };
-                let mut out_count = 0i64;
                 for w in rx {
                     let encp = enc as Ptr;
                     let res: Res<EncodedPacket> = (|| unsafe {
@@ -393,8 +632,11 @@ impl NvEnc {
                         if st != NV_ENC_SUCCESS {
                             return Err(format!("nvEncUnlockBitstream: NVENC status {st}"));
                         }
-                        let p = EncodedPacket { pts, dts: out_count * ft, keyframe: key, annexb: data };
-                        out_count += 1;
+                        // dts of the n-th coded picture = the input time of the n-th submission. With a gapless input this is
+                        // n * frame duration (as before); when the tick loop skips ticks (encoder behind, 2026-12-09: Discord
+                        // Go Live sharing NVENC) the gap shows in dts too, so pts - dts stays within the B-frame delay instead
+                        // of growing by every skipped tick (it reached 384 s and the review player froze).
+                        let p = EncodedPacket { pts, dts: w.pts, keyframe: key, annexb: data, config_gen: 0 }; // stamped by NvEnc
                         Ok(p)
                     })();
                     // unmap on every path, then give the slot back
@@ -418,16 +660,18 @@ impl NvEnc {
     fn release_queue(&mut self) -> Res<()> {
         let w = self.worker.as_ref().ok_or("no worker")?;
         while let Some(p) = self.queue.pop_front() {
-            w.tx.as_ref().ok_or("worker stopped")?.send(Work { slot: p.slot, mapped: p.mapped as usize }).map_err(|_| "output thread gone")?;
+            w.tx.as_ref().ok_or("worker stopped")?.send(Work { slot: p.slot, mapped: p.mapped as usize, pts: p.pts }).map_err(|_| "output thread gone")?;
         }
         Ok(())
     }
 
     fn collect(&mut self, out: &mut Vec<EncodedPacket>) -> Res<()> {
         let w = self.worker.as_ref().ok_or("no worker")?;
-        while let Ok(r) = w.out_rx.try_recv() {
+        let ready: Vec<Res<EncodedPacket>> = w.out_rx.try_iter().collect();
+        for r in ready {
             self.received += 1;
-            out.push(r?);
+            let p = self.stamp(r?);
+            out.push(p);
         }
         Ok(())
     }
@@ -435,6 +679,7 @@ impl NvEnc {
 
 impl Encoder for NvEnc {
     fn encode(&mut self, tex: &ID3D11Texture2D, pts: i64) -> Res<Vec<EncodedPacket>> {
+        let t_start = Instant::now();
         let si = self
             .worker
             .as_ref()
@@ -442,11 +687,23 @@ impl Encoder for NvEnc {
             .free_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "NVENC input pool exhausted for 5 s (encoder not producing output)".to_string())?;
-        unsafe { self.ctx.CopyResource(&self.slots[si].tex, tex) };
+        let t_slot = Instant::now();
+        {
+            // a texture of another size than the session's would be a CopyResource of mismatched sizes (undefined)
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut d) };
+            if (d.Width, d.Height) != (self.s.width, self.s.height) {
+                let _ = self.worker.as_ref().map(|w| w.free_tx.send(si));
+                return Err(format!("encode: texture is {}x{}, the session encodes {}x{}", d.Width, d.Height, self.s.width, self.s.height));
+            }
+        }
+        unsafe { self.ctx.CopyResource(&self.pools[self.active].slots[si].tex, tex) };
+        let t_copy = Instant::now();
         let mut mr = zeroed::<MapInputResource>();
         mr.version = MAP_INPUT_RESOURCE_VER;
-        mr.registered_resource = self.slots[si].reg;
+        mr.registered_resource = self.pools[self.active].slots[si].reg;
         let st = unsafe { (self.f::<FnMap>(slot::MAP_INPUT_RESOURCE))(self.enc, &mut *mr) };
+        let t_map = Instant::now();
         if st != NV_ENC_SUCCESS {
             let _ = self.worker.as_ref().map(|w| w.free_tx.send(si));
             return self.chk("nvEncMapInputResource", st).map(|_| Vec::new());
@@ -462,10 +719,13 @@ impl Encoder for NvEnc {
         pp.buffer_fmt = BUFFER_FORMAT_ARGB;
         pp.picture_struct = PIC_STRUCT_FRAME;
         let st = unsafe { (self.f::<FnEncode>(slot::ENCODE_PICTURE))(self.enc, &mut *pp) };
-        let mut out = Vec::new();
+        let t_enc = Instant::now();
+        let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
+        self.last = EncTimes { wait: ms(t_start, t_slot), copy: ms(t_slot, t_copy), map: ms(t_copy, t_map), encode: ms(t_map, t_enc) };
+        let mut out = std::mem::take(&mut self.pending_out);
         match st {
             NV_ENC_SUCCESS | NV_ENC_ERR_NEED_MORE_INPUT => {
-                self.queue.push_back(Pending { slot: si, mapped: mr.mapped_resource });
+                self.queue.push_back(Pending { slot: si, mapped: mr.mapped_resource, pts });
                 self.submitted += 1;
                 if st == NV_ENC_SUCCESS {
                     self.release_queue()?;
@@ -489,11 +749,12 @@ impl Encoder for NvEnc {
         let st = unsafe { (self.f::<FnEncode>(slot::ENCODE_PICTURE))(self.enc, &mut *pp) };
         self.chk("nvEncEncodePicture(EOS)", st)?;
         self.release_queue()?;
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.pending_out);
         while self.received < self.submitted {
             let r = self.worker.as_ref().ok_or("no worker")?.out_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "flush: output thread did not deliver".to_string())?;
             self.received += 1;
-            out.push(r?);
+            let p = self.stamp(r?);
+            out.push(p);
         }
         Ok(out)
     }

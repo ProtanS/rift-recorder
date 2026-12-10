@@ -2,9 +2,10 @@
 //!   rift-recorder [tray] [--test-root DIR] [--simulate FILE] [--console] [--keep] [--no-audio] [--alerts] [--class C] [--quit-after S]
 //!   rift-recorder ctl quit [--test-root DIR]      press Quit in the running tray instance's menu
 //!   rift-recorder alert-test                      run settings integrations.alertCommand once with a test alert, then clear it
-//!   rift-recorder record [--class RiotWindowClass | --testsrc | --exe NAME.exe] --seconds N --out <file.mp4>
+//!   rift-recorder record [--class RiotWindowClass | --testsrc [--size WxH] | --exe NAME.exe] [--settings FILE] --seconds N --out <file.mp4>
 //!   rift-recorder recover <file.mp4.part>
-//!   rift-recorder testsrc --seconds N [--click]
+//!   rift-recorder testsrc --seconds N [--click] [--size WxH]
+//!   rift-recorder gpuload --seconds N [--mb 512] [--mode copy|clear|both] [--priority -7..7]   (test aid: GPU contention)
 //!   rift-recorder abi          (check the NVENC FFI layout against the C header values)
 #![cfg_attr(not(windows), allow(dead_code))]
 // GUI subsystem: started by the "Rift Recorder" task directly (no conhost wrapper), no console window ever appears, and
@@ -84,6 +85,19 @@ fn main() {
                 .map_err(|e| e.to_string()),
             None => Err("usage: rift-recorder recover <file.mp4.part>".into()),
         },
+        // repair a recording made before 2026-12-10 whose video decode times ignored skipped ticks (froze in review)
+        "retime" => match (args.get(1), args.get(2)) {
+            (Some(src), Some(dst)) => rift_mux::clip::retime(std::path::Path::new(src), std::path::Path::new(dst))
+                .map(|r| match r {
+                    None => println!("{{\"retimed\":false,\"why\":\"video decode times already match\"}}"),
+                    Some(i) => println!(
+                        "{{\"retimed\":true,\"max_offset_before_s\":{:.3},\"max_offset_after_s\":{:.3},\"video_s_before\":{:.2},\"video_s_after\":{:.2},\"bytes\":{}}}",
+                        i.max_offset_before, i.max_offset_after, i.video_secs_before, i.video_secs_after, i.bytes
+                    ),
+                })
+                .map_err(|e| e.to_string()),
+            _ => Err("usage: rift-recorder retime <in.mp4> <out.mp4>".into()),
+        },
         "abi" => rift_encode::ffi::layout::check().map(|n| println!("NVENC FFI layout: {n} values match the C header")),
         #[cfg(windows)]
         "record" => {
@@ -95,11 +109,24 @@ fn main() {
                 audio: !args.iter().any(|a| a == "--no-audio"),
                 no_cursor: args.iter().any(|a| a == "--no-cursor"),
                 exe: arg(&args, "--exe"),
+                settings: arg(&args, "--settings"),
             };
-            record::run(o)
+            arg(&args, "--size").map_or(Ok(()), |sz| testsrc::set_size(&sz)).and_then(|_| record::run(o))
         }
         #[cfg(windows)]
-        "testsrc" => testsrc::run_window(arg(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(10.0), None, args.iter().any(|a| a == "--click")),
+        "testsrc" => {
+            arg(&args, "--size")
+                .map_or(Ok(()), |sz| testsrc::set_size(&sz))
+                .and_then(|_| testsrc::run_window(arg(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(10.0), None, args.iter().any(|a| a == "--click")))
+        }
+        // test aid: keep the GPU busy from a second process (see testsrc::gpu_load)
+        #[cfg(windows)]
+        "gpuload" => testsrc::gpu_load(
+            arg(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(30.0),
+            arg(&args, "--mb").and_then(|s| s.parse().ok()).unwrap_or(512),
+            &arg(&args, "--mode").unwrap_or_else(|| "both".into()),
+            arg(&args, "--priority").and_then(|s| s.parse().ok()).unwrap_or(0),
+        ),
         #[cfg(windows)]
         "tray" => app::run(&args),
         #[cfg(windows)]

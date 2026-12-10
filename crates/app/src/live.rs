@@ -29,6 +29,13 @@ pub const SUPPORTED_KEYS: &[&str] = &[
     "video.fps",
     "video.keyframeSeconds",
     "video.captureCursor",
+    "video.dynamic.enabled",
+    "video.dynamic.steps",
+    "video.dynamic.triggerSeconds",
+    "video.dynamic.recoverSeconds",
+    "video.dynamic.fastPreset",
+    "video.dynamic.lowHeight",
+    "video.dynamic.lowFps",
     "audio.spotifyExe",
     "audio.discordExe",
     "audio.micInMix",
@@ -80,6 +87,14 @@ fn reset(s: &mut Settings, field: &str) -> bool {
         "video.fps" => s.video.fps = d.video.fps,
         "video.keyframeSeconds" => s.video.keyframe_seconds = d.video.keyframe_seconds,
         "video.captureCursor" => s.video.capture_cursor = d.video.capture_cursor,
+        "video.dynamic.enabled" => s.video.dynamic.enabled = d.video.dynamic.enabled,
+        "video.dynamic.steps" => s.video.dynamic.steps = d.video.dynamic.steps,
+        "video.dynamic.triggerSeconds" => s.video.dynamic.trigger_seconds = d.video.dynamic.trigger_seconds,
+        "video.dynamic.recoverSeconds" => s.video.dynamic.recover_seconds = d.video.dynamic.recover_seconds,
+        "video.dynamic.fastPreset" => s.video.dynamic.fast_preset = d.video.dynamic.fast_preset,
+        "video.dynamic.lowHeight" => s.video.dynamic.low_height = d.video.dynamic.low_height,
+        "video.dynamic.lowFps" => s.video.dynamic.low_fps = d.video.dynamic.low_fps,
+        "video.dynamic.forceLevel" => s.video.dynamic.force_level = d.video.dynamic.force_level,
         "audio.spotifyExe" => s.audio.spotify_exe = d.audio.spotify_exe,
         "audio.discordExe" => s.audio.discord_exe = d.audio.discord_exe,
         _ => return false,
@@ -224,7 +239,8 @@ pub fn unknown_keys(s: &Settings) -> Vec<String> {
             }
         }
     }
-    out.retain(|k| !RETIRED_KEYS.contains(&k.as_str()));
+    // forceLevel (test only, never written by default) is honoured but absent from the default settings' JSON
+    out.retain(|k| !RETIRED_KEYS.contains(&k.as_str()) && k != "video.dynamic.forceLevel");
     out
 }
 
@@ -580,5 +596,580 @@ mod live_key_tests {
         w.retry();
         assert!(w.changed() && !w.changed());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Dynamic quality (`video.dynamic`): the overload rule, the step ladder and its controller. Pure (no Windows, no encoder):
+/// record.rs feeds it one `Second` of numbers per recording second and carries out the `Move` it returns.
+pub mod dynamic {
+    use rift_core::settings::Dynamic;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Step {
+        /// NVENC preset P5 -> `fastPreset` (nvEncReconfigureEncoder): invisible to the viewer, the cheapest step
+        Preset,
+        /// capture scaled to `lowHeight` on the GPU (rift_capture::Scaler), the encoder reconfigured to that size, the muxer switched
+        Resolution,
+        /// encode every Nth tick, evenly: `lowFps` instead of `fps`
+        Framerate,
+    }
+
+    impl Step {
+        pub fn name(self) -> &'static str {
+            match self {
+                Step::Preset => "preset",
+                Step::Resolution => "resolution",
+                Step::Framerate => "framerate",
+            }
+        }
+    }
+
+    /// The numbers of one recording second that decide whether the recorder is overloaded.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Second {
+        /// the output frame rate in force this second (fps, or lowFps at the framerate step)
+        pub fps: i64,
+        /// ticks skipped by the pacing loop (it fell > 100 ms behind)
+        pub dropped: u64,
+        /// scheduled encode ticks that started > 1 ms late
+        pub late: u64,
+        /// median wall time of encode() this second, ms (slot wait + copy + map + submit)
+        pub enc_p50_ms: f64,
+        /// distinct frames the capture delivered this second
+        pub captured: u64,
+        /// encoded frames that were the same captured picture as the one before
+        pub repeats: u64,
+        /// the game is in progress (see `judging_starvation`): only then can a starved capture count as overload
+        pub in_game: bool,
+    }
+
+    /// After this many recording seconds the capture-starvation clause counts even if the game clock never came
+    /// (Live Client API down): the fallback of `judging_starvation`.
+    pub const STARVATION_FALLBACK_S: i64 = 180;
+
+    /// Does clause 4 (starved capture) count in this recording second? Only once the game is in progress: League's loading
+    /// screen draws 1-26 frames/s (2026-12-10: it stepped the ladder down at t=1-3 s for nothing), while a real overload
+    /// starves the capture all game long (Dec 9: 37-51/s from second 0), so "wait for a healthy second" would miss that;
+    /// the game clock (`Host::game_clock_started`, set at the League detector's ZeroAt) is the signal. `clock_started` =
+    /// the session's in_game flag (true from the start for Fortnite and the `record` command); `rec_secs` = recording
+    /// seconds done; after STARVATION_FALLBACK_S the clause counts regardless.
+    pub fn judging_starvation(clock_started: bool, rec_secs: i64) -> bool {
+        clock_started || rec_secs >= STARVATION_FALLBACK_S
+    }
+
+    /// THE OVERLOAD RULE. A recording second is OVERLOADED if ANY of these holds (f = the output fps in force):
+    ///   1. dropped > 0                      (the loop skipped ticks: it was > 100 ms behind)
+    ///   2. late > f / 4                     (more than a quarter of the encode ticks started > 1 ms late)
+    ///   3. encode p50 > 500 / f ms          (encode() took more than half a frame interval at the median: 8.3 ms at 60 fps;
+    ///                                        a normal game measures 0.4 ms, the contended game 18 ms)
+    ///   4. in_game && captured < f && repeats > f / 3
+    ///                                       (the capture delivered fewer distinct frames than the output rate AND more than a
+    ///                                        third of the encoded frames were repeats)
+    /// otherwise it is HEALTHY. (Integer division as written, f / 4 and f / 3 round down.) Returns the reasons that hold,
+    /// with their numbers, empty = healthy.
+    pub fn overload_reasons(s: &Second) -> Vec<String> {
+        let f = s.fps.max(1);
+        let mut r = Vec::new();
+        if s.dropped > 0 {
+            r.push(format!("{} ticks dropped", s.dropped));
+        }
+        if s.late as i64 > f / 4 {
+            r.push(format!("{} late ticks (> {})", s.late, f / 4));
+        }
+        if s.enc_p50_ms > 500.0 / f as f64 {
+            r.push(format!("encode p50 {:.1} ms (> {:.1})", s.enc_p50_ms, 500.0 / f as f64));
+        }
+        if s.in_game && (s.captured as i64) < f && s.repeats as i64 > f / 3 {
+            r.push(format!("{} captured < {f} with {} repeats (> {})", s.captured, s.repeats, f / 3));
+        }
+        r
+    }
+
+    /// Which steps this recording's ladder has, and why the others are left out.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Plan {
+        /// the ladder in order: level n (n >= 1) has the first n steps applied
+        pub steps: Vec<Step>,
+        /// one line per step that was asked for and is not available
+        pub notes: Vec<String>,
+    }
+
+    /// `resolution_wired`: can the recording do the resolution step (record.rs passes true once the scaler and the encoder's
+    /// low-size input pool exist; false when creating them failed, which then shows as a note). The step is also left out,
+    /// with a note, when the capture is not taller than `lowHeight`.
+    pub fn plan(d: &Dynamic, fps: i64, capture_h: u32, resolution_wired: bool) -> Plan {
+        let mut p = Plan { steps: Vec::new(), notes: Vec::new() };
+        if !d.enabled {
+            return p;
+        }
+        for name in d.ladder_steps() {
+            match name {
+                "preset" => p.steps.push(Step::Preset),
+                "resolution" => {
+                    if !resolution_wired {
+                        p.notes.push("resolution step not available yet".into());
+                    } else if capture_h as i64 <= d.low_height {
+                        p.notes.push(format!("resolution step skipped: the capture is {capture_h} high, not above {}", d.low_height));
+                    } else {
+                        p.steps.push(Step::Resolution);
+                    }
+                }
+                "framerate" => {
+                    if d.low_fps >= fps {
+                        p.notes.push(format!("framerate step skipped: lowFps {} is not below fps {fps}", d.low_fps));
+                    } else {
+                        p.steps.push(Step::Framerate);
+                    }
+                }
+                _ => {}
+            }
+        }
+        p
+    }
+
+    /// The coded size of the resolution step: height `low_h` (even, never above the capture), width keeping the capture's aspect
+    /// (even, rounded to nearest). 2560x1440 at 1080 -> 1920x1080; 3440x1440 -> 2580x1080; 1920x1200 at 1080 -> 1728x1080.
+    pub fn low_size(cap_w: u32, cap_h: u32, low_h: u32) -> (u32, u32) {
+        let h = (low_h.min(cap_h) & !1).max(2);
+        let w = ((cap_w as u64 * h as u64 + cap_h as u64 / 2) / cap_h.max(1) as u64) as u32;
+        ((w & !1).clamp(2, cap_w.max(2) & !1), h)
+    }
+
+    /// Orders the muxer's `switch_video` against the video packets. Every encoded packet carries the configuration generation
+    /// it was coded under (`EncodedPacket::config_gen`); packets reach the muxer in decode order through a queue (audio sync
+    /// holds them back), so the switch is not made when the encoder is reconfigured but right before the first packet of the
+    /// new generation is written. That makes the two invariants structural: packets drained from the old size are written
+    /// before the switch (they come first in decode order and carry the old generation), and the first packet after it is an
+    /// IDR of the new size (checked here, so a violation is an error and not a corrupt file).
+    #[derive(Debug, Default)]
+    pub struct SwitchGate {
+        written_gen: u32,
+    }
+
+    impl SwitchGate {
+        /// Call before every video packet write. Ok(Some(gen)) = call `switch_video` with the configuration of `gen` first;
+        /// Ok(None) = just write. Err = the stream is out of order (a generation went backwards, or a new generation starts
+        /// with a non-IDR); nothing is changed then.
+        pub fn before_write(&mut self, gen: u32, keyframe: bool) -> Result<Option<u32>, String> {
+            if gen < self.written_gen {
+                return Err(format!("video packet of configuration {gen} after one of {}", self.written_gen));
+            }
+            if gen == self.written_gen {
+                return Ok(None);
+            }
+            if !keyframe {
+                return Err(format!("the first video packet of configuration {gen} is not an IDR"));
+            }
+            self.written_gen = gen;
+            Ok(Some(gen))
+        }
+    }
+
+    impl Plan {
+        pub fn has(&self, level: usize, s: Step) -> bool {
+            self.steps.iter().take(level).any(|x| *x == s)
+        }
+
+        /// "level 2 (preset p2 + 1920x1080)": `low` = the coded size of the resolution step, when known
+        pub fn describe_size(&self, level: usize, d: &Dynamic, low: Option<(u32, u32)>) -> String {
+            if level == 0 {
+                return "level 0 (full quality)".into();
+            }
+            let parts: Vec<String> = self
+                .steps
+                .iter()
+                .take(level)
+                .map(|s| match s {
+                    Step::Preset => format!("preset {}", d.fast_preset),
+                    Step::Resolution => low.map_or_else(|| format!("{}p", d.low_height), |(w, h)| format!("{w}x{h}")),
+                    Step::Framerate => format!("{} fps", d.low_fps),
+                })
+                .collect();
+            format!("level {level} ({})", parts.join(" + "))
+        }
+    }
+
+    /// Encode this tick? At the framerate step the output rate is `low` of `fps` ticks, spread evenly by the absolute tick
+    /// index (stateless: a pacing skip cannot move the pattern). 60 -> 30: every 2nd tick; 60 -> 24: gaps 3,2,3,2,3.
+    pub fn encode_tick(i: i64, fps: i64, low: i64, framerate_step: bool) -> bool {
+        !framerate_step || (i * low).div_euclid(fps) != ((i - 1) * low).div_euclid(fps)
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Change {
+        /// recording second at which it happened
+        pub t: i64,
+        pub from: usize,
+        pub to: usize,
+        pub why: String,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Move {
+        Down,
+        Up,
+    }
+
+    /// The controller: counts overloaded / healthy seconds and says when to step.
+    /// Step down one level after `trigger` consecutive overloaded seconds, up one after `recover` consecutive healthy seconds.
+    /// The second right after a change is not judged (the change itself costs a hiccup). Beyond the contract: a step up that
+    /// is followed by a step down within 60 s doubles the healthy seconds needed for the next step up (x2 per failed try, at
+    /// most x16 and never above 600 s), so a load that stays (Discord Go Live) is not retried every 30 s.
+    #[derive(Debug)]
+    pub struct Ladder {
+        pub max_level: usize,
+        pub level: usize,
+        trigger: i64,
+        recover: i64,
+        frozen: bool,
+        over: i64,
+        healthy: i64,
+        settle: i64,
+        backoff: u32,
+        last_up: Option<i64>,
+        secs: i64,
+        pub seconds_per_level: Vec<i64>,
+        pub changes: Vec<Change>,
+    }
+
+    impl Ladder {
+        /// `force`: pin the ladder at this level for good (test only); clamped to the top.
+        pub fn new(max_level: usize, trigger: i64, recover: i64, force: Option<i64>) -> Ladder {
+            let level = force.map_or(0, |f| (f.max(0) as usize).min(max_level));
+            Ladder {
+                max_level,
+                level,
+                trigger,
+                recover,
+                frozen: force.is_some() || max_level == 0,
+                over: 0,
+                healthy: 0,
+                settle: 0,
+                backoff: 0,
+                last_up: None,
+                secs: 0,
+                seconds_per_level: vec![0; max_level + 1],
+                changes: Vec::new(),
+            }
+        }
+
+        /// healthy seconds needed for the next step up
+        pub fn recover_needed(&self) -> i64 {
+            (self.recover << self.backoff).min(600).max(self.recover)
+        }
+
+        /// One recording second (`covered` > 1 when the loop skipped over seconds: they count as `covered` seconds that all
+        /// were like this one). `reasons` = `overload_reasons` of it. Returns the step to take (the caller applies it, then
+        /// calls `confirm` or `cancel`).
+        pub fn on_second(&mut self, reasons: &[String], covered: i64) -> Option<Move> {
+            let covered = covered.max(1);
+            for _ in 0..covered {
+                self.secs += 1;
+                self.seconds_per_level[self.level] += 1;
+            }
+            if self.frozen {
+                return None;
+            }
+            if self.settle > 0 {
+                self.settle -= 1;
+                return None;
+            }
+            if !reasons.is_empty() {
+                self.healthy = 0;
+                self.over += covered;
+                if self.over >= self.trigger && self.level < self.max_level {
+                    return Some(Move::Down);
+                }
+            } else {
+                self.over = 0;
+                self.healthy += covered;
+                if self.level > 0 && self.healthy >= self.recover_needed() {
+                    return Some(Move::Up);
+                }
+            }
+            None
+        }
+
+        /// The caller carried the move out.
+        pub fn confirm(&mut self, mv: Move, why: String) {
+            let from = self.level;
+            match mv {
+                Move::Down => {
+                    self.level += 1;
+                    self.backoff = match self.last_up {
+                        Some(t) if self.secs - t < 60 => (self.backoff + 1).min(4),
+                        _ => 0,
+                    };
+                }
+                Move::Up => {
+                    self.level -= 1;
+                    self.last_up = Some(self.secs);
+                }
+            }
+            self.over = 0;
+            self.healthy = 0;
+            self.settle = 1;
+            self.changes.push(Change { t: self.secs, from, to: self.level, why });
+        }
+
+        /// The caller could not carry the move out (the encoder refused): stay, and stop moving for this recording.
+        pub fn cancel(&mut self) {
+            self.frozen = true;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sec(fps: i64) -> Second {
+            Second { fps, dropped: 0, late: 0, enc_p50_ms: 0.4, captured: 150, repeats: 2, in_game: true }
+        }
+
+        #[test]
+        fn the_rule_each_clause_alone() {
+            assert!(overload_reasons(&sec(60)).is_empty(), "a normal second is healthy");
+            let mut s = sec(60);
+            s.dropped = 1;
+            assert_eq!(overload_reasons(&s).len(), 1);
+            let mut s = sec(60);
+            s.late = 15;
+            assert!(overload_reasons(&s).is_empty(), "late must exceed fps/4 = 15");
+            s.late = 16;
+            assert_eq!(overload_reasons(&s).len(), 1);
+            let mut s = sec(60);
+            s.enc_p50_ms = 8.3;
+            assert!(overload_reasons(&s).is_empty());
+            s.enc_p50_ms = 8.4;
+            assert_eq!(overload_reasons(&s).len(), 1);
+            // at 30 fps the median limit is 16.7 ms
+            let mut s = sec(30);
+            s.enc_p50_ms = 16.0;
+            assert!(overload_reasons(&s).is_empty());
+            s.enc_p50_ms = 17.0;
+            assert_eq!(overload_reasons(&s).len(), 1);
+            // starved capture: both halves needed
+            let mut s = sec(60);
+            s.captured = 45;
+            s.repeats = 20;
+            assert!(overload_reasons(&s).is_empty(), "repeats must exceed fps/3 = 20");
+            s.repeats = 21;
+            assert_eq!(overload_reasons(&s).len(), 1);
+            s.captured = 60;
+            assert!(overload_reasons(&s).is_empty(), "captured >= fps: not starved");
+        }
+
+        #[test]
+        fn starvation_only_counts_in_game_the_other_clauses_always() {
+            // the loading screen of 2026-12-10: captured 1 and 26 with repeats: healthy before the game clock
+            let mut s = sec(60);
+            s.in_game = false;
+            for (c, r) in [(1u64, 59u64), (26, 34)] {
+                s.captured = c;
+                s.repeats = r;
+                assert!(overload_reasons(&s).is_empty(), "captured {c}: not judged before the game starts");
+                s.in_game = true;
+                assert_eq!(overload_reasons(&s).len(), 1, "captured {c}: judged in game");
+                s.in_game = false;
+            }
+            // dropped / late / encode time count from the first second
+            s.dropped = 1;
+            s.late = 16;
+            s.enc_p50_ms = 9.0;
+            assert_eq!(overload_reasons(&s).len(), 3);
+        }
+
+        #[test]
+        fn starvation_fallback_after_180_s() {
+            assert!(!judging_starvation(false, 0) && !judging_starvation(false, 179));
+            assert!(judging_starvation(false, 180) && judging_starvation(false, 1502));
+            assert!(judging_starvation(true, 0), "Fortnite / the record command: from the start");
+        }
+
+        #[test]
+        fn the_contended_game_second_is_overloaded_on_every_clause() {
+            // seconds from the Dec 9 game: ticks 42, captured 45, repeats 23, late 35, dropped 17, enc p50 18 ms
+            let s = Second { fps: 60, dropped: 17, late: 35, enc_p50_ms: 18.0, captured: 45, repeats: 23, in_game: true };
+            assert_eq!(overload_reasons(&s).len(), 4);
+        }
+
+        #[test]
+        fn ladder_steps_down_after_trigger_and_up_after_recover() {
+            let mut l = Ladder::new(2, 3, 30, None);
+            let bad = vec!["x".to_string()];
+            assert_eq!(l.on_second(&bad, 1), None);
+            assert_eq!(l.on_second(&bad, 1), None);
+            assert_eq!(l.on_second(&bad, 1), Some(Move::Down));
+            l.confirm(Move::Down, "t".into());
+            assert_eq!(l.level, 1);
+            // the second after a change is not judged
+            assert_eq!(l.on_second(&bad, 1), None);
+            assert_eq!(l.on_second(&bad, 1), None);
+            assert_eq!(l.on_second(&bad, 1), None);
+            assert_eq!(l.on_second(&bad, 1), Some(Move::Down));
+            l.confirm(Move::Down, "t".into());
+            assert_eq!(l.level, 2);
+            // at the top: no further move however long it stays overloaded
+            for _ in 0..20 {
+                assert_eq!(l.on_second(&bad, 1), None);
+            }
+            // recovery: 30 consecutive healthy seconds (the first after the change is settle)
+            let mut up_at = None;
+            for k in 1..=40 {
+                if l.on_second(&[], 1) == Some(Move::Up) {
+                    up_at = Some(k);
+                    break;
+                }
+            }
+            assert!(up_at.unwrap() >= 30 && up_at.unwrap() <= 32, "{up_at:?}");
+            l.confirm(Move::Up, "t".into());
+            assert_eq!(l.level, 1);
+            assert_eq!(l.changes.len(), 3);
+        }
+
+        #[test]
+        fn one_good_second_resets_the_overload_count_and_vice_versa() {
+            let mut l = Ladder::new(2, 3, 30, None);
+            let bad = vec!["x".to_string()];
+            for _ in 0..10 {
+                assert_eq!(l.on_second(&bad, 1), None);
+                assert_eq!(l.on_second(&bad, 1), None);
+                assert_eq!(l.on_second(&[], 1), None);
+            }
+            assert_eq!(l.level, 0, "never three in a row");
+        }
+
+        #[test]
+        fn skipped_seconds_count_as_overloaded_seconds() {
+            let mut l = Ladder::new(2, 3, 30, None);
+            assert_eq!(l.on_second(&["dropped".to_string()], 3), Some(Move::Down));
+            assert_eq!(l.seconds_per_level, vec![3, 0, 0]);
+        }
+
+        #[test]
+        fn a_failed_step_up_makes_the_next_try_wait_longer() {
+            let mut l = Ladder::new(1, 3, 30, None);
+            let bad = vec!["x".to_string()];
+            let round = |l: &mut Ladder, needed: i64| {
+                // overloaded until down
+                while l.on_second(&bad, 1) != Some(Move::Down) {}
+                l.confirm(Move::Down, "d".into());
+                let mut n = 0;
+                loop {
+                    n += 1;
+                    if l.on_second(&[], 1) == Some(Move::Up) {
+                        break;
+                    }
+                    assert!(n < 1000);
+                }
+                assert!((needed..=needed + 1).contains(&n), "needed {needed} healthy seconds, took {n}");
+                l.confirm(Move::Up, "u".into());
+            };
+            round(&mut l, 30);
+            assert_eq!(l.recover_needed(), 30);
+            // overloaded again right after the step up: the recovery after that wants 60, then 120
+            round(&mut l, 60);
+            assert_eq!(l.recover_needed(), 60);
+            round(&mut l, 120);
+            assert_eq!(l.recover_needed(), 120);
+        }
+
+        #[test]
+        fn force_pins_the_level_and_clamps() {
+            let mut l = Ladder::new(2, 3, 30, Some(1));
+            assert_eq!(l.level, 1);
+            for _ in 0..50 {
+                assert_eq!(l.on_second(&["x".to_string()], 1), None);
+            }
+            assert_eq!(Ladder::new(2, 3, 30, Some(3)).level, 2, "forceLevel beyond the ladder = its top");
+            assert_eq!(Ladder::new(2, 3, 30, Some(0)).level, 0);
+            assert_eq!(Ladder::new(0, 3, 30, None).on_second(&["x".to_string()], 1), None, "no steps: nothing to do");
+        }
+
+        #[test]
+        fn plan_leaves_out_what_is_not_available_and_says_why() {
+            // the default ladder has no resolution step (opt-in since 2026-12-10)
+            let p = plan(&Dynamic::default(), 60, 1440, true);
+            assert_eq!((p.steps, p.notes.len()), (vec![Step::Preset, Step::Framerate], 0));
+            let mut d = Dynamic::default();
+            d.steps = rift_core::settings::DYNAMIC_STEPS.iter().map(|s| s.to_string()).collect();
+            let p = plan(&d, 60, 1440, false);
+            assert_eq!(p.steps, vec![Step::Preset, Step::Framerate]);
+            assert_eq!(p.notes, vec!["resolution step not available yet"]);
+            assert_eq!(plan(&d, 60, 1440, true).describe_size(2, &d, Some((1920, 1080))), "level 2 (preset p2 + 1920x1080)");
+            let p = plan(&d, 60, 1440, true);
+            assert_eq!(p.steps, vec![Step::Preset, Step::Resolution, Step::Framerate]);
+            let p = plan(&d, 60, 1080, true);
+            assert_eq!(p.steps, vec![Step::Preset, Step::Framerate]);
+            assert!(p.notes[0].contains("not above 1080"));
+            let p = plan(&d, 30, 1440, true);
+            assert!(!p.steps.contains(&Step::Framerate) && p.notes.iter().any(|n| n.contains("not below fps 30")));
+            let mut off = Dynamic::default();
+            off.enabled = false;
+            assert!(plan(&off, 60, 1440, true).steps.is_empty());
+            let mut some = Dynamic::default();
+            some.steps = vec!["framerate".into()];
+            assert_eq!(plan(&some, 60, 1440, true).steps, vec![Step::Framerate]);
+            let p = plan(&d, 60, 1440, true);
+            assert_eq!(p.describe_size(0, &d, None), "level 0 (full quality)");
+            assert_eq!(p.describe_size(2, &d, None), "level 2 (preset p2 + 1080p)");
+            assert!(p.has(1, Step::Preset) && !p.has(1, Step::Framerate) && p.has(3, Step::Framerate));
+        }
+
+        #[test]
+        fn low_size_keeps_the_aspect_and_is_even() {
+            assert_eq!(low_size(2560, 1440, 1080), (1920, 1080));
+            assert_eq!(low_size(2560, 1440, 720), (1280, 720));
+            assert_eq!(low_size(3440, 1440, 1080), (2580, 1080));
+            assert_eq!(low_size(1920, 1200, 1080), (1728, 1080));
+            assert_eq!(low_size(2562, 1442, 1080), (1918, 1080)); // odd-ish capture: still even
+            let (w, h) = low_size(1366, 768, 720);
+            assert!(w % 2 == 0 && h % 2 == 0 && h == 720 && w <= 1366);
+            assert_eq!(low_size(1280, 720, 1080), (1280, 720), "never above the capture");
+        }
+
+        #[test]
+        fn switch_gate_orders_the_switch_before_the_first_new_idr() {
+            // decode order as the encoder delivers it around a 1440p -> 1080p reconfigure: old-size packets drained by the
+            // reconfigure (generation 0, incl. non-IDR), then the new IDR (generation 1) and its followers
+            let stream = [(0, true), (0, false), (0, false), (1, true), (1, false), (1, false), (2, true), (2, false)];
+            let mut g = SwitchGate::default();
+            let mut written: Vec<String> = Vec::new();
+            for (i, (gen, key)) in stream.iter().enumerate() {
+                if let Some(to) = g.before_write(*gen, *key).unwrap() {
+                    written.push(format!("switch {to}"));
+                }
+                written.push(format!("pkt{i}"));
+            }
+            assert_eq!(written.join(","), "pkt0,pkt1,pkt2,switch 1,pkt3,pkt4,pkt5,switch 2,pkt6,pkt7");
+        }
+
+        #[test]
+        fn switch_gate_refuses_a_new_generation_that_starts_with_a_non_idr_or_goes_backwards() {
+            let mut g = SwitchGate::default();
+            assert_eq!(g.before_write(0, true), Ok(None));
+            assert!(g.before_write(1, false).unwrap_err().contains("not an IDR"));
+            // the refusal changed nothing: the IDR is still accepted as the switch point
+            assert_eq!(g.before_write(1, true), Ok(Some(1)));
+            assert!(g.before_write(0, true).is_err(), "an old-size packet after the switch is out of order");
+            assert_eq!(g.before_write(1, false), Ok(None));
+        }
+
+        #[test]
+        fn framerate_ticks_are_even() {
+            let pick = |fps, low, n| (0..n).filter(|i| encode_tick(*i, fps, low, true)).collect::<Vec<i64>>();
+            assert_eq!(pick(60, 30, 8), vec![0, 2, 4, 6]);
+            assert_eq!(pick(60, 24, 10), vec![0, 3, 5, 8]);
+            assert_eq!(pick(60, 20, 7), vec![0, 3, 6]);
+            assert!((0..100).all(|i| encode_tick(i, 60, 30, false)), "not at the step: every tick");
+            // exactly `low` ticks per `fps` ticks, whatever the starting second
+            for start in [0i64, 7, 123_457] {
+                assert_eq!((start..start + 60).filter(|i| encode_tick(*i, 60, 24, true)).count(), 24);
+                assert_eq!((start..start + 60).filter(|i| encode_tick(*i, 60, 45, true)).count(), 45);
+            }
+            // gaps are the two neighbouring integers
+            let t = pick(60, 24, 600);
+            assert!(t.windows(2).all(|w| (2..=3).contains(&(w[1] - w[0]))));
+        }
     }
 }

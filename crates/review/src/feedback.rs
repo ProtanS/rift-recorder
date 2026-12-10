@@ -32,7 +32,7 @@ pub struct Sources {
 /// the file - unknown keys, `integrations.alertCommand` (it can hold a webhook token) - is left out.
 const SETTINGS_WHITELIST: &[(&str, &[&str])] = &[
     ("recording", &["enabled", "games", "home", "leagueFolder", "championCapGB", "fortniteCapGB", "unrankedKeep", "recordQueues", "trimLoadingScreen"]),
-    ("video", &["cq", "maxMbps", "fps", "keyframeSeconds", "captureCursor"]),
+    ("video", &["cq", "maxMbps", "fps", "keyframeSeconds", "captureCursor", "dynamic"]),
     ("audio", &["spotifyExe", "discordExe", "micInMix"]),
     ("integrations", &["fpsLog"]),
     ("updates", &["auto"]),

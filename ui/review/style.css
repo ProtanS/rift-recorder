@@ -1521,3 +1521,40 @@ table.lead td.k { width: 64px; }
 .cf-ev .tx { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cf-ev .tag { color: var(--tx3); font-size: 12px; }
 .cf-more { font-size: 12px; color: var(--tx3); padding: 2px 6px; }
+
+/* ================= DESIGN GATE FIXES (2026-12-10): what clumped at Jason's 1280x1003 window, 5 audio tracks ================= */
+/* control row: items keep their natural width (no squeezing the time onto two lines); when they don't all fit, app.js
+   fitTransport() gives the audio picker its own second row and sets the stage's --ctlh to the row's real height */
+.transport > * { flex-shrink: 0; }
+.transport > .tgrow { flex: 1 1 0; min-width: 0; }
+.ttime { white-space: nowrap; min-width: calc(15ch + 16px); }      /* "13:10.0 / 24:55" on one line, same width paused or playing */
+.seg { flex-wrap: nowrap; }
+.segb .box { margin: 0 1px; }                                       /* 12 px like the speaker icon: switching a track never changes the row's width */
+.transport.fit .aread { display: none; }
+.transport.two { height: auto; flex-wrap: wrap; align-content: center; row-gap: 6px; padding: 4px 0 7px; }
+.transport.two > .audio { order: 10; flex: 1 0 100%; padding-left: 2px; }
+.transport.two .audio > .lbl-caps { display: inline; }
+.transport.two .aread { display: inline-flex; }
+/* "LEAD VS ..." table: the row label keeps its room ("GOLD" touched "+1,030"); the value column stays aligned */
+table.lead td.k { white-space: nowrap; padding-right: 10px; }
+table.lead .dv { width: auto; min-width: 58px; }
+table.lead td .raw { margin-left: 6px; margin-right: 10px; }
+table.lead td:last-child .raw { margin-right: 0; }
+/* the "x2" count of a "They took" marker sat 1 px into the Notes row, under a note: kept inside its own row */
+.tl3 .mk.obj.theirs .n { transform: translateY(calc(-50% - 2px)); }
+/* the stand-in for full screen where the browser refuses it (headless tests): the real full screen shows only the player,
+   so the caption bar under it is hidden too (its buttons were measurable under the game header) */
+.app:has(.player.pseudo) > .titlebar { visibility: hidden; }
+/* short windows (1366x768, 1280x760): the timeline's fixed rows (22+32+32+22) plus the gold plot's 72 px minimum are 180 px,
+   more than the old 176 px floor, so the gold label column ran past the window's bottom edge ("±0" cut off). The floor now
+   holds them all, and when the gold row is short its "vs <opponent>" line (also on the You button) gives way to the value */
+@media (max-height: 1100px) { :root { --tlmin: clamp(184px, 18vh, 260px); } }
+.tl3 .curve-label.g3 { container-type: size; }
+@container (max-height: 96px) { .g3 .gsub { display: none; } }
+/* game header: wide numbers ("11 / 2 / 15  8.54") squeezed their column and "CS / MIN" broke onto two lines; the numbers
+   keep their width, the name column gives way, and its sub-line breaks between its two parts, never inside one */
+.gh-nums { flex: none; }
+.gh-nums .l { white-space: nowrap; }
+.gh-names { flex: 1 1 auto; }
+.gh-sub { display: flex; flex-wrap: wrap; column-gap: 4px; white-space: normal; }
+.gh-sub > span { white-space: nowrap; }

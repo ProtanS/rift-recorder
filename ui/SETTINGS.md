@@ -35,6 +35,31 @@ video (NVENC H.264, applies from the next game):
 - `fps`: 60 → 30 | 60
 - `keyframeSeconds`: 1 → 1..4
 - `captureCursor`: true (draw the mouse cursor into the recording)
+- `dynamic` (object, "Dynamic quality" in the panel; read when a game starts, a game keeps what it started with): when
+  something else competes for the GPU (Discord Go Live, a stream, 2026-12-09: the file came out at ~15 fps) the recorder
+  steps down a ladder instead of skipping frames in bursts, and back up when it recovers. Level 0 = full quality; each
+  enabled step adds one level, cheapest first, and a level keeps the steps below it. Every change is logged ("dynamic: down
+  at t=..., level 1 (preset p2) after 3 s overloaded: ...") and counted in the recording summary (`dynamic_changes`,
+  `seconds_per_level`).
+  - `enabled`: true
+  - `steps`: ["preset", "framerate"] → any subset of ["preset", "resolution", "framerate"], always taken in this order:
+    `preset` = the NVENC preset P5 → `fastPreset` (no visible change), `resolution` = the picture scaled down to `lowHeight`
+    on the GPU (opt-in, off by default: with audio tracks, Chromium playback stalled for good after a size switch in 2 of 3
+    test runs), `framerate` = encode every Nth tick, evenly (60 → `lowFps`)
+  - `triggerSeconds`: 3 → 1..30 (consecutive overloaded seconds before one step down; a second is overloaded when ticks were
+    dropped, more than a quarter were late, the encode p50 is over half a frame, or, once the game clock has started (or after
+    180 s), the capture delivered fewer than fps frames with more than fps/3 repeats: a loading screen draws few frames itself)
+  - `recoverSeconds`: 30 → 5..600 (consecutive healthy seconds before one step up; a step up that is followed by a step down
+    within 60 s doubles the next wait, at most x16 and never over 600 s)
+  - `fastPreset`: "p2" → p1 | p2 | p3 | p4
+  - `lowHeight`: 1080 → 720..1440 (skipped when the capture is not taller)
+  - `lowFps`: 30 → 20..60 (skipped when not below `fps`)
+  - `forceLevel`: absent/null → 0..3. TEST ONLY, hidden in the panel, not written by default: start at this ladder level (a
+    number past the top = the top) and never move. Another test-only key, `injectOverload: [from_s, to_s]`, counts those
+    recording seconds as overloaded (`rift-recorder record --testsrc --settings FILE`).
+  An overloaded recording second is any of: ticks dropped; more than fps/4 late ticks; encode() median over half a frame
+  interval; capture delivered fewer distinct frames than fps while more than fps/3 encoded frames were repeats (exact rule:
+  `live::dynamic::overload_reasons`). A healthy second is none of those.
 audio (WASAPI process loopback):
 - `spotifyExe`: "Spotify.exe", `discordExe`: "Discord.exe" (process names for tracks 3 and 4)
 - `micInMix`: true

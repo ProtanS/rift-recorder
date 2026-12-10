@@ -16,7 +16,13 @@ pub struct Guid {
 }
 pub const CODEC_H264_GUID: Guid = Guid { data1: 0x6bc82762, data2: 0x4e63, data3: 0x4ca4, data4: [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf] };
 pub const PROFILE_H264_HIGH_GUID: Guid = Guid { data1: 0xe7cbc309, data2: 0x4f7a, data3: 0x4b89, data4: [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10] };
+pub const PRESET_P1_GUID: Guid = Guid { data1: 0xfc0a8d3e, data2: 0x45f8, data3: 0x4cf8, data4: [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf] };
+pub const PRESET_P2_GUID: Guid = Guid { data1: 0xf581cfb8, data2: 0x88d6, data3: 0x4381, data4: [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab] };
+pub const PRESET_P3_GUID: Guid = Guid { data1: 0x36850110, data2: 0x3a07, data3: 0x441f, data4: [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6] };
+pub const PRESET_P4_GUID: Guid = Guid { data1: 0x90a7b826, data2: 0xdf06, data3: 0x4862, data4: [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81] };
 pub const PRESET_P5_GUID: Guid = Guid { data1: 0x21c6e6b4, data2: 0x297a, data3: 0x4cba, data4: [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3] };
+pub const PRESET_P6_GUID: Guid = Guid { data1: 0x8e75c279, data2: 0x6299, data3: 0x4ab6, data4: [0x83, 0x02, 0x0b, 0x21, 0x5a, 0x33, 0x5c, 0xf5] };
+pub const PRESET_P7_GUID: Guid = Guid { data1: 0x84848c12, data2: 0x6f71, data3: 0x4c13, data4: [0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74] };
 
 // ---- versions: NVENCAPI_STRUCT_VERSION(n) = NVENCAPI_VERSION | (n << 16) | (0x7 << 28); some also | 1 << 31
 pub const NVENCAPI_MAJOR: u32 = 13;
@@ -37,6 +43,7 @@ pub const REGISTER_RESOURCE_VER: u32 = struct_ver(5);
 pub const CREATE_BITSTREAM_BUFFER_VER: u32 = struct_ver(1);
 pub const SEQUENCE_PARAM_PAYLOAD_VER: u32 = struct_ver(1);
 pub const RC_PARAMS_VER: u32 = struct_ver(1);
+pub const RECONFIGURE_PARAMS_VER: u32 = struct_ver(2) | (1 << 31);
 
 // ---- enums / constants
 pub const NV_ENC_SUCCESS: i32 = 0;
@@ -62,6 +69,8 @@ pub const H264_BIT_OUTPUT_AUD: u32 = 6;
 pub const H264_BIT_DISABLE_SPSPPS: u32 = 7;
 pub const H264_BIT_REPEAT_SPSPPS: u32 = 12;
 pub const LOCK_BIT_DO_NOT_WAIT: u32 = 0;
+pub const RECONF_BIT_RESET_ENCODER: u32 = 0;
+pub const RECONF_BIT_FORCE_IDR: u32 = 1;
 
 // ---- structs
 #[repr(C)]
@@ -228,6 +237,16 @@ pub struct InitializeParams {
     pub reserved2: [Ptr; 64],
 }
 
+/// NV_ENC_RECONFIGURE_PARAMS: the new init parameters plus resetEncoder (bit 0) / forceIDR (bit 1).
+#[repr(C)]
+pub struct ReconfigureParams {
+    pub version: u32,
+    pub reserved: u32,
+    pub re_init: InitializeParams,
+    pub flags: u32,
+    pub reserved2: u32,
+}
+
 #[repr(C)]
 pub struct PresetConfig {
     pub version: u32,
@@ -387,6 +406,7 @@ pub mod slot {
     pub const OPEN_ENCODE_SESSION_EX: usize = 29;
     pub const REGISTER_RESOURCE: usize = 30;
     pub const UNREGISTER_RESOURCE: usize = 31;
+    pub const RECONFIGURE_ENCODER: usize = 32;
     pub const GET_LAST_ERROR_STRING: usize = 37;
     pub const GET_ENCODE_PRESET_CONFIG_EX: usize = 39;
 }

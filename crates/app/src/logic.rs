@@ -189,6 +189,10 @@ pub trait Host {
     fn game_pid(&mut self) -> Option<u32>;
     /// Is this game PROCESS still running? recorder.py stops on this (psutil.pid_exists), not on the window.
     fn game_alive(&mut self, pid: u32) -> bool;
+    /// The League game clock started (the detector's ZeroAt: the loading screen is over, the game is in progress). The host
+    /// tells the running recording session, whose dynamic-quality starvation rule only counts from here on. Never called for
+    /// a Fortnite recording (its session counts from the start).
+    fn game_clock_started(&mut self) {}
     /// Told once per tick whether a game process is known to run (background work waits for it).
     fn note_game(&mut self, _running: bool) {}
     fn client_open(&mut self) -> bool;
@@ -696,6 +700,7 @@ impl Supervisor {
                     if !self.rec.as_ref().map_or(false, |r| r.game == Game::League) => {}
                 Action::ZeroAt { offset_s } => {
                     h.log(&format!("game clock started {offset_s:.1}s into the recording"));
+                    h.game_clock_started();
                     if let Some(r) = self.rec.as_mut() {
                         r.zeroed = true;
                         r.pj.job.offset = Some(offset_s);
@@ -1014,6 +1019,7 @@ mod tests {
         fn_wants: Vec<bool>,
         statuses: Vec<(&'static str, Option<Game>)>,
         starts_game: Vec<Game>,
+        clock_started: u32,
     }
 
     impl Fake {
@@ -1105,6 +1111,9 @@ mod tests {
         fn note_game(&mut self, running: bool) {
             self.noted.push(running);
         }
+        fn game_clock_started(&mut self) {
+            self.clock_started += 1;
+        }
         fn discard_part(&mut self, job: &PendingJob) {
             self.discarded.push(job.part.clone());
         }
@@ -1195,12 +1204,14 @@ mod tests {
         h.rec_s = 10.0;
         step(&mut s, &mut h, 1.0);
         assert_eq!(h.jobs.last().unwrap().job.offset, None);
+        assert_eq!(h.clock_started, 0, "the loading screen is not the game");
         // clock running: 0:00 was 20 s of game time before rec_s 45
         h.game_time = Some(21.0);
         h.rec_s = 46.0;
         h.champs = VecDeque::from(vec![None, Some("Nidalee".into())]);
         step(&mut s, &mut h, 1.0);
         assert_eq!(h.jobs.last().unwrap().job.offset, Some(25.0));
+        assert_eq!(h.clock_started, 1, "ZeroAt tells the host once for a League recording");
         assert_eq!(h.jobs.last().unwrap().job.champ, None, "first lookup found nothing");
         step(&mut s, &mut h, 1.0);
         assert_eq!(h.calls.iter().filter(|c| *c == "champion").count(), 1, "retry waits CHAMP_RETRY_S");
@@ -1877,6 +1888,7 @@ mod tests {
         assert_eq!(h.finalised.len(), 0);
         let pj = h.jobs.last().unwrap();
         assert_eq!((pj.job.offset, pj.job.champ.clone()), (None, Some("Fortnite".into())), "no League clock or champion landed on it");
+        assert_eq!(h.clock_started, 0, "a Fortnite recording never gets the League game clock");
     }
 
     #[test]

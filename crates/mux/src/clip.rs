@@ -81,6 +81,8 @@ struct Table {
     lang: u16,
     /// tkhd width/height (16.16), copied for video.
     wh: [u8; 8],
+    /// sample_description_index (1-based) of every sample; empty = all 1 (the usual file has one sample entry).
+    sdi: Vec<u32>,
 }
 
 impl Table {
@@ -93,6 +95,9 @@ impl Table {
     fn pres(&self, ticks: i64) -> f64 {
         self.lead + (ticks - self.mt) as f64 / self.ts as f64
     }
+    fn sd(&self, i: usize) -> u32 {
+        self.sdi.get(i).copied().unwrap_or(1)
+    }
     fn is_sync(&self, i: usize) -> bool {
         match &self.sync {
             None => true,
@@ -101,7 +106,9 @@ impl Table {
     }
 }
 
-fn parse_stbl(stbl: &[BoxRef], file_len: u64) -> io::Result<(Vec<i64>, Vec<u32>, Vec<i32>, Vec<u32>, Vec<u64>, Option<Vec<u32>>)> {
+type Stbl = (Vec<i64>, Vec<u32>, Vec<i32>, Vec<u32>, Vec<u64>, Option<Vec<u32>>, Vec<u32>);
+
+fn parse_stbl(stbl: &[BoxRef], file_len: u64) -> io::Result<Stbl> {
     let need = |t: &[u8; 4]| find(stbl, t).map(|b| b.payload).ok_or_else(|| err(format!("no {} box", String::from_utf8_lossy(t))));
     // stsz
     let mut r = Rd::new(need(b"stsz")?);
@@ -204,12 +211,13 @@ fn parse_stbl(stbl: &[BoxRef], file_len: u64) -> io::Result<(Vec<i64>, Vec<u32>,
     if r.rest().len() / 12 < n || n == 0 {
         return Err(err("bad stsc"));
     }
-    let stsc: Vec<(u32, u32)> = (0..n).map(|_| Ok((r.u32()?, { let s = r.u32()?; r.u32()?; s }))).collect::<io::Result<_>>()?;
+    let stsc: Vec<(u32, u32, u32)> = (0..n).map(|_| Ok((r.u32()?, r.u32()?, r.u32()?))).collect::<io::Result<_>>()?;
     if stsc[0].0 != 1 || stsc.windows(2).any(|w| w[1].0 <= w[0].0) {
         return Err(err("bad stsc order"));
     }
     let (mut si, mut e) = (0usize, 0usize);
     let mut off = Vec::with_capacity(count);
+    let mut sdi: Vec<u32> = Vec::new(); // per sample; stays empty while every sample uses entry 1
     for (i, &co) in offs.iter().enumerate() {
         while e + 1 < stsc.len() && stsc[e + 1].0 as usize <= i + 1 {
             e += 1;
@@ -217,6 +225,13 @@ fn parse_stbl(stbl: &[BoxRef], file_len: u64) -> io::Result<(Vec<i64>, Vec<u32>,
         let per = stsc[e].1 as usize;
         if per == 0 || si + per > count {
             return Err(err("stsc/stsz disagree"));
+        }
+        let sd = stsc[e].2.max(1);
+        if sd != 1 && sdi.is_empty() {
+            sdi.resize(si, 1);
+        }
+        if !sdi.is_empty() {
+            sdi.resize(si + per, sd);
         }
         let mut o = co;
         for k in si..si + per {
@@ -231,7 +246,7 @@ fn parse_stbl(stbl: &[BoxRef], file_len: u64) -> io::Result<(Vec<i64>, Vec<u32>,
     if si != count {
         return Err(err("stsc/stsz disagree"));
     }
-    Ok((dts, dur, cts, size, off, sync))
+    Ok((dts, dur, cts, size, off, sync, sdi))
 }
 
 /// Parse an `elst`: (seconds of empty edit before the first real edit, media time of the first real edit).
@@ -299,8 +314,8 @@ fn parse_tables(moov_b: &[u8], file_len: u64) -> io::Result<(Table, Vec<Table>)>
             wh.copy_from_slice(&tkhd[tkhd.len() - 8..]);
         }
         let (lead, mt) = parse_edits(find(&tk, b"edts"), movie_ts as f64)?;
-        let (dts, dur, cts, size, off, sync) = parse_stbl(&stbl, file_len)?;
-        let tb = Table { ts, dts, dur, cts, size, off, sync, lead, mt, video: is_video, hdlr: hdlr.to_vec(), stsd, lang, wh };
+        let (dts, dur, cts, size, off, sync, sdi) = parse_stbl(&stbl, file_len)?;
+        let tb = Table { ts, dts, dur, cts, size, off, sync, lead, mt, video: is_video, hdlr: hdlr.to_vec(), stsd, lang, wh, sdi };
         if is_video {
             video = Some(tb);
         } else {
@@ -500,7 +515,9 @@ fn layout(p: &Plan) -> Layout {
         let mut cur = -1i64;
         for i in out.first..=out.last {
             let k = (tb.dts[i] - base).max(0) / tb.ts as i64;
-            if k != cur {
+            // a chunk uses one sample entry: a size switch inside the second starts a new chunk
+            let new_entry = i > out.first && tb.sd(i) != tb.sd(i - 1);
+            if k != cur || new_entry {
                 chunks[o].push((i, 1));
                 keyed.push((k, o, chunks[o].len() - 1));
                 cur = k;
@@ -534,13 +551,51 @@ fn runs<T: PartialEq + Copy>(it: impl Iterator<Item = T>) -> Vec<(u32, T)> {
     v
 }
 
+/// The stsd box for the samples `range` of a track, the old -> new sample_description_index map, and the tkhd width/height.
+/// A recording with a size switch has several entries; a clip keeps only those its samples use (renumbered from 1) and
+/// shows the size of the first one in use. Tracks with one entry are copied as they are.
+fn select_stsd(tb: &Table, range: std::ops::RangeInclusive<usize>) -> (Vec<u8>, Vec<u32>, [u8; 8]) {
+    let copy = || (bx(b"stsd", &[&tb.stsd]), (0..=tb.sdi.iter().copied().max().unwrap_or(1).max(1)).collect::<Vec<u32>>(), tb.wh);
+    if tb.sdi.is_empty() {
+        return copy();
+    }
+    let Some(entries) = tb.stsd.get(8..).and_then(|b| children(b).ok()) else { return copy() };
+    // renumbered in order of first use: entry 1 is the one the clip's first sample needs
+    let mut used: Vec<u32> = Vec::new();
+    for i in range {
+        if !used.contains(&tb.sd(i)) {
+            used.push(tb.sd(i));
+        }
+    }
+    if used.iter().any(|&u| u == 0 || u as usize > entries.len()) {
+        return copy();
+    }
+    let mut remap = vec![0u32; entries.len() + 1];
+    for (n, &u) in used.iter().enumerate() {
+        remap[u as usize] = n as u32 + 1;
+    }
+    let boxes: Vec<Vec<u8>> = used.iter().map(|&u| bx(&entries[u as usize - 1].typ, &[entries[u as usize - 1].payload])).collect();
+    let mut parts: Vec<&[u8]> = vec![];
+    let head = [&0u32.to_be_bytes()[..], &(used.len() as u32).to_be_bytes()[..]].concat();
+    parts.push(&head);
+    parts.extend(boxes.iter().map(|b| b.as_slice()));
+    let mut wh = tb.wh;
+    if tb.video {
+        if let Some((w, h)) = crate::init::entry_size(&boxes[0]) {
+            wh[..4].copy_from_slice(&(w << 16).to_be_bytes());
+            wh[4..].copy_from_slice(&(h << 16).to_be_bytes());
+        }
+    }
+    (bx(b"stsd", &parts), remap, wh)
+}
+
 fn track_box(p: &Plan, lay: &Layout, o: usize, first_audio: bool, base: u64, wide: bool) -> (Vec<u8>, i64) {
     let out = &p.outs[o];
     let tb = &p.tables[out.t];
     let range = out.first..=out.last;
     let n = out.last - out.first + 1;
     // stbl
-    let stsd = bx(b"stsd", &[&tb.stsd]);
+    let (stsd, remap, wh) = select_stsd(tb, range.clone());
     let mut w = W::default();
     let r = runs(range.clone().map(|i| tb.dur[i]));
     w.u32(r.len() as u32);
@@ -572,18 +627,18 @@ fn track_box(p: &Plan, lay: &Layout, o: usize, first_audio: bool, base: u64, wid
             stss = fbx(b"stss", 0, 0, &[&w.0]);
         }
     }
-    let per = runs(lay.chunks[o].iter().map(|c| c.1 as u32));
+    let per = runs(lay.chunks[o].iter().map(|c| (c.1 as u32, remap[tb.sd(c.0) as usize])));
     let mut w = W::default();
-    let mut ents: Vec<(u32, u32)> = Vec::new();
+    let mut ents: Vec<(u32, u32, u32)> = Vec::new();
     let mut ci = 1u32;
-    for (c, spc) in &per {
-        // `runs` merged equal counts: they are consecutive chunks starting at ci
-        ents.push((ci, *spc));
+    for (c, (spc, sd)) in &per {
+        // `runs` merged equal (count, entry) pairs: they are consecutive chunks starting at ci
+        ents.push((ci, *spc, *sd));
         ci += c;
     }
     w.u32(ents.len() as u32);
     for e in &ents {
-        w.u32(e.0).u32(e.1).u32(1);
+        w.u32(e.0).u32(e.1).u32(e.2);
     }
     let stsc = fbx(b"stsc", 0, 0, &[&w.0]);
     let mut w = W::default();
@@ -618,7 +673,7 @@ fn track_box(p: &Plan, lay: &Layout, o: usize, first_audio: bool, base: u64, wid
     for m in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000] {
         w.u32(m);
     }
-    w.bytes(&tb.wh);
+    w.bytes(&wh);
     let tkhd = fbx(b"tkhd", 0, if tb.video || first_audio { 3 } else { 2 }, &[&w.0]);
     let mut w = W::default();
     w.u32(0).u32(0).u32(tb.ts).u32(media_dur as u32).u16(tb.lang).u16(0);
@@ -702,10 +757,106 @@ pub fn estimate(src: &Path, start: f64, end: f64, audio: AudioPick) -> io::Resul
 /// or audio track (the message is plain text for the user), `Unsupported` for an unfinished (fragmented) recording.
 pub fn cut(src: &Path, dst: &Path, start: f64, end: f64, audio: AudioPick) -> io::Result<ClipInfo> {
     let p = plan(src, start, end, audio)?;
-    let lay = layout(&p);
-    let (ftyp, moov_b, hdr, bytes) = assemble(&p, &lay);
+    let bytes = write_plan(src, dst, &p, ".clip-tmp")?;
+    Ok(ClipInfo { bytes, ..p.info })
+}
+
+/// What `retime` found and did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetimeInfo {
+    /// Largest |pts - dts| of the video before, seconds (a healthy recording: a few frames).
+    pub max_offset_before: f64,
+    pub max_offset_after: f64,
+    /// Video length (sum of sample durations) before and after, seconds.
+    pub video_secs_before: f64,
+    pub video_secs_after: f64,
+    pub bytes: u64,
+}
+
+/// Repair a finished recording whose video decode times ignored skipped ticks (rift-recorder before 2026-12-10: dts was
+/// "decode index * frame duration" while pts kept the real capture time, so after a stall the composition offsets grew
+/// without bound and the sample durations added up to less than the game; browsers froze on the picture). The display
+/// times are right, so the decode times are rebuilt from them: the n-th sample in decode order gets the n-th smallest
+/// display time, durations follow from that, composition offsets become pts - dts. Every track and every sample is
+/// copied unchanged (stream copy) into `dst` (written to `dst` + ".retime-tmp", then renamed). Returns None, writing
+/// nothing, when the video already has those decode times (any recording without a skip, or one already repaired).
+pub fn retime(src: &Path, dst: &Path) -> io::Result<Option<RetimeInfo>> {
+    let mut f = File::open(src)?;
+    let file_len = f.metadata()?.len();
+    let (moov_b, frag) = demux::read_moov(&mut f)?;
+    drop(f);
+    if frag {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "fragmented MP4"));
+    }
+    let (mut v, audio) = parse_tables(&moov_b, file_len)?;
+    let n = v.dts.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    let ts = v.ts as f64;
+    let pts: Vec<i64> = (0..n).map(|i| v.pts(i)).collect();
+    let mut sorted = pts.clone();
+    sorted.sort_unstable();
+    let max_off = |d: &[i64]| (0..n).map(|i| (pts[i] - d[i]).abs()).max().unwrap_or(0) as f64 / ts;
+    let before = max_off(&v.dts);
+    let secs_before = v.dur.iter().map(|&d| d as u64).sum::<u64>() as f64 / ts;
+    // already right: decode times are the display times in order, up to one constant (a repaired file keeps its
+    // composition offsets >= 0 with a shift that the edit list takes back)
+    if (0..n).all(|i| sorted[i] - v.dts[i] == sorted[0] - v.dts[0]) {
+        return Ok(None);
+    }
+    let last_dur = *v.dur.last().unwrap();
+    let mut dur = Vec::with_capacity(n);
+    for i in 0..n {
+        let d = if i + 1 < n { sorted[i + 1] - sorted[i] } else { last_dur as i64 };
+        if !(0..=u32::MAX as i64).contains(&d) {
+            return Err(err("retime: decode times out of range"));
+        }
+        dur.push(d as u32);
+    }
+    v.cts = (0..n).map(|i| (pts[i] - sorted[i]) as i32).collect();
+    v.dts = sorted;
+    v.dur = dur;
+    let after = max_off(&v.dts);
+    let secs_after = v.dur.iter().map(|&d| d as u64).sum::<u64>() as f64 / ts;
+
+    // edit lists: the same presentation mapping as the source (empty lead-in edit, then the media from `mt`)
+    let edits_for = |t: &Table, cts_shift: i64| -> Vec<(i64, i64)> {
+        let end = (0..t.dts.len()).map(|i| t.pts(i) + cts_shift + t.dur[i] as i64).max().unwrap_or(0);
+        let mt = t.mt + cts_shift;
+        let mut e = Vec::new();
+        let lead = (t.lead * MOVIE_TS as f64).round() as i64;
+        if lead > 0 {
+            e.push((lead, -1));
+        }
+        e.push((((end - mt).max(0) as f64 / t.ts as f64 * MOVIE_TS as f64).round() as i64, mt));
+        e
+    };
+    let min_cts = v.cts.iter().copied().min().unwrap_or(0) as i64;
+    let shift = (-min_cts).max(0);
+    let mut outs = vec![Out { t: 0, first: 0, last: n - 1, cts_shift: shift, edits: edits_for(&v, shift) }];
+    let mut tables = vec![v];
+    let mut tracks = Vec::new();
+    for (k, a) in audio.into_iter().enumerate() {
+        if a.dts.is_empty() {
+            continue;
+        }
+        outs.push(Out { t: tables.len(), first: 0, last: a.dts.len() - 1, cts_shift: 0, edits: edits_for(&a, 0) });
+        tracks.push(k + 1);
+        tables.push(a);
+    }
+    let info = ClipInfo { bytes: 0, start: 0.0, end: secs_after, video_start: 0.0, tracks };
+    let p = Plan { tables, outs, info };
+    let bytes = write_plan(src, dst, &p, ".retime-tmp")?;
+    Ok(Some(RetimeInfo { max_offset_before: before, max_offset_after: after, video_secs_before: secs_before, video_secs_after: secs_after, bytes }))
+}
+
+/// Write the planned file to `dst` (through `dst` + `tmp_ext`, renamed at the end); returns its size.
+fn write_plan(src: &Path, dst: &Path, p: &Plan, tmp_ext: &str) -> io::Result<u64> {
+    let lay = layout(p);
+    let (ftyp, moov_b, hdr, bytes) = assemble(p, &lay);
     let mut tmp = dst.as_os_str().to_owned();
-    tmp.push(".clip-tmp");
+    tmp.push(tmp_ext);
     let tmp = std::path::PathBuf::from(tmp);
     let res = (|| -> io::Result<()> {
         let mut f = File::open(src)?;
@@ -741,7 +892,7 @@ pub fn cut(src: &Path, dst: &Path, start: f64, end: f64, audio: AudioPick) -> io
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    Ok(ClipInfo { bytes, ..p.info })
+    Ok(bytes)
 }
 
 fn copy_range(f: &mut File, w: &mut impl Write, at: u64, mut len: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -804,6 +955,21 @@ mod tests {
 
     /// `noise`: the audio is encoded white noise (ffmpeg as a tool), so any shift of it is unambiguous (the fixture tone repeats).
     fn build_with(dir: &Path, n_audio: usize, silent: usize, noise: bool) -> PathBuf {
+        build_full(dir, n_audio, silent, noise, Gap::None)
+    }
+
+    /// A 1 s hole in the capture after display frame 120 (the tick loop skipped 60 ticks): `Fixed` = decode times as the
+    /// recorder writes them since 2026-12-10 (n-th submission's time), `Broken` = as before (decode index * frame).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Gap {
+        None,
+        Fixed,
+        Broken,
+    }
+    const GAP: i64 = 60 * FRAME;
+
+    fn build_full(dir: &Path, n_audio: usize, silent: usize, noise: bool, gap: Gap) -> PathBuf {
+        let rt = |k: i64| k * FRAME + if gap != Gap::None && k >= 120 { GAP } else { 0 };
         let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let raw = fs::read(fx.join("test.h264")).unwrap();
         let pts: Vec<i64> = fs::read_to_string(fx.join("test.pts")).unwrap().lines().map(|l| l.trim().parse::<i64>().unwrap() / 256).collect();
@@ -841,14 +1007,15 @@ mod tests {
         let mut m = Muxer::create(&part, &tracks).unwrap();
         let mut ai = 0usize;
         for (n, au) in aus.iter().enumerate() {
-            while ai < aac.len() && (ai as i64 * 1024) * 90000 / 48000 <= n as i64 * FRAME {
+            while ai < aac.len() && (ai as i64 * 1024) * 90000 / 48000 <= rt(n as i64) {
                 for k in 0..n_audio + silent {
                     let data = if k < n_audio { aac[(ai + 7 * k) % aac.len()].clone() } else { vec![0x55; 426 + ai % 2] };
                     m.write(1 + k, Packet { pts: ai as i64 * 1024 - 1024, dts: ai as i64 * 1024, duration: 1024, keyframe: true, data }).unwrap();
                 }
                 ai += 1;
             }
-            m.write(0, Packet { pts: pts[n] * FRAME, dts: n as i64 * FRAME, duration: FRAME as u32, keyframe: annexb::has_idr(au), data: annexb::to_avcc(au) }).unwrap();
+            let dts = if gap == Gap::Broken { n as i64 * FRAME } else { rt(n as i64) };
+            m.write(0, Packet { pts: rt(pts[n]), dts, duration: FRAME as u32, keyframe: annexb::has_idr(au), data: annexb::to_avcc(au) }).unwrap();
         }
         m.finish().unwrap()
     }
@@ -903,6 +1070,76 @@ mod tests {
         assert!((i.end - SRC_SECS).abs() < 1e-9, "clamped to the end of the video");
         assert!(!d.join("c.mp4.clip-tmp").exists());
         assert_eq!(sv.dts.len(), 240);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn max_offset(t: &Table) -> i64 {
+        (0..t.dts.len()).map(|i| t.cts(i).abs()).max().unwrap_or(0)
+    }
+
+    fn sorted_pts(t: &Table) -> Vec<i64> {
+        let mut v: Vec<i64> = (0..t.dts.len()).map(|i| t.pts(i)).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn a_hole_in_the_timestamps_survives_the_muxer() {
+        let d = tmpdir("gap");
+        let src = build_full(&d, 1, 0, false, Gap::Fixed);
+        let (v, _) = load(&src);
+        assert_eq!(v.dts.len(), 240);
+        // 240 frames + the 1 s hole: 5 s of video, the hole sits in the duration of the frame before it
+        assert_eq!(v.dur.iter().map(|&x| x as i64).sum::<i64>(), 240 * FRAME + GAP);
+        assert_eq!(v.dts, sorted_pts(&v), "decode times = display times in order");
+        assert!(max_offset(&v) <= 3 * FRAME, "pts - dts stays within the B-frame delay: {}", max_offset(&v));
+        assert_eq!(retime(&src, &d.join("r.mp4")).unwrap(), None, "nothing to repair");
+        if have("ffprobe") {
+            let o = run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0", src.to_str().unwrap()]);
+            let secs: f64 = String::from_utf8_lossy(&o).trim().parse().unwrap();
+            assert!((secs - 5.0).abs() < 0.02, "ffprobe video duration {secs}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn retime_repairs_a_squeezed_recording() {
+        let d = tmpdir("retime");
+        let src = build_full(&d, 2, 1, false, Gap::Broken);
+        let (sv, sa) = load(&src);
+        assert_eq!(sv.dur.iter().map(|&x| x as i64).sum::<i64>(), 240 * FRAME, "the old writer lost the hole");
+        assert!(max_offset(&sv) >= GAP, "and pts ran ahead of dts by it");
+        let out = d.join("fixed.mp4");
+        let i = retime(&src, &out).unwrap().expect("repaired");
+        assert!((i.video_secs_before - 4.0).abs() < 1e-9 && (i.video_secs_after - 5.0).abs() < 1e-9, "{i:?}");
+        assert_eq!(i.bytes, fs::metadata(&out).unwrap().len());
+        assert_eq!(top_level(&out), vec![*b"ftyp", *b"moov", *b"mdat"]);
+        let (ov, oa) = load(&out);
+        assert_eq!(ov.dts, sorted_pts(&sv), "decode times rebuilt from the display times");
+        assert_eq!(sorted_pts(&ov), sorted_pts(&sv).iter().map(|p| p + ov.mt).collect::<Vec<_>>(), "display times unchanged (edit list shift)");
+        assert!(max_offset(&ov) <= 3 * FRAME);
+        assert_eq!(ov.size, sv.size);
+        assert_eq!(ov.sync, sv.sync);
+        assert_eq!(oa.len(), sa.len(), "every audio track kept, silent ones too");
+        for (a, b) in oa.iter().zip(&sa) {
+            assert_eq!((&a.dts, &a.size, &a.dur, a.mt, a.lead), (&b.dts, &b.size, &b.dur, b.mt, b.lead));
+        }
+        // same bytes per sample
+        let (sb, ob) = (fs::read(&src).unwrap(), fs::read(&out).unwrap());
+        for k in 0..sv.size.len() {
+            let (a, b) = (sv.off[k] as usize, ov.off[k] as usize);
+            assert_eq!(&sb[a..a + sv.size[k] as usize], &ob[b..b + ov.size[k] as usize], "video sample {k}");
+        }
+        assert_eq!(retime(&out, &d.join("again.mp4")).unwrap(), None, "a repaired file needs nothing");
+        assert!(!d.join("fixed.mp4.retime-tmp").exists());
+        if have("ffprobe") {
+            let o = run("ffprobe", &["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=duration,nb_read_frames", "-of", "csv=p=0", out.to_str().unwrap()]);
+            let line = String::from_utf8_lossy(&o).trim().to_string();
+            let mut it = line.split(',');
+            let secs: f64 = it.next().unwrap().parse().unwrap();
+            let frames: u32 = it.next().unwrap().parse().unwrap();
+            assert!((secs - 5.0).abs() < 0.02 && frames == 240, "ffprobe: {line}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

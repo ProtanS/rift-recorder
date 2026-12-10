@@ -9,8 +9,9 @@ use std::path::Path;
 const FLAGS_KEY: u32 = 0x0200_0000; // depends on no other sample, is sync
 const FLAGS_NONKEY: u32 = 0x0101_0000; // depends on others, non-sync
 
-/// One moof + mdat covering the pending packets of every track that has any.
-pub fn build_fragment(seq: u32, inits: &[TrackInit], pending: &[Vec<Packet>]) -> Vec<u8> {
+/// One moof + mdat covering the pending packets of every track that has any. `sd` = the sample_description_index of
+/// each track's packets (1 = the first sample entry; written into the tfhd only when it is not 1).
+pub fn build_fragment(seq: u32, inits: &[TrackInit], pending: &[Vec<Packet>], sd: &[u32]) -> Vec<u8> {
     let build_moof = |base: u32| -> Vec<u8> {
         let mfhd = fbx(b"mfhd", 0, 0, &[&seq.to_be_bytes()]);
         let mut parts = vec![mfhd];
@@ -19,8 +20,12 @@ pub fn build_fragment(seq: u32, inits: &[TrackInit], pending: &[Vec<Packet>]) ->
             if pk.is_empty() {
                 continue;
             }
-            // tfhd: default-base-is-moof (0x020000), track id only
-            let tfhd = fbx(b"tfhd", 0, 0x02_0000, &[&inits[i].id.to_be_bytes()]);
+            // tfhd: default-base-is-moof (0x020000), track id, sample-description-index (0x2) after a size switch
+            let tfhd = if sd[i] > 1 {
+                fbx(b"tfhd", 0, 0x02_0002, &[&inits[i].id.to_be_bytes(), &sd[i].to_be_bytes()])
+            } else {
+                fbx(b"tfhd", 0, 0x02_0000, &[&inits[i].id.to_be_bytes()])
+            };
             let tfdt = fbx(b"tfdt", 1, 0, &[&(pk[0].dts.max(0) as u64).to_be_bytes()]);
             let mut w = W::default();
             w.u32(pk.len() as u32).u32(off);
@@ -56,6 +61,8 @@ pub struct Traf {
     pub samples: Vec<Sample>,
     /// Absolute file offset of this traf's first sample.
     pub data_off: u64,
+    /// sample_description_index of every sample of this traf (1 = the first sample entry).
+    pub sd: u32,
 }
 pub struct Frag {
     pub trafs: Vec<Traf>,
@@ -83,9 +90,7 @@ fn parse_moof(payload: &[u8], moof_off: u64, inits: &[TrackInit]) -> io::Result<
         if tf_flags & 0x1 != 0 {
             r.skip(8)?;
         }
-        if tf_flags & 0x2 != 0 {
-            r.skip(4)?;
-        }
+        let sd = if tf_flags & 0x2 != 0 { r.u32()?.max(1) } else { 1 };
         let track = inits.iter().position(|t| t.id == id).ok_or_else(|| err("unknown track in moof"))?;
         let tfdt = find(&tk, b"tfdt").ok_or_else(|| err("no tfdt"))?;
         let mut r = Rd::new(tfdt.payload);
@@ -108,7 +113,10 @@ fn parse_moof(payload: &[u8], moof_off: u64, inits: &[TrackInit]) -> io::Result<
             let cts = if fl & 0x800 != 0 { if ver == 1 { r.i32()? } else { r.u32()? as i32 } } else { 0 };
             samples.push(Sample { size, dur, cts, key: sf & 0x1_0000 == 0 });
         }
-        trafs.push(Traf { track, base_dts, samples, data_off: (moof_off as i64 + data_off) as u64 });
+        if sd as usize > inits[track].stsd_entries.len() {
+            return Err(err("fragment uses a sample entry the file does not have"));
+        }
+        trafs.push(Traf { track, base_dts, samples, data_off: (moof_off as i64 + data_off) as u64, sd });
     }
     Ok(Frag { trafs })
 }
@@ -123,6 +131,8 @@ pub fn parse_part(path: &Path) -> io::Result<Parsed> {
     let mut frags = Vec::new();
     let mut good_end = 0u64;
     let mut have_moov = false;
+    // sample entries from `rrsd` boxes, applied once the fragment that follows them is complete
+    let mut staged: Vec<(usize, u32, Vec<u8>)> = Vec::new();
     loop {
         if pos + 8 > file_len {
             break;
@@ -154,6 +164,15 @@ pub fn parse_part(path: &Path) -> io::Result<Parsed> {
                 have_moov = true;
                 good_end = pos + size;
             }
+            b"rrsd" => {
+                let mut b = vec![0u8; (size - hdr) as usize];
+                f.read_exact(&mut b)?;
+                let mut r = Rd::new(&b);
+                let (id, idx) = (r.u32()?, r.u32()?);
+                if let Some(t) = inits.iter().position(|t| t.id == id) {
+                    staged.push((t, idx, b[8..].to_vec()));
+                }
+            }
             b"moof" => {
                 if !have_moov {
                     return Err(err("moof before moov"));
@@ -171,6 +190,12 @@ pub fn parse_part(path: &Path) -> io::Result<Parsed> {
                 let msize = u32::from_be_bytes(mh[..4].try_into().unwrap()) as u64;
                 if &mh[4..8] != b"mdat" || msize < 8 || mpos + msize > file_len {
                     break;
+                }
+                // entries announced since the last fragment (a size switch): entry n+1 is appended to a track holding n
+                for (t, idx, e) in staged.drain(..) {
+                    if idx as usize == inits[t].stsd_entries.len() + 1 {
+                        inits[t].stsd_entries.push(e);
+                    }
                 }
                 match parse_moof(&b, pos, &inits) {
                     Ok(fr) => frags.push(fr),

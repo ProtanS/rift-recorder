@@ -44,6 +44,8 @@ pub struct RealHost {
     status: StatusWriter,
     /// the game of the recording that is being started / runs
     cur_game: Game,
+    /// the running League session's in-game flag (set at ZeroAt); None = no session started yet
+    in_game: Option<Arc<AtomicBool>>,
     last_gate: Option<Gate>,
 }
 
@@ -84,6 +86,7 @@ impl RealHost {
             fn_watch,
             status: StatusWriter { last: None, since_ms: 0, written: None },
             cur_game: Game::League,
+            in_game: None,
             last_gate: None,
         }
     }
@@ -205,6 +208,11 @@ impl Host for RealHost {
     fn switch_on(&self) -> bool {
         self.sh.switch_on.load(Ordering::SeqCst)
     }
+    fn game_clock_started(&mut self) {
+        if let Some(f) = &self.in_game {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
     fn start_recording(&mut self, info: &StartInfo) -> Result<PathBuf, String> {
         let dir = finalise::recording_dir(&crate::live::paths(&self.cfg.paths));
         std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -213,6 +221,9 @@ impl Host for RealHost {
         let live = crate::live::get();
         let fortnite = info.game == Game::Fortnite;
         self.cur_game = info.game;
+        // Fortnite has no loading screen to wait out: its session judges from the start; League's from the game clock
+        let in_game = Arc::new(AtomicBool::new(fortnite));
+        self.in_game = Some(in_game.clone());
         let opts = SessionOpts {
             class: if fortnite { "UnrealWindow".to_string() } else { self.cfg.window_class.clone() },
             window_pid: fortnite.then_some(info.pid),
@@ -223,6 +234,7 @@ impl Host for RealHost {
             secs_csv: crate::workers::capture_csv(&self.cfg.paths.state, &part),
             live: live.clone(),
             cursor: live.as_ref().map_or(true, |a| a.cursor()),
+            in_game,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let abort = Arc::new(AtomicBool::new(false));

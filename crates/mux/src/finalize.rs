@@ -82,8 +82,9 @@ pub fn finalize_part_cut(part: &Path, start_at: Option<f64>) -> io::Result<(Path
 
 /// Returns the recording time where the kept video starts, in seconds.
 fn write_final(part: &Path, out: &Path, parsed: &Parsed, start_at: Option<f64>) -> io::Result<f64> {
-    let inits = &parsed.inits;
-    let lead = inits.iter().position(|t| t.video).unwrap_or(0);
+    let lead = parsed.inits.iter().position(|t| t.video).unwrap_or(0);
+    let mut inits_owned = parsed.inits.clone();
+    let inits = &mut inits_owned;
     // choose the first kept fragment
     let mut first = 0usize;
     if let Some(t) = start_at {
@@ -105,6 +106,33 @@ fn write_final(part: &Path, out: &Path, parsed: &Parsed, start_at: Option<f64>) 
         }
     }
     let kept = &parsed.frags[first.min(parsed.frags.len())..];
+    // sample entries: keep only the ones the kept fragments use (a start_at trim can drop a whole size), renumbered from 1
+    // in order of first use, so entry 1 is what the first kept sample needs (players start their decoder from it); the
+    // track header shows its size
+    let mut remap: Vec<Vec<u32>> = inits.iter().map(|t| (0..=t.stsd_entries.len() as u32).collect()).collect();
+    for (ti, t) in inits.iter_mut().enumerate() {
+        let mut used: Vec<u32> = Vec::new();
+        for tr in kept.iter().flat_map(|f| f.trafs.iter()).filter(|tr| tr.track == ti) {
+            if !used.contains(&tr.sd) {
+                used.push(tr.sd);
+            }
+        }
+        if used.is_empty() || t.stsd_entries.len() <= 1 {
+            continue;
+        }
+        remap[ti] = vec![0; t.stsd_entries.len() + 1];
+        for (n, &u) in used.iter().enumerate() {
+            remap[ti][u as usize] = n as u32 + 1;
+        }
+        t.stsd_entries = used.iter().map(|&u| t.stsd_entries[u as usize - 1].clone()).collect();
+        if t.video {
+            if let Some((w, h)) = crate::init::entry_size(&t.stsd_entries[0]) {
+                t.width = w;
+                t.height = h;
+            }
+        }
+    }
+    let inits: &[crate::init::TrackInit] = inits;
     // movie start = first lead dts in the kept fragments (0 for an untrimmed file)
     let base_lead = kept
         .iter()
@@ -132,7 +160,7 @@ fn write_final(part: &Path, out: &Path, parsed: &Parsed, start_at: Option<f64>) 
                 tb.priming = if first == 0 { inits[tr.track].priming as i64 } else { 0 };
             }
             let len: u64 = tr.samples.iter().map(|s| s.size as u64).sum();
-            tb.chunks.push((tb.samples.len() as u32, tr.samples.len() as u32, cursor));
+            tb.chunks.push((tb.samples.len() as u32, tr.samples.len() as u32, cursor, remap[tr.track][tr.sd as usize]));
             tb.samples.extend_from_slice(&tr.samples);
             segs.push((tr.data_off, len));
             cursor += len;

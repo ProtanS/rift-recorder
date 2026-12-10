@@ -544,7 +544,23 @@
     const tl = h("button", "tl-btn", `<span class="ar">▲</span>Timeline<kbd>T</kbd>`);
     tl.title = "Show / hide the analysis timeline (T)"; tl.onclick = toggleTimeline; tr.appendChild(tl);
     b("", UI.full, S.fs ? "Leave full screen (F or Esc)" : "Full screen (F)", fullscreen);
-    audioReadout(); focusBack(tr, fi);
+    audioReadout(); fitTransport(); focusBack(tr, fi);
+  }
+  // The control row never squeezes or spills (design gate 2026-12-10: at 1280 wide the time wrapped to two lines and the
+  // audio buttons wrapped onto the timeline ruler). Every item keeps its natural width (style.css); when they don't all fit
+  // on one row, measured here, the audio picker gets its own second row and the stage reserves that height (--ctlh), so
+  // the video and timeline move instead of being covered. The audio readout is left out of the measurement (it shrinks
+  // into whatever room is left), so toggling a track never flips the layout.
+  function fitTransport() {
+    const tr = $("#transport"), st = $("#stage"); if (!tr || !tr.firstChild || !tr.clientWidth) return;
+    tr.classList.remove("two"); tr.classList.add("fit");             // .fit hides the readout while measuring
+    const two = tr.scrollWidth > tr.clientWidth + 1, slack = tr.querySelector(".tgrow")?.offsetWidth || 0;
+    tr.classList.remove("fit"); tr.classList.toggle("two", two);
+    if (two) st.style.setProperty("--ctlh", tr.offsetHeight + "px"); else st.style.removeProperty("--ctlh");
+    const ro = $("#aread"); if (!ro) return;
+    // the readout gets the room that is left on its row, never more (it ellipsizes; under 90 px it is not shown)
+    const au = ro.parentElement, room = two ? au.clientWidth - [...au.children].filter(c => c !== ro).reduce((a, c) => a + c.offsetWidth + 10, 0) : slack - 16;
+    ro.style.maxWidth = Math.max(0, Math.min(two ? 420 : 230, room)) + "px"; ro.style.display = room < 90 ? "none" : "";
   }
   // the clock under the video: tenths while paused, so a frame step (, .) shows a change (Regimen did the same)
   const timeTxt = () => { const gs = gsOf(S.t); return S.playing ? mmss(gs) : mmss(gs) + "." + Math.floor((Math.max(0, gs) % 1) * 10); };
@@ -627,12 +643,14 @@
     // ruler: minute ticks, a label every 5 minutes
     add(h("div", "ln-label", ""), 1);
     const ruler = add(h("div", "lane ruler"), 1);
-    const hasClock = !NS && DUR > 200 && (G.role === "Jungle" || (!REAL && G.role == null)), nearClock = 40 / laneW * DUR;   // A14: the 3:00 label wins over a tick label within 40 px
+    // A14: the 3:00 label wins over a tick label next to it; which ones fit is measured in rulerFit(), not guessed (a fixed
+    // 40 px rule missed at 1280 wide and "3:00 CLEAR" fused with "05:00")
+    const hasClock = !NS && DUR > 200 && (G.role === "Jungle" || (!REAL && G.role == null));
+    if (hasClock) { const c3 = h("span", "clock", "3:00 clear"); c3.style.left = pct(180); c3.title = "Full clear by 3:00 = 24 jungle CS"; ruler.appendChild(c3); tickLabs.push(c3); }
     for (let m = 0; m * 60 <= DUR; m++) {
       const t = h("i", "tick" + (m % 5 === 0 ? " five" : "")); t.style.left = pct(m * 60); ruler.appendChild(t);
-      if (m % 5 === 0 && m > 0 && !(hasClock && Math.abs(m * 60 - 180) < nearClock)) { const l = h("span", "tlab", mmss(m * 60)); l.style.left = pct(m * 60); ruler.appendChild(l); tickLabs.push([l, m * 60]); }
+      if (m % 5 === 0 && m > 0) { const l = h("span", "tlab", mmss(m * 60)); l.style.left = pct(m * 60); ruler.appendChild(l); tickLabs.push(l); }
     }
-    if (hasClock) { const c3 = h("span", "clock", "3:00 clear"); c3.style.left = pct(180); c3.title = "Full clear by 3:00 = 24 jungle CS"; ruler.appendChild(c3); }
 
     let you = null, obj = null;
     if (FN) {
@@ -715,7 +733,25 @@
     wrap.appendChild(line);
     wrap.appendChild(h("div", "hv", `<span class="chip"></span>`)).id = "hv";
     tl.appendChild(wrap);
+    rulerFit();
     updateCursor(true);
+  }
+  // Ruler labels never touch each other (design gate 2026-12-10): measured after layout and on every resize. The 3:00 label
+  // comes first in tickLabs and wins; a 5-minute label closer than 8 px to one already kept is hidden. Each kept label's
+  // extent in lane pixels is stored for tickClear(), which fades the ones under the time chips.
+  const RULER_GAP = 8;
+  let chipW = 0;
+  function rulerFit() {
+    const ru = tickLabs.length && tickLabs[0].parentElement; if (!ru || !ru.clientWidth) return;
+    const x0 = ru.getBoundingClientRect().left, kept = [];
+    tickLabs.forEach(el => { el.style.display = ""; });
+    const ext = tickLabs.map(el => { const r = el.getBoundingClientRect(); return [r.left - x0, r.right - x0]; });
+    tickLabs.forEach((el, i) => {
+      const [l, r] = ext[i], off = l < 0 || r > ru.clientWidth || kept.some(([a, b]) => l < b + RULER_GAP && r > a - RULER_GAP);
+      if (off) { el.style.display = "none"; el._l = el._r = -1e9; } else { kept.push([l, r]); el._l = l; el._r = r; }
+    });
+    const c = $("#curChip"); if (c && c.textContent) chipW = c.offsetWidth;
+    tickClear(true);
   }
   // press on a lane (not on a marker) and drag = scrub, like the seek bar; hovering any lane shows its time in the readout
   function laneScrub(el) {
@@ -812,10 +848,15 @@
   function interp(gs, k) { const m = Math.max(0, gs / 60), a = Math.min(ser.length - 1, Math.floor(m)), b = Math.min(ser.length - 1, a + 1), f = m - a; const va = at(a, k), vb = at(b, k); return va + (vb - va) * Math.min(1, f); }
   // a ruler label under the playhead's or the pointer's time chip fades out instead of showing through half covered
   let tickLabs = [];
+  // (pixel extents measured in rulerFit(); the playhead chip hangs right of the line near 0:00 and left of it near the end,
+  // like updateCursor's bands; the pointer's chip is centred)
   function tickClear() {
     if (!tickLabs.length || !curW) return;
-    const a = gsOf(S.t), b = S.hoverGs, lim = 46 / curW * DUR;
-    tickLabs.forEach(([el, gs]) => { const hide = Math.abs(gs - a) < lim || (b != null && Math.abs(gs - b) < lim); if (el._h !== hide) { el._h = hide; el.style.opacity = hide ? "0" : ""; } });
+    const w = (chipW || 48) + RULER_GAP, x = gs => Math.max(0, Math.min(DUR, gs)) / DUR * curW;
+    const a = x(gsOf(S.t)), A = a < 26 ? [a, a + w] : a > curW - 26 ? [a - w, a] : [a - w / 2, a + w / 2];
+    const B = S.hoverGs == null ? null : [x(S.hoverGs) - w / 2, x(S.hoverGs) + w / 2];
+    const hit = (el, z) => z && el._r > z[0] && el._l < z[1];
+    tickLabs.forEach(el => { const hide = hit(el, A) || hit(el, B); if (el._h !== hide) { el._h = hide; el.style.opacity = hide ? "0" : ""; } });
   }
   function hoverTime() {                    // the time under the pointer over any lane: a line through all of them + a chip
     tickClear();
@@ -872,7 +913,7 @@
     maxTimer = setTimeout(() => { const m2 = innerWidth >= screen.availWidth - 12 && innerHeight >= screen.availHeight - 12; if (m2 !== S.max) { S.max = m2; titlebar(); } }, 150);
   }
   let clipRz = 0;
-  addEventListener("resize", () => { syncMax(); curW = 0; SK.w = 0; updateCursor(true); seekPaint(true); if (CL.on) { cancelAnimationFrame(clipRz); clipRz = requestAnimationFrame(clipStrip); } });
+  addEventListener("resize", () => { syncMax(); curW = 0; SK.w = 0; if (S.view === "review" && G) { fitTransport(); rulerFit(); } updateCursor(true); seekPaint(true); if (CL.on) { cancelAnimationFrame(clipRz); clipRz = requestAnimationFrame(clipStrip); } });
 
   /* ================= SEEK BAR (fix wave 2) ================= */
   // Regimen's seek bar (games.py .seek, the player Jason used for months): a 6 px track right under the video with the
@@ -1048,7 +1089,7 @@
         <div class="gh-ch">${IMG(ME.championIcon, 'class="c"')}<span class="lvl">${ME.level}</span></div>
         <div class="gh-names"><div class="n">${esc(G.champion)}</div>
           <div class="vs">vs ${IMG(OPP.championIcon)} ${esc(G.opponent)}</div>
-          <div class="gh-sub">${G.side} side${G.role ? " " + G.role.toLowerCase() : ""} · patch ${esc(G.patch)}</div></div>
+          <div class="gh-sub"><span>${G.side} side${G.role ? " " + G.role.toLowerCase() : ""}</span><span>· patch ${esc(G.patch)}</span></div></div>
         <div class="gh-nums">
           <div><div class="v">${k[0]}<span class="s">/</span><span class="bad">${k[1]}</span><span class="s">/</span>${k[2]}</div><div class="l">K / D / A</div></div>
           <div><div class="v">${G.glance.csPerMin.toFixed(2)}</div><div class="l">CS / min</div></div>
@@ -1920,7 +1961,8 @@
     v: 1,
     recording: { home: "", leagueFolder: "", championCapGB: 200, unrankedKeep: 3, enabled: true, games: { league: true, fortnite: true }, fortniteCapGB: 100,
       recordQueues: { rankedSolo: true, rankedFlex: true, normal: true, aram: true, arena: true, other: true }, trimLoadingScreen: true },
-    video: { cq: 22, maxMbps: 12, fps: 60, keyframeSeconds: 1, captureCursor: true },
+    video: { cq: 22, maxMbps: 12, fps: 60, keyframeSeconds: 1, captureCursor: true,
+      dynamic: { enabled: true, steps: ["preset", "framerate"], triggerSeconds: 3, recoverSeconds: 30, fastPreset: "p2", lowHeight: 1080, lowFps: 30 } },   // dynamic.forceLevel is test-only: not here, not in the panel
     audio: { spotifyExe: "Spotify.exe", discordExe: "Discord.exe", micInMix: true },
     integrations: { fpsLog: false, alertCommand: "" },   // streamConsolePing: no longer read (contract "Mark removal"); kept untouched if the file has it
     review: { leadDeath: 8, leadKill: 5, leadNote: 3, leadMark: 10, defaultAudio: "Mix", defaultSpeed: 1, timelineInFullscreen: false, openOn: "library" },
@@ -1932,6 +1974,10 @@
   // link appears only next to a changed value), video quality as presets with the raw numbers under Advanced.
   const QUEUES = [["rankedSolo", "Ranked Solo/Duo", "queue 420"], ["rankedFlex", "Ranked Flex", "queue 440"], ["normal", "Normal and Quickplay", "queues 400, 430, 480, 490"],
     ["aram", "ARAM", "queues 450, 2400"], ["arena", "Arena", "queues 1700, 1710"], ["other", "Everything else", "Practice Tool, custom games, events"]];
+  // Dynamic quality (ui/SETTINGS.md video.dynamic): the steps it may take, cheapest first. RES_READY: the recorder does the
+  // "smaller picture" step (wired 2026-12-10); false would show it as "coming in an update" again.
+  const RES_READY = true;
+  const DYN_STEPS = [["preset", "Faster encoding", "Same picture, less work for the graphics card"], ["resolution", "Smaller picture (off by default)", "Scales down to the height set under Advanced. Off by default: in tests the video could freeze for good after the size changed"], ["framerate", "Fewer frames per second", "Evenly, to the rate set under Advanced"]];
   const AUDIO_OPTS = ["Mix", "Game", "Game+Discord", "Game+Spotify", "Game+Spotify+Discord"];
   const CQ_PRESETS = [[26, "Smaller files"], [22, "Balanced"], [18, "Sharper"]];
   const LEADS = [["review.leadDeath", "Deaths"], ["review.leadKill", "Kills and objectives"], ["review.leadNote", "Notes"]];
@@ -1953,9 +1999,16 @@
       { key: "video.cq", type: "quality", label: "Quality", why: "Balanced measured about 10 Mbps at 1440p 60 fps: roughly 2.3 GB for a 30-minute game." },
       { key: "video.fps", type: "seg", label: "Frame rate", opts: [[30, "30 fps"], [60, "60 fps"]], why: "60 is smoother when you step through a fight. 30 makes smaller files." },
       { key: "video.captureCursor", type: "toggle", label: "Show the mouse cursor", why: "Draws your cursor into the recording so you can see where you clicked. Turn off for a clean picture." },
+      { key: "video.dynamic.enabled", type: "toggle", redraw: true, label: "Dynamic quality", why: "When something else is using your graphics card (Discord Go Live, a stream), the recorder lowers the quality a little instead of dropping frames, and goes back up when things are calm again. A game that was recorded while another program hogged the card used to come out at about 15 frames a second." },
+      { key: "video.dynamic.steps", type: "steps", dep: "video.dynamic.enabled", label: "What it may lower", why: "Tried in this order, one step at a time, only while the recorder is falling behind." },
       { key: "video.cq", type: "num", adv: true, label: "Exact quality (CQ)", min: 15, max: 35, step: 1, why: "What the presets set: lower is sharper and bigger. Smaller files = 26, Balanced = 22, Sharper = 18." },
       { key: "video.maxMbps", type: "num", adv: true, label: "Bitrate cap", unit: "Mbps", min: 4, max: 60, step: 1, why: "Limits the busiest moments (team fights) so file sizes stay predictable." },
       { key: "video.keyframeSeconds", type: "num", adv: true, label: "Keyframe every", unit: "s", min: 1, max: 4, step: 1, why: "Shorter makes seeking and scrubbing faster, files slightly bigger. Keep it at 1." },
+      { key: "video.dynamic.triggerSeconds", type: "num", adv: true, dep: "video.dynamic.enabled", label: "Lower the quality after", unit: "s behind", min: 1, max: 30, step: 1, why: "How many seconds in a row the recorder must be falling behind before it takes one step down." },
+      { key: "video.dynamic.recoverSeconds", type: "num", adv: true, dep: "video.dynamic.enabled", label: "Raise it again after", unit: "s calm", min: 5, max: 600, step: 5, why: "How many calm seconds in a row before it goes one step back up. If the problem comes right back, it waits longer next time." },
+      { key: "video.dynamic.fastPreset", type: "seg", adv: true, dep: "video.dynamic.enabled", label: "Faster encoding preset", opts: [["p1", "P1"], ["p2", "P2"], ["p3", "P3"], ["p4", "P4"]], why: "Normal recording uses P5. Lower numbers ask less of the graphics card's video encoder and cost a little sharpness. P2 is the default." },
+      { key: "video.dynamic.lowHeight", type: "num", adv: true, dep: "video.dynamic.enabled", label: "Smaller picture height", unit: "px", min: 720, max: 1440, step: 10, why: "The height the picture shrinks to (the width follows). Skipped when the game is not taller than this." },
+      { key: "video.dynamic.lowFps", type: "num", adv: true, dep: "video.dynamic.enabled", label: "Fewer frames per second", unit: "fps", min: 20, max: 60, step: 5, why: "The frame rate of the last step. 30 keeps motion even; skipped when it is not below the normal frame rate." },
     ] },
     { id: "audio", name: "Audio", about: "Each program is recorded on its own track, so in review you can play just the game, or the game with Discord.", when: NEXT, rec: true, fields: [
       { key: "audio.micInMix", type: "toggle", label: "Your microphone in the Mix track", why: "Mix is the track that plays by default." },
@@ -2157,7 +2210,7 @@
       mid.appendChild(g);
     } else if (f.type === "toggle") {
       const b = h("button", "sw" + (val ? " on" : ""), `<i></i><span>${val ? "On" : "Off"}</span>`); b.type = "button"; b.setAttribute("role", "switch"); b.setAttribute("aria-checked", !!val); b.setAttribute("aria-label", f.label);
-      b.onclick = () => { const nv = !getp(SET.work, f.key); b.classList.toggle("on", nv); b.setAttribute("aria-checked", nv); $("span", b).textContent = nv ? "On" : "Off"; setVal(f, f.key, nv, {}); };
+      b.onclick = () => { const nv = !getp(SET.work, f.key); b.classList.toggle("on", nv); b.setAttribute("aria-checked", nv); $("span", b).textContent = nv ? "On" : "Off"; setVal(f, f.key, nv, { redraw: !!f.redraw }); };
       mid.appendChild(b);
     } else if (f.type === "seg" || f.type === "quality") {
       const opts = f.type === "quality" ? CQ_PRESETS.concat(CQ_PRESETS.some(o => o[0] === val) ? [] : [[val, "Custom (CQ " + val + ")"]]) : f.opts;
@@ -2170,6 +2223,16 @@
     } else if (f.type === "pointer") {
       const b = h("button", "btn ghost", `<i class="rdot-mini st-${recState()}"></i>Open the Recorder menu`); b.type = "button";
       b.onclick = ev => { ev.stopPropagation(); recOpen(viaKey); }; mid.appendChild(b);
+    } else if (f.type === "steps") {
+      const g = h("div", "qlist");
+      const dv = SET.work && getp(SET.work, "video.dynamic") || {};
+      DYN_STEPS.forEach(([k, name, sub]) => { const on = Array.isArray(val) && val.includes(k);
+        const sub2 = k === "resolution" ? `${dv.lowHeight || 1080}p, the picture shrinks` : k === "framerate" ? `${dv.lowFps || 30} fps instead of ${getp(SET.work, "video.fps") || 60}` : "P5 to " + String(dv.fastPreset || "p2").toUpperCase();
+        const b = h("button", "qb" + (on ? " on" : ""), `<i class="box">${on ? ic("check", "#fff", 11) : ""}</i><span><b>${esc(name)}</b><small>${esc(sub2)}</small></span>`);
+        b.type = "button"; b.setAttribute("role", "checkbox"); b.setAttribute("aria-checked", on); b.title = sub;
+        b.onclick = () => { const cur = Array.isArray(getp(SET.work, f.key)) ? getp(SET.work, f.key) : []; const nxt = DYN_STEPS.map(x => x[0]).filter(x => x === k ? !cur.includes(k) : cur.includes(x));
+          const o = nxt.includes(k); b.classList.toggle("on", o); b.setAttribute("aria-checked", o); $(".box", b).innerHTML = o ? ic("check", "#fff", 11) : ""; setVal(f, f.key, nxt, {}); }; g.appendChild(b); });
+      mid.appendChild(g);
     } else if (f.type === "queues") {
       const g = h("div", "qlist");
       QUEUES.forEach(([k, name, ids]) => { const on = !!(val && val[k]);
@@ -2209,8 +2272,9 @@
     if (SET.loadErr) pane.appendChild(h("div", "sv-banner bad", "Couldn't refresh from disk: " + esc(SET.loadErr)));
     if (sec.rec && !SET.reads.length && REAL) pane.appendChild(h("div", "sv-banner", "The recorder hasn't said which settings it reads yet (it does when it starts). Changes are saved either way."));
     const list = h("div", "sf-list");
-    sec.fields.filter(f => !f.adv).forEach(f => list.appendChild(fieldRow(f)));
-    const adv = sec.fields.filter(f => f.adv);
+    const shown = f => !f.dep || getp(SET.work, f.dep) !== false;   // a setting that belongs to a switch hides while the switch is off
+    sec.fields.filter(f => !f.adv && shown(f)).forEach(f => list.appendChild(fieldRow(f)));
+    const adv = sec.fields.filter(f => f.adv && shown(f));
     if (adv.length) {
       const t = h("button", "lnk sv-adv", (SET.adv ? "▾ Hide advanced" : "▸ Advanced") + ` <span>${esc(sec.advNote || "")}</span>`); t.type = "button";
       t.setAttribute("aria-expanded", SET.adv); t.onclick = () => { SET.adv = !SET.adv; SET.advJust = SET.adv; settingsPaint(); };

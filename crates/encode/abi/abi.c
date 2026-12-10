@@ -32,6 +32,7 @@ int main(void) {
     printf("ver NV_ENC_CREATE_BITSTREAM_BUFFER_VER %u\n", (unsigned)NV_ENC_CREATE_BITSTREAM_BUFFER_VER);
     printf("ver NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER %u\n", (unsigned)NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER);
     printf("ver NV_ENC_RC_PARAMS_VER %u\n", (unsigned)NV_ENC_RC_PARAMS_VER);
+    printf("ver NV_ENC_RECONFIGURE_PARAMS_VER %u\n", (unsigned)NV_ENC_RECONFIGURE_PARAMS_VER);
 
     SZ(GUID);
     SZ(NV_ENCODE_API_FUNCTION_LIST);
@@ -49,6 +50,7 @@ int main(void) {
     OFF(NV_ENCODE_API_FUNCTION_LIST, nvEncOpenEncodeSessionEx);
     OFF(NV_ENCODE_API_FUNCTION_LIST, nvEncRegisterResource);
     OFF(NV_ENCODE_API_FUNCTION_LIST, nvEncUnregisterResource);
+    OFF(NV_ENCODE_API_FUNCTION_LIST, nvEncReconfigureEncoder);
     OFF(NV_ENCODE_API_FUNCTION_LIST, nvEncGetLastErrorString);
     OFF(NV_ENCODE_API_FUNCTION_LIST, nvEncGetEncodePresetConfigEx);
     OFF(NV_ENCODE_API_FUNCTION_LIST, reserved2);
@@ -129,6 +131,7 @@ int main(void) {
     OFF(NV_ENC_INITIALIZE_PARAMS, privData);
     OFF(NV_ENC_INITIALIZE_PARAMS, encodeConfig);
     OFF(NV_ENC_INITIALIZE_PARAMS, maxEncodeWidth);
+    OFF(NV_ENC_INITIALIZE_PARAMS, maxEncodeHeight);
     OFF(NV_ENC_INITIALIZE_PARAMS, maxMEHintCountsPerBlock);
     OFF(NV_ENC_INITIALIZE_PARAMS, tuningInfo);
     OFF(NV_ENC_INITIALIZE_PARAMS, bufferFormat);
@@ -215,5 +218,11 @@ int main(void) {
     OFF(NV_ENC_SEQUENCE_PARAM_PAYLOAD, spsId);
     OFF(NV_ENC_SEQUENCE_PARAM_PAYLOAD, spsppsBuffer);
     OFF(NV_ENC_SEQUENCE_PARAM_PAYLOAD, outSPSPPSPayloadSize);
+
+    SZ(NV_ENC_RECONFIGURE_PARAMS);
+    OFF(NV_ENC_RECONFIGURE_PARAMS, reInitEncodeParams);
+    BIT(NV_ENC_RECONFIGURE_PARAMS, resetEncoder);
+    BIT(NV_ENC_RECONFIGURE_PARAMS, forceIDR);
+    OFF(NV_ENC_RECONFIGURE_PARAMS, reserved2);
     return 0;
 }

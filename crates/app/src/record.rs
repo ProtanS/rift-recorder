@@ -2,7 +2,8 @@
 //! and as the `record` console command (`run`). Capture is opened at ONE place (`open_capture`) so the capture route
 //! can change without touching the loop.
 use rift_capture::*;
-use rift_encode::{Encoder, EncoderSettings, NvEnc};
+use rift_encode::{CodecConfig, EncTimes, EncodedPacket, Encoder, EncoderSettings, NvEnc, Preset};
+use crate::live::dynamic::{self, Move, Step, SwitchGate};
 use rift_audio::{AacPacket, AudioCapture, AudioConfig, SourceConfig, SourceKind};
 use rift_mux::{aac_sample_entry, annexb, AudioConfig as MuxAudio, Colr, Muxer, Packet, TrackConfig, TrackKind, VideoConfig};
 use std::collections::VecDeque;
@@ -23,6 +24,8 @@ pub struct Opts {
     /// `--exe NAME.exe`: capture the main window of that running process (not by class); FortniteClient-Win64-Shipping.exe
     /// also gets Fortnite's audio tracks
     pub exe: Option<String>,
+    /// `--settings FILE`: use this settings file instead of the built-in defaults (tests; never Jason's settings.json)
+    pub settings: Option<String>,
 }
 
 const FPS: i64 = 60; // the `record` command; sessions take video.fps from the settings
@@ -33,6 +36,38 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     }
     v.sort_by(|a, b| a.total_cmp(b));
     v[(((v.len() - 1) as f64) * p).round() as usize]
+}
+
+/// The step ladder's change from level `from` to level `to`: one `NvEnc::reconfigure` (one IDR) for what differs. The
+/// resolution step is a size change of the encoder (`full` = the capture size, `low` = the resolution step's size); the
+/// textures fed to `encode` follow `enc.size()` (see `session`), and the muxer is switched by `Pipe` when the first packet of
+/// the new size is written, so nothing here touches the muxer.
+fn apply_level(enc: &mut NvEnc, d: &rift_core::settings::Dynamic, plan: &dynamic::Plan, fps: i64, from: usize, to: usize, full: (u32, u32), low: (u32, u32)) -> Result<(), String> {
+    let (fast, small, slow) = (|l| plan.has(l, Step::Preset), |l| plan.has(l, Step::Resolution), |l| plan.has(l, Step::Framerate));
+    let preset = (fast(from) != fast(to)).then(|| if fast(to) { Preset::parse(&d.fast_preset).unwrap_or(Preset::P2) } else { Preset::P5 });
+    let size = (small(from) != small(to)).then(|| if small(to) { low } else { full });
+    let fps_hint = (slow(from) != slow(to)).then(|| if slow(to) { d.low_fps as u32 } else { fps as u32 });
+    if preset.is_none() && size.is_none() && fps_hint.is_none() {
+        return Ok(());
+    }
+    enc.reconfigure(preset, size, fps_hint)
+}
+
+fn video_config(c: &CodecConfig) -> VideoConfig {
+    VideoConfig { width: c.width, height: c.height, sps: c.sps.clone(), pps: c.pps.clone(), colr: Some(Colr { primaries: 6, transfer: 6, matrix: 6, full_range: false }) }
+}
+
+/// The settings a `record --settings FILE` run uses: the file checked value by value like a game start does.
+fn load_test_settings(path: &str) -> Result<Arc<crate::live::Applied>, String> {
+    let raw = rift_core::settings::read(std::path::Path::new(path)).map_err(|e| format!("--settings {path}: {e:?}"))?;
+    // a stand-in profile folder (the temp dir): the real one's settings.json is never read or touched by a test run
+    let tmp = std::env::temp_dir();
+    let cfg = crate::config::AppConfig::parse(&["tray".to_string(), "--test-root".to_string(), tmp.join("rift-record-test").display().to_string()], &tmp)?;
+    let (a, notes) = crate::live::Applied::build(raw, &cfg, &|_| true);
+    for n in notes {
+        eprintln!("settings: {n}");
+    }
+    Ok(Arc::new(a))
 }
 
 /// CPU seconds this recording used: the process total now minus the total at its start (never negative).
@@ -61,7 +96,12 @@ fn jstr(s: &str) -> String {
 /// Muxes audio at once and holds video back until every audio track has reached that video time, so each fragment
 /// (and a crash-truncated file) has audio as far as it has video.
 struct Pipe {
-    held: VecDeque<Packet>,
+    /// video packets waiting for audio, each with the encoder configuration generation it was coded under
+    held: VecDeque<(Packet, u32)>,
+    /// the video configuration of every generation seen so far (index = `EncodedPacket::config_gen`)
+    cfgs: Vec<VideoConfig>,
+    /// decides, per written packet, whether `switch_video` comes first (live::dynamic::SwitchGate has the rules and tests)
+    gate: SwitchGate,
     audio_end: Vec<i64>, // per audio track (mux index - 1): end of the newest packet in 48 kHz samples, dts domain
     prime: Vec<i64>,
     track_to_idx: Vec<(u8, usize)>,
@@ -75,13 +115,29 @@ impl Pipe {
         self.audio_packets[mi - 1] += 1;
         mux.write(mi, Packet { pts: p.pts, dts, duration: 1024, keyframe: true, data: p.data }).map_err(|e| format!("mux audio: {e}"))
     }
+    /// Queue an encoded packet (AVCC-converted); returns its size. The first packet of a new generation also records that
+    /// generation's configuration (the encoder knows it by now: it was stamped when the packet left the output thread).
+    fn push(&mut self, enc: &NvEnc, p: EncodedPacket, frame_ticks: i64) -> Result<u64, String> {
+        while self.cfgs.len() <= p.config_gen as usize {
+            let g = self.cfgs.len() as u32;
+            self.cfgs.push(video_config(enc.config_of(g).ok_or_else(|| format!("no configuration for generation {g}"))?));
+        }
+        let data = annexb::to_avcc(&p.annexb);
+        let n = data.len() as u64;
+        self.held.push_back((Packet { pts: p.pts, dts: p.dts, duration: frame_ticks as u32, keyframe: p.keyframe, data }, p.config_gen));
+        Ok(n)
+    }
     fn release(&mut self, mux: &mut Muxer, all: bool) -> Result<(), String> {
-        while let Some(v) = self.held.front() {
+        while let Some((v, _)) = self.held.front() {
             let need = v.dts * 48000 / 90000;
             if !all && self.held.len() < 150 && self.audio_end.iter().any(|&e| e < need) {
                 break;
             }
-            let v = self.held.pop_front().unwrap();
+            let (v, gen) = self.held.pop_front().unwrap();
+            // packets of the old size were all written before this one (decode order), so the switch goes right here
+            if let Some(to) = self.gate.before_write(gen, v.keyframe)? {
+                mux.switch_video(&self.cfgs[to as usize]).map_err(|e| format!("mux switch_video: {e}"))?;
+            }
             mux.write(0, v).map_err(|e| format!("mux write: {e}"))?;
         }
         Ok(())
@@ -107,6 +163,9 @@ pub struct SessionOpts {
     pub live: Option<Arc<crate::live::Applied>>,
     /// draw the mouse cursor (from `video.captureCursor`; read once at recording start)
     pub cursor: bool,
+    /// the game is in progress: the dynamic-quality starvation rule counts only then (live::dynamic::judging_starvation).
+    /// The `record` command and Fortnite start true; League's host sets it when the game clock starts (Host::game_clock_started).
+    pub in_game: Arc<AtomicBool>,
 }
 
 /// The one place capture is opened (an experiment on WGC frame pacing may change the route here).
@@ -165,10 +224,15 @@ pub fn run(o: Opts) -> Result<(), String> {
         });
         rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| "testsrc window did not start")?;
     }
+    let live = match &o.settings {
+        Some(p) => Some(load_test_settings(p)?),
+        None => None,
+    };
+    let rec_fps = live.as_ref().map_or(FPS, |a| a.fps());
     let ctl = Ctl {
         stop: Arc::new(AtomicBool::new(false)),
         t0: Arc::new(AtomicI64::new(0)),
-        total: Some((o.seconds * FPS as f64).round() as i64),
+        total: Some((o.seconds * rec_fps as f64).round() as i64),
         finish: true,
         verbose: true,
         ready: None,
@@ -180,7 +244,7 @@ pub fn run(o: Opts) -> Result<(), String> {
         window_pid = Some(pid);
         fortnite = exe.eq_ignore_ascii_case(rift_audio::FORTNITE_EXE);
     }
-    let so = SessionOpts { class, window_pid, fortnite, part: PathBuf::from(format!("{}.part", o.out)), audio: o.audio, self_loopback: o.testsrc, secs_csv: None, live: None, cursor: !o.no_cursor };
+    let so = SessionOpts { class, window_pid, fortnite, part: PathBuf::from(format!("{}.part", o.out)), audio: o.audio, self_loopback: o.testsrc, secs_csv: None, live, cursor: !o.no_cursor, in_game: Arc::new(AtomicBool::new(true)) };
     session(&so, &ctl, &o.out).map(|_| ())
 }
 
@@ -270,7 +334,7 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let class = so.class.clone();
     let fps: i64 = so.live.as_ref().map_or(FPS, |a| a.fps());
     let frame_ticks: i64 = 90_000 / fps; // 90 kHz ticks per frame
-    let o = Opts { class: class.clone(), testsrc: so.self_loopback, seconds: 0.0, out: out.to_string(), audio: so.audio, no_cursor: !so.cursor, exe: None };
+    let o = Opts { class: class.clone(), testsrc: so.self_loopback, seconds: 0.0, out: out.to_string(), audio: so.audio, no_cursor: !so.cursor, exe: None, settings: None };
     let hwnd = match so.window_pid {
         Some(pid) => rift_capture::find_window_of_pid(pid).ok_or_else(|| format!("window of process {pid}: NOT FOUND"))?,
         None => find_window_by_class(&class).ok_or_else(|| format!("window class {class}: NOT FOUND"))?,
@@ -322,6 +386,67 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
         None => EncoderSettings::recorder(cap.width, cap.height),
     })?;
     let cfg = enc.codec_config().clone();
+    // Dynamic quality: the ladder this recording may take
+    let dcfg = so.live.as_ref().map(|a| a.s.video.dynamic.clone()).unwrap_or_default();
+    let full = (cap.width, cap.height);
+    let low = dynamic::low_size(cap.width, cap.height, dcfg.low_height.max(2) as u32);
+    let mut plan = dynamic::plan(&dcfg, fps, cap.height, true);
+    // The resolution step's pieces are made now, not when the recorder is already overloaded: the scaler (video processor +
+    // one low-size texture) and the encoder's input pool of the low size (8 BGRA textures: 66 MB at 1920x1080). The capture
+    // texture `cap.latest` keeps the capture size for the whole recording (a window resize is cropped / black-filled inside
+    // it, see rift_capture), so the scaler's source never changes and a resize needs no handling here. If either piece
+    // cannot be made, the ladder is planned again without the step.
+    let mut scaler: Option<Scaler> = None;
+    if plan.steps.contains(&Step::Resolution) {
+        let made = Scaler::new(&dev, &dctx, cap.width, cap.height, low.0, low.1).and_then(|sc| enc.prepare_size(low.0, low.1).map(|_| sc));
+        match made {
+            Ok(sc) => scaler = Some(sc),
+            Err(e) => {
+                ctl.note(format!("dynamic: resolution step unavailable ({e}); the ladder goes without it"));
+                plan = dynamic::plan(&dcfg, fps, cap.height, false);
+                plan.notes.push(format!("resolution step failed to set up: {e}"));
+            }
+        }
+    }
+    let mut ladder = dynamic::Ladder::new(plan.steps.len(), dcfg.trigger_seconds, dcfg.recover_seconds, if dcfg.enabled { dcfg.force_level } else { None });
+    // test-only: video.dynamic.injectOverload = [from_s, to_s] counts those recording seconds as overloaded (any other number
+    // of the second stays real); lets a test walk the ladder down and up without a second GPU load
+    let inject: Option<(i64, i64)> = dcfg.extra.get("injectOverload").and_then(|v| {
+        let a = v.as_array()?;
+        Some((a.first()?.as_i64()?, a.get(1)?.as_i64()?))
+    });
+    let (mut preset_changes, mut dyn_failed) = (0u32, false);
+    ctl.note(format!(
+        "dynamic: {}; steps [{}]; trigger {} s, recover {} s; fast preset {}, low fps {}, low size {}x{}{}{}",
+        if dcfg.enabled { "on" } else { "off" },
+        plan.steps.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "),
+        dcfg.trigger_seconds,
+        dcfg.recover_seconds,
+        dcfg.fast_preset,
+        dcfg.low_fps,
+        low.0,
+        low.1,
+        if plan.notes.is_empty() { String::new() } else { format!("; {}", plan.notes.join("; ")) },
+        match dcfg.force_level {
+            Some(l) if dcfg.enabled => format!("; FORCED level {l}"),
+            _ => String::new(),
+        }
+    ));
+    if ladder.level != 0 {
+        let to = ladder.level;
+        let t = Instant::now();
+        match apply_level(&mut enc, &dcfg, &plan, fps, 0, to, full, low) {
+            Ok(()) => {
+                preset_changes += 1;
+                ctl.note(format!("dynamic: forced {} in {:.1} ms", plan.describe_size(to, &dcfg, Some(low)), t.elapsed().as_secs_f64() * 1000.0));
+            }
+            Err(e) => {
+                ctl.note(format!("dynamic: forced level {to} failed ({e}): staying at level 0"));
+                ladder = dynamic::Ladder::new(0, dcfg.trigger_seconds, dcfg.recover_seconds, None);
+                dyn_failed = true;
+            }
+        }
+    }
     let out_path = PathBuf::from(&o.out);
     let part = so.part.clone();
     let timer = HiResTimer::new()?;
@@ -375,13 +500,7 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
         name: "Video".into(),
         priming: 0,
         timescale: 90000,
-        kind: TrackKind::Video(VideoConfig {
-            width: cap.width,
-            height: cap.height,
-            sps: cfg.sps.clone(),
-            pps: cfg.pps.clone(),
-            colr: Some(Colr { primaries: 6, transfer: 6, matrix: 6, full_range: false }),
-        }),
+        kind: TrackKind::Video(video_config(&cfg)),
     }];
     for a in &acfg {
         let mut name = a.name.clone();
@@ -399,6 +518,8 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let mut mux = Muxer::create_with_meta(&part, &tracks, &meta).map_err(|e| format!("mux create: {e}"))?;
     let mut pipe = Pipe {
         held: VecDeque::new(),
+        cfgs: vec![video_config(&cfg)],
+        gate: SwitchGate::default(),
         audio_end: vec![0; acfg.len()],
         prime: acfg.iter().map(|a| a.priming as i64).collect(),
         track_to_idx: acfg.iter().enumerate().map(|(i, a)| (a.track, i + 1)).collect(),
@@ -424,6 +545,11 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let (mut repeats, mut bytes_total) = (0u64, 0u64);
     let (mut sec_repeats, mut sec_bytes, mut sec_seq0) = (0u64, 0u64, last_seq);
     let (mut sec_ms, mut all_ms) = (Vec::<f64>::new(), Vec::<f64>::new());
+    // where encode() spends its time (wait for a slot, CopyResource, nvEncMapInputResource, nvEncEncodePicture): this second
+    // (for p50/max) and the whole recording (sum/max)
+    let mut sec_parts: [Vec<f64>; 4] = Default::default();
+    let (mut tot_parts, mut max_parts) = ([0f64; 4], [0f64; 4]);
+    let parts_of = |t: &EncTimes| [t.wait, t.copy, t.map, t.encode];
     let wall = Instant::now();
     let cpu0 = proc_stats().0; // the process has a life before this recording: report only this session's CPU
     let (mut cpu_prev, mut wall_prev) = (proc_stats().0, Instant::now());
@@ -431,14 +557,16 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let mut sysrel: Vec<(i64, i64)> = Vec::new(); // per tick: SystemRelativeTime of the newest captured frame, ms from tick 0
     let mut peak_ws = 0u64;
     let (mut i, mut secs_done, mut dropped_ticks, mut skips) = (0i64, 0i64, 0u64, 0u64);
+    let mut encoded_ticks = 0u64;
     let (mut sec_late, mut sec_dropped, mut sec_ticks) = (0u64, 0u64, 0u64);
     let mut rate_hist: Vec<f64> = Vec::new(); // frames captured in each recording second (for the step detector)
     let mut last_step: Option<(usize, f64)> = None;
     let mut hist_secs = 0i64; // recording seconds already in rate_hist
+    let mut hist_secs_dyn = 0i64; // recording seconds already judged by the dynamic ladder
     let mut secs_csv = so.secs_csv.as_ref().and_then(|p| {
         use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(p).ok()?);
-        writeln!(f, "unix_ms,t,ticks,captured,repeats,late,dropped").ok()?;
+        writeln!(f, "unix_ms,t,ticks,captured,repeats,late,dropped,encoded,level,in_game,enc_p50_ms,wait_avg_ms,wait_max_ms,copy_avg_ms,copy_max_ms,map_avg_ms,map_max_ms,encpic_avg_ms,encpic_max_ms").ok()?;
         Some(f)
     });
     while i < total && !ctl.stop.load(Ordering::Relaxed) {
@@ -455,31 +583,59 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
             i = cur;
             continue;
         }
-        if now > target + 10_000 {
-            late_ticks += 1; // more than 1 ms behind schedule
-            sec_late += 1;
+        // Dynamic quality, framerate step: encode only the ticks that spread `lowFps` evenly over `fps` (every 2nd at 60 -> 30)
+        let framerate_step = plan.has(ladder.level, Step::Framerate);
+        let encode_now = dynamic::encode_tick(i, fps, dcfg.low_fps, framerate_step);
+        if encode_now {
+            if now > target + 10_000 {
+                late_ticks += 1; // more than 1 ms behind schedule
+                sec_late += 1;
+            }
+            sec_ticks += 1;
         }
-        sec_ticks += 1;
         timer.sleep_until_100ns(target);
         let seq = cap.shared.seq.load(Ordering::Acquire);
-        if seq == last_seq {
-            repeats += 1;
-            sec_repeats += 1;
-        }
-        last_seq = seq;
-        if ctl.verbose {
-            sysrel.push((i, (cap.shared.qpc.load(Ordering::Relaxed) - t0) / 1000)); // 100 ns -> 0.1 ms units
-        }
-        let t = Instant::now();
-        let pk = enc.encode(&cap.latest, i * frame_ticks)?;
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
-        sec_ms.push(ms);
-        all_ms.push(ms);
-        for p in pk {
-            let data = annexb::to_avcc(&p.annexb);
-            sec_bytes += data.len() as u64;
-            bytes_total += data.len() as u64;
-            pipe.held.push_back(Packet { pts: p.pts, dts: p.dts, duration: frame_ticks as u32, keyframe: p.keyframe, data });
+        if encode_now {
+            if seq == last_seq {
+                repeats += 1;
+                sec_repeats += 1;
+            }
+            last_seq = seq;
+            if ctl.verbose {
+                sysrel.push((i, (cap.shared.qpc.load(Ordering::Relaxed) - t0) / 1000)); // 100 ns -> 0.1 ms units
+            }
+            let t = Instant::now();
+            // the encoder takes textures of its current size: the capture texture, or the scaler's output while it is at the
+            // low size. Decided by what the encoder says it is at (not by the ladder level), so they cannot disagree.
+            if let Some(sc) = scaler.as_mut().filter(|_| enc.size() != full) {
+                // scale into the scaler's texture; on failure go back to the capture size and stop the ladder
+                if let Err(e) = sc.scale(&cap.latest).map(|_| ()) {
+                    ctl.note(format!("dynamic: scaling failed at t={secs_done} s ({e}): back to {}x{}, the ladder stops here for this recording", full.0, full.1));
+                    enc.reconfigure(None, Some(full), None)?;
+                    dyn_failed = true;
+                }
+            }
+            let pk = match scaler.as_ref().filter(|sc| enc.size() == sc.dst) {
+                Some(sc) => enc.encode(sc.output(), i * frame_ticks)?,
+                None => enc.encode(&cap.latest, i * frame_ticks)?,
+            };
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            sec_ms.push(ms);
+            all_ms.push(ms);
+            encoded_ticks += 1;
+            for (k, v) in parts_of(&enc.last).into_iter().enumerate() {
+                sec_parts[k].push(v);
+                tot_parts[k] += v;
+                max_parts[k] = max_parts[k].max(v);
+            }
+            for p in pk {
+                let n = pipe.push(&enc, p, frame_ticks)?;
+                sec_bytes += n;
+                bytes_total += n;
+            }
+            for l in enc.take_notes() {
+                ctl.note(l);
+            }
         }
         if let Some(a) = &audio {
             while let Some(p) = a.try_recv() {
@@ -490,13 +646,25 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
         if (i + 1) / fps > secs_done {
             secs_done = (i + 1) / fps;
             let (cpu_now, ws_now) = proc_stats();
+            // is the starvation clause judged this second (game clock started, or the 180 s fallback); logged per second
+            let sec_in_game = dynamic::judging_starvation(so.in_game.load(Ordering::Relaxed), secs_done);
+            let (enc_p50, enc_p99) = (pct(&mut sec_ms, 0.5), pct(&mut sec_ms, 0.99));
+            let part_p50: Vec<f64> = sec_parts.iter_mut().map(|v| pct(v, 0.5)).collect();
+            let part_max: Vec<f64> = sec_parts.iter_mut().map(|v| pct(v, 1.0)).collect();
+            let part_avg: Vec<f64> = sec_parts.iter().map(|v| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }).collect();
             if ctl.verbose || secs_done % 30 == 0 {
             ctl.say(format!(
-                "{{\"t\":{},\"captured_last_s\":{},\"repeats_last_s\":{sec_repeats},\"bytes_last_s\":{sec_bytes},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"cpu_pct_of_one_core\":{:.1},\"ws_mb\":{:.1}}}",
+                "{{\"t\":{},\"level\":{},\"in_game\":{},\"enc_size\":\"{}x{}\",\"captured_last_s\":{},\"encoded_last_s\":{},\"repeats_last_s\":{sec_repeats},\"bytes_last_s\":{sec_bytes},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"enc_wait_ms_p50\":{:.2},\"enc_wait_ms_max\":{:.2},\"enc_copy_ms_p50\":{:.2},\"enc_copy_ms_max\":{:.2},\"enc_map_ms_p50\":{:.2},\"enc_map_ms_max\":{:.2},\"enc_pic_ms_p50\":{:.2},\"enc_pic_ms_max\":{:.2},\"cpu_pct_of_one_core\":{:.1},\"ws_mb\":{:.1}}}",
                 secs_done,
+                ladder.level,
+                sec_in_game,
+                enc.size().0,
+                enc.size().1,
                 seq - sec_seq0,
-                pct(&mut sec_ms, 0.5),
-                pct(&mut sec_ms, 0.99),
+                sec_ms.len(),
+                enc_p50,
+                enc_p99,
+                part_p50[0], part_max[0], part_p50[1], part_max[1], part_p50[2], part_max[2], part_p50[3], part_max[3],
                 (cpu_now - cpu_prev) / wall_prev.elapsed().as_secs_f64() * 100.0,
                 ws_now as f64 / 1048576.0
             ));
@@ -526,13 +694,57 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
             if let Some(f) = secs_csv.as_mut() {
                 use std::io::Write;
                 let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-                let _ = writeln!(f, "{unix_ms},{secs_done},{sec_ticks},{},{sec_repeats},{sec_late},{sec_dropped}", seq - sec_seq0);
+                let _ = writeln!(
+                    f,
+                    "{unix_ms},{secs_done},{sec_ticks},{},{sec_repeats},{sec_late},{sec_dropped},{},{},{},{enc_p50:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                    seq - sec_seq0,
+                    sec_ms.len(),
+                    ladder.level,
+                    sec_in_game as u8,
+                    part_avg[0], part_max[0], part_avg[1], part_max[1], part_avg[2], part_max[2], part_avg[3], part_max[3]
+                );
                 let _ = f.flush(); // one line a second: kept even if the process dies
+            }
+            // Dynamic quality: judge this recording second (rule: live::dynamic::overload_reasons) and step the ladder
+            if dcfg.enabled && !dyn_failed {
+                let out_fps = if plan.has(ladder.level, Step::Framerate) { dcfg.low_fps } else { fps };
+                let mut reasons = dynamic::overload_reasons(&dynamic::Second { fps: out_fps, dropped: sec_dropped, late: sec_late, enc_p50_ms: enc_p50, captured: seq - sec_seq0, repeats: sec_repeats, in_game: sec_in_game });
+                if let Some((a, b)) = inject {
+                    if (a..b).contains(&secs_done) {
+                        reasons.push("injected overload (test)".into());
+                    }
+                }
+                let covered = (secs_done - hist_secs_dyn).max(1);
+                hist_secs_dyn = secs_done;
+                if let Some(mv) = ladder.on_second(&reasons, covered) {
+                    let (from, to) = (ladder.level, if mv == Move::Down { ladder.level + 1 } else { ladder.level - 1 });
+                    let t = Instant::now();
+                    match apply_level(&mut enc, &dcfg, &plan, fps, from, to, full, low) {
+                        Ok(()) => {
+                            let took = t.elapsed().as_secs_f64() * 1000.0;
+                            let (why, n) = match mv {
+                                Move::Down => (format!("after {} s overloaded: {} (this second: {} dropped, {} late, enc p50 {enc_p50:.1} ms, {} captured, {} repeats)", dcfg.trigger_seconds, reasons.join("; "), sec_dropped, sec_late, seq - sec_seq0, sec_repeats), "down"),
+                                Move::Up => (format!("after {} s healthy (this second: enc p50 {enc_p50:.1} ms, {} captured, {} repeats)", ladder.recover_needed(), seq - sec_seq0, sec_repeats), "up"),
+                            };
+                            ctl.note(format!("dynamic: {n} at t={secs_done} s: {}, {} ({took:.1} ms to switch)", plan.describe_size(to, &dcfg, Some(low)), why));
+                            ladder.confirm(mv, why);
+                            preset_changes += 1;
+                        }
+                        Err(e) => {
+                            ctl.note(format!("dynamic: step {:?} from {} FAILED at t={secs_done} s ({e}): the ladder stops here for this recording", mv, plan.describe_size(from, &dcfg, Some(low))));
+                            ladder.cancel();
+                            dyn_failed = true;
+                        }
+                    }
+                }
             }
             sec_late = 0;
             sec_dropped = 0;
             sec_ticks = 0;
             sec_ms.clear();
+            for v in sec_parts.iter_mut() {
+                v.clear();
+            }
             sec_repeats = 0;
             sec_bytes = 0;
             sec_seq0 = seq;
@@ -540,9 +752,7 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
         i += 1;
     }
     for p in enc.flush()? {
-        let data = annexb::to_avcc(&p.annexb);
-        bytes_total += data.len() as u64;
-        pipe.held.push_back(Packet { pts: p.pts, dts: p.dts, duration: frame_ticks as u32, keyframe: p.keyframe, data });
+        bytes_total += pipe.push(&enc, p, frame_ticks)?;
     }
     let mut audio_json = String::from("[]");
     let mut sources_json = String::from("[]");
@@ -601,8 +811,27 @@ fn session(so: &SessionOpts, ctl: &Ctl, out: &str) -> Result<String, String> {
     let size = std::fs::metadata(&finished).map(|m| m.len()).unwrap_or(0);
     let secs_done_total = (i as f64 / fps as f64).max(1e-9);
     let cpu_session = cpu_session_s(proc_stats().0, cpu0);
+    let changes_json = format!(
+        "[{}]",
+        ladder.changes.iter().map(|c| format!("{{\"t\":{},\"from\":{},\"to\":{},\"why\":\"{}\"}}", c.t, c.from, c.to, jstr(&c.why))).collect::<Vec<_>>().join(",")
+    );
+    let dyn_json = format!(
+        "\"dynamic_enabled\":{},\"dynamic_steps\":[{}],\"dynamic_final_level\":{},\"dynamic_changes\":{changes_json},\"seconds_per_level\":[{}],\"reconfigures\":{preset_changes},\"encode_size_final\":\"{}x{}\",\"video_configs\":{},\"encoded_ticks\":{encoded_ticks}",
+        dcfg.enabled,
+        plan.steps.iter().map(|s| format!("\"{}\"", s.name())).collect::<Vec<_>>().join(","),
+        ladder.level,
+        ladder.seconds_per_level.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
+        enc.size().0,
+        enc.size().1,
+        pipe.cfgs.len()
+    );
+    let n_enc = encoded_ticks.max(1) as f64;
+    let parts_json = format!(
+        "\"enc_parts_ms_avg\":{{\"wait\":{:.3},\"copy\":{:.3},\"map\":{:.3},\"pic\":{:.3}}},\"enc_parts_ms_max\":{{\"wait\":{:.2},\"copy\":{:.2},\"map\":{:.2},\"pic\":{:.2}}}",
+        tot_parts[0] / n_enc, tot_parts[1] / n_enc, tot_parts[2] / n_enc, tot_parts[3] / n_enc, max_parts[0], max_parts[1], max_parts[2], max_parts[3]
+    );
     let summary = format!(
-        "{{\"event\":\"summary\",\"file\":\"{}\",\"requested\":\"{}\",\"file_bytes\":{size},\"ticks\":{i},\"wall_s\":{:.2},\"captured_total\":{captured_total},\"repeats\":{repeats},\"late_ticks_over_1ms\":{late_ticks},\"capture_resizes\":{resizes},\"resize_log\":{resize_json},\"dropped_ticks\":{dropped_ticks},\"pacing_skips\":{skips},\"video_bytes\":{bytes_total},\"avg_mbps\":{:.2},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"enc_ms_max\":{:.2},\"cpu_s_total\":{:.2},\"avg_cpu_pct_of_one_core\":{:.1},\"peak_ws_mb\":{:.1},\"audio\":{audio_json},\"audio_sources\":{sources_json}}}",
+        "{{\"event\":\"summary\",\"file\":\"{}\",\"requested\":\"{}\",\"file_bytes\":{size},\"ticks\":{i},\"wall_s\":{:.2},\"captured_total\":{captured_total},\"repeats\":{repeats},\"late_ticks_over_1ms\":{late_ticks},\"capture_resizes\":{resizes},\"resize_log\":{resize_json},\"dropped_ticks\":{dropped_ticks},\"pacing_skips\":{skips},\"video_bytes\":{bytes_total},\"avg_mbps\":{:.2},\"enc_ms_p50\":{:.2},\"enc_ms_p99\":{:.2},\"enc_ms_max\":{:.2},{parts_json},{dyn_json},\"cpu_s_total\":{:.2},\"avg_cpu_pct_of_one_core\":{:.1},\"peak_ws_mb\":{:.1},\"audio\":{audio_json},\"audio_sources\":{sources_json}}}",
         jpath(&finished),
         jpath(&out_path),
         wall.elapsed().as_secs_f64(),

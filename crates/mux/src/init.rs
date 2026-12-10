@@ -16,8 +16,9 @@ pub struct TrackInit {
     pub name: String,
     /// Encoder delay in samples that the edit list skips (audio), else 0.
     pub priming: u32,
-    /// Complete sample entry box (avc1 / mp4a ...), the single child of stsd.
-    pub stsd_entry: Vec<u8>,
+    /// Complete sample entry boxes (avc1 / mp4a ...), the children of stsd. Audio has one; video has one more after
+    /// every `Muxer::switch_video` (sample_description_index = position + 1).
+    pub stsd_entries: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -31,8 +32,8 @@ pub struct Sample {
 /// Per-track data for the final progressive moov.
 pub struct TrackTables {
     pub samples: Vec<Sample>,
-    /// (first sample index, sample count, offset of the chunk inside the mdat payload)
-    pub chunks: Vec<(u32, u32, u64)>,
+    /// (first sample index, sample count, offset of the chunk inside the mdat payload, sample_description_index)
+    pub chunks: Vec<(u32, u32, u64, u32)>,
     /// Track start relative to the movie start, in the track's timescale (positive = starts late).
     pub start_rel: i64,
     /// Samples the edit list skips at the start (encoder delay), 0 if none.
@@ -94,6 +95,21 @@ pub fn avc1_entry(v: &VideoConfig) -> Vec<u8> {
     bx(b"avc1", &all)
 }
 
+/// Private box that carries a new sample entry through the .part (a fragmented file's moov cannot grow): written right
+/// before the first fragment that uses it. Payload: track id, sample_description_index (1-based), the entry box.
+/// `parse_part` collects it; the finished MP4 has the entry in its stsd, so players never see this box.
+pub fn rrsd(track_id: u32, index: u32, entry: &[u8]) -> Vec<u8> {
+    bx(b"rrsd", &[&track_id.to_be_bytes(), &index.to_be_bytes(), entry])
+}
+
+/// (width, height) stored in a visual sample entry (avc1 / avc3).
+pub fn entry_size(entry: &[u8]) -> Option<(u32, u32)> {
+    // size+type 8, reserved 6, data_ref 2, pre_defined 2, reserved 2, pre_defined 12 -> width at 32
+    let w = u16::from_be_bytes(entry.get(32..34)?.try_into().ok()?) as u32;
+    let h = u16::from_be_bytes(entry.get(34..36)?.try_into().ok()?) as u32;
+    Some((w, h))
+}
+
 /// mp4a sample entry with esds (AAC-LC): `asc` is the AudioSpecificConfig.
 pub fn aac_entry(channels: u16, sample_rate: u32, asc: &[u8], bitrate: u32) -> Vec<u8> {
     let dsi = [&[0x05u8, asc.len() as u8][..], asc].concat();
@@ -123,7 +139,7 @@ pub fn inits_from_config(tracks: &[TrackConfig]) -> Vec<TrackInit> {
                 height: v.height,
                 name: t.name.clone(),
                 priming: t.priming,
-                stsd_entry: avc1_entry(v),
+                stsd_entries: vec![avc1_entry(v)],
             },
             TrackKind::Audio(a) => TrackInit {
                 id: i as u32 + 1,
@@ -133,7 +149,7 @@ pub fn inits_from_config(tracks: &[TrackConfig]) -> Vec<TrackInit> {
                 height: 0,
                 name: t.name.clone(),
                 priming: t.priming,
-                stsd_entry: a.sample_entry.clone(),
+                stsd_entries: vec![a.sample_entry.clone()],
             },
         })
         .collect()
@@ -147,7 +163,10 @@ fn to_movie(ticks: i64, ts: u32) -> u64 {
 }
 
 fn stbl(t: &TrackInit, tab: Option<(&TrackTables, u64, bool)>) -> Vec<u8> {
-    let stsd = fbx(b"stsd", 0, 0, &[&1u32.to_be_bytes(), &t.stsd_entry]);
+    let count = (t.stsd_entries.len() as u32).to_be_bytes();
+    let mut stsd_parts: Vec<&[u8]> = vec![&count];
+    stsd_parts.extend(t.stsd_entries.iter().map(|e| e.as_slice()));
+    let stsd = fbx(b"stsd", 0, 0, &stsd_parts);
     let (stts, ctts, stss, stsc, stsz, stco) = match tab {
         None => {
             let z = 0u32.to_be_bytes();
@@ -206,16 +225,16 @@ fn stbl(t: &TrackInit, tab: Option<(&TrackTables, u64, bool)>) -> Vec<u8> {
                 Vec::new()
             };
             // stsc: one chunk per (fragment, track) run; compress equal consecutive runs
-            let mut ents: Vec<(u32, u32)> = Vec::new(); // (first_chunk, samples_per_chunk)
+            let mut ents: Vec<(u32, u32, u32)> = Vec::new(); // (first_chunk, samples_per_chunk, sample_description_index)
             for (ci, c) in tab.chunks.iter().enumerate() {
-                if ents.last().map_or(true, |e| e.1 != c.1) {
-                    ents.push((ci as u32 + 1, c.1));
+                if ents.last().map_or(true, |e| (e.1, e.2) != (c.1, c.3)) {
+                    ents.push((ci as u32 + 1, c.1, c.3));
                 }
             }
             let mut w = W::default();
             w.u32(ents.len() as u32);
             for e in &ents {
-                w.u32(e.0).u32(e.1).u32(1);
+                w.u32(e.0).u32(e.1).u32(e.2);
             }
             let stsc = fbx(b"stsc", 0, 0, &[&w.0]);
             let mut w = W::default();
@@ -401,9 +420,11 @@ pub fn parse_moov(payload: &[u8]) -> io::Result<(Vec<TrackInit>, Vec<u8>)> {
         let stbl = children(find(&minf, b"stbl").ok_or_else(|| err("no stbl"))?.payload)?;
         let stsd = find(&stbl, b"stsd").ok_or_else(|| err("no stsd"))?;
         let entries = children(stsd.payload.get(8..).ok_or_else(|| err("short stsd"))?)?;
-        let e = entries.first().ok_or_else(|| err("empty stsd"))?;
-        let stsd_entry = bx(&e.typ, &[e.payload]);
-        inits.push(TrackInit { id, timescale, video, width: w, height: h, name, priming, stsd_entry });
+        if entries.is_empty() {
+            return Err(err("empty stsd"));
+        }
+        let stsd_entries = entries.iter().map(|e| bx(&e.typ, &[e.payload])).collect();
+        inits.push(TrackInit { id, timescale, video, width: w, height: h, name, priming, stsd_entries });
     }
     Ok((inits, udta))
 }
@@ -415,10 +436,10 @@ mod tests {
     /// A >4 GiB layout cannot be produced in a unit test, so check the table writer: with co64 the offsets are 64-bit.
     #[test]
     fn co64_offsets_past_4gib() {
-        let init = TrackInit { id: 1, timescale: 90000, video: true, width: 2, height: 2, name: "v".into(), priming: 0, stsd_entry: bx(b"avc1", &[&[0u8; 78]]) };
+        let init = TrackInit { id: 1, timescale: 90000, video: true, width: 2, height: 2, name: "v".into(), priming: 0, stsd_entries: vec![bx(b"avc1", &[&[0u8; 78]])] };
         let tab = TrackTables {
             samples: vec![Sample { size: 10, dur: 1500, cts: 0, key: true }],
-            chunks: vec![(0, 1, 0)],
+            chunks: vec![(0, 1, 0, 1)],
             start_rel: 0,
             priming: 0,
         };
@@ -448,11 +469,11 @@ mod tests {
     /// The init segment (.part) and the final moov come from the same `trak`, so both are checked.
     #[test]
     fn tkhd_flags_and_alternate_group() {
-        let mk = |id: u32, video: bool| TrackInit { id, timescale: if video { 90000 } else { 48000 }, video, width: if video { 2 } else { 0 }, height: if video { 2 } else { 0 }, name: "t".into(), priming: 0, stsd_entry: bx(if video { b"avc1" } else { b"mp4a" }, &[&[0u8; 78]]) };
+        let mk = |id: u32, video: bool| TrackInit { id, timescale: if video { 90000 } else { 48000 }, video, width: if video { 2 } else { 0 }, height: if video { 2 } else { 0 }, name: "t".into(), priming: 0, stsd_entries: vec![bx(if video { b"avc1" } else { b"mp4a" }, &[&[0u8; 78]])] };
         let inits: Vec<TrackInit> = (1..=5).map(|i| mk(i, i == 1)).collect();
         let want = vec![(3, 0), (3, 1), (2, 1), (2, 1), (2, 1)];
         assert_eq!(tkhds(&build_moov(&inits, &[], None)), want, "fragmented init (.part)");
-        let tab = TrackTables { samples: vec![Sample { size: 10, dur: 1500, cts: 0, key: true }], chunks: vec![(0, 1, 0)], start_rel: 0, priming: 0 };
+        let tab = TrackTables { samples: vec![Sample { size: 10, dur: 1500, cts: 0, key: true }], chunks: vec![(0, 1, 0, 1)], start_rel: 0, priming: 0 };
         let tables: Vec<TrackTables> = (0..5).map(|_| TrackTables { samples: tab.samples.clone(), chunks: tab.chunks.clone(), start_rel: 0, priming: 0 }).collect();
         assert_eq!(tkhds(&build_moov(&inits, &[], Some(&Final { tables: &tables, mdat_payload_off: 100, co64: false }))), want, "final moov");
     }

@@ -18,6 +18,8 @@ recording.enabled false = "off", the recording game switched off = "finishing" f
 /api/update (contract "Auto-update"): --upd none|ready-manual|ready-auto|restart|applied|error or ?upd= in the page URL;
 POST /api/update/apply turns "ready" into "applied" 3 s later (the recorder on the new version, this window still old);
 POST /api/update/relaunch is logged and makes this "window" the new version. ?upd=ready-manual also sets updates.auto false.
+/api/tracks/<id>: the real app's 5 tracks (Mix, Game, Spotify, Discord, Voice + client); Spotify silent by default (his real
+case), --tracks all or ?tracks=all in the page URL = all five audible (the worst case for the audio row).
 /api/feedback (contract "Feedback box"): GET .../diagnostics = a mock attachment; POST answers after --fb ok|slow|fail|429
 (or ?fb= in the page URL): slow = 4 s then ok, fail = {"ok":false,"error"} (502), 429 = too many reports. Reports are logged.
 Two Fortnite recordings (sidecar game "fortnite", events with kills, knocks, a knocked and deaths) are in every non-empty library.
@@ -325,8 +327,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"library": g["entry"], "game": g["game"], "timeline": g["timeline"], "me": g["me"],
                                            "notes": STORE.notes.get(gid, []), "lcu": g["lcu"]})
                 if seg[0] == "tracks" and verb == "GET":
-                    return self.send_json([{"n": 1, "name": "Mix", "silent": False}, {"n": 2, "name": "Game", "silent": False},
-                                           {"n": 3, "name": "Spotify", "silent": True}, {"n": 4, "name": "Discord", "silent": False}])   # MOCK: no music played
+                    return self.send_json(tracks_reply(self.headers.get("Referer") or ""))
                 if seg[0] == "keep" and verb == "POST":
                     b = self.body()
                     if not isinstance(b, dict) or not isinstance(b.get("kept"), bool):
@@ -468,7 +469,9 @@ DEFAULT_SETTINGS = {
                   "games": {"league": True, "fortnite": True}, "fortniteCapGB": 100,
                   "recordQueues": {"rankedSolo": True, "rankedFlex": True, "normal": True, "aram": True, "arena": True, "other": True},
                   "trimLoadingScreen": True},
-    "video": {"cq": 22, "maxMbps": 12, "fps": 60, "keyframeSeconds": 1},
+    "video": {"cq": 22, "maxMbps": 12, "fps": 60, "keyframeSeconds": 1,
+              "dynamic": {"enabled": True, "steps": ["preset", "framerate"], "triggerSeconds": 3, "recoverSeconds": 30,
+                          "fastPreset": "p2", "lowHeight": 1080, "lowFps": 30}},
     "audio": {"spotifyExe": "Spotify.exe", "discordExe": "Discord.exe", "micInMix": True},
     "integrations": {"fpsLog": False, "alertCommand": ""},
     "updates": {"auto": True},
@@ -479,9 +482,11 @@ SETTINGS = json.loads(json.dumps(DEFAULT_SETTINGS))   # the fake settings.json, 
 # keys the fake "installed recorder" honours (the rest get the "recorder update needed" tag)
 RECORDER_READS = ["recording.enabled", "recording.games", "recording.fortniteCapGB", "recording.home", "recording.championCapGB", "recording.unrankedKeep", "recording.recordQueues",
                   "recording.trimLoadingScreen", "video.cq", "video.maxMbps", "video.fps",
-                  "audio.micInMix"]   # not listed: keyframeSeconds, the two exe names, alertCommand, fpsLog
+                  "audio.micInMix", "video.dynamic.enabled", "video.dynamic.steps", "video.dynamic.triggerSeconds", "video.dynamic.recoverSeconds",
+                  "video.dynamic.fastPreset", "video.dynamic.lowHeight", "video.dynamic.lowFps"]   # not listed: keyframeSeconds, the two exe names, alertCommand, fpsLog
 RANGES = {"recording.championCapGB": (20, 4000), "recording.fortniteCapGB": (10, 4000), "recording.unrankedKeep": (0, 50), "video.cq": (15, 35), "video.maxMbps": (4, 60),
-          "video.keyframeSeconds": (1, 4), "review.leadDeath": (0, 30), "review.leadKill": (0, 30), "review.leadNote": (0, 30), "review.leadMark": (0, 30)}
+          "video.keyframeSeconds": (1, 4), "video.dynamic.triggerSeconds": (1, 30), "video.dynamic.recoverSeconds": (5, 600),
+          "video.dynamic.lowHeight": (720, 1440), "video.dynamic.lowFps": (20, 60), "review.leadDeath": (0, 30), "review.leadKill": (0, 30), "review.leadNote": (0, 30), "review.leadMark": (0, 30)}
 
 
 def fill(dst, src):
@@ -512,12 +517,17 @@ def validate_settings(b):
     q = get("recording.recordQueues")
     if not isinstance(q, dict) or not all(isinstance(q.get(n), bool) for n in DEFAULT_SETTINGS["recording"]["recordQueues"]):
         return "recording.recordQueues", "must be on/off for every queue"
+    st = get("video.dynamic.steps")
+    if not isinstance(st, list) or any(x not in ("preset", "resolution", "framerate") for x in st):
+        return "video.dynamic.steps", "must be a list of preset, resolution, framerate"
+    if get("video.dynamic.fastPreset") not in ("p1", "p2", "p3", "p4"):
+        return "video.dynamic.fastPreset", "must be one of: p1, p2, p3, p4"
     if get("video.fps") not in (30, 60):
         return "video.fps", "must be 30 or 60"
     for k in ("audio.spotifyExe", "audio.discordExe"):
         if not isinstance(get(k), str) or not get(k).strip():
             return k, "can't be empty"
-    for k in ("recording.enabled", "recording.games.league", "recording.games.fortnite", "recording.trimLoadingScreen", "audio.micInMix", "review.timelineInFullscreen", "updates.auto"):   # discordAlerts retired (fpsLog / alertCommand since public-prep)
+    for k in ("recording.enabled", "recording.games.league", "recording.games.fortnite", "recording.trimLoadingScreen", "audio.micInMix", "video.dynamic.enabled", "review.timelineInFullscreen", "updates.auto"):   # discordAlerts retired (fpsLog / alertCommand since public-prep)
         if not isinstance(get(k), bool):
             return k, "must be on or off"
     if get("review.defaultAudio") not in ("Mix", "Game", "Game+Discord", "Game+Spotify", "Game+Spotify+Discord"):
@@ -534,6 +544,16 @@ def settings_reply():
 
 
 REC = {"base": "idle", "since": time.time() - 872, "stopped": {}}   # stopped: game -> when it was switched off mid-recording
+
+
+def tracks_reply(referer):
+    """GET /api/tracks/<id>: the real app's five tracks (crates/review/src/tracks.rs NAMES). Default = Jason's real case:
+    Spotify silent (no music played), the other four audible. --tracks all or ?tracks=all in the page URL = all five
+    audible (the widest audio row, the worst case for the transport)."""
+    from urllib.parse import parse_qs
+    mode = (parse_qs(urlsplit(referer).query).get("tracks") or [ARGS.tracks])[0]
+    names = ["Mix", "Game", "Spotify", "Discord", "Voice + client"]
+    return [{"n": i + 1, "name": n, "silent": mode != "all" and n == "Spotify"} for i, n in enumerate(names)]
 
 
 def recorder_reply(referer):
@@ -699,6 +719,7 @@ if __name__ == "__main__":
     ap.add_argument("--video", default=CLIP, help="file served as every recording (default: the demo clip)")
     ap.add_argument("--busy", action="append", default=[], help="game id whose Keep answers 409")
     ap.add_argument("--clips", type=int, default=0, help="seed N mock clips into the Clips folder")
+    ap.add_argument("--tracks", default="real", choices=["real", "all"], help="/api/tracks: real = 5 tracks, Spotify silent (his case); all = all 5 audible (a page's ?tracks= overrides it)")
     ap.add_argument("--clip", default="ok", choices=["ok", "slow", "busy", "fail", "old"], help="how POST /api/clip answers (a page's ?clip= overrides it)")
     ARGS = ap.parse_args()
     if not re.fullmatch(r"[0-9a-f]{32}", ARGS.token):

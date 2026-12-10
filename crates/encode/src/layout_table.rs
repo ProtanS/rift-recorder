@@ -13,6 +13,7 @@ fn push_all(v: &mut Vec<String>) {
     v.push(format!("ver NV_ENC_CREATE_BITSTREAM_BUFFER_VER {}", CREATE_BITSTREAM_BUFFER_VER));
     v.push(format!("ver NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER {}", SEQUENCE_PARAM_PAYLOAD_VER));
     v.push(format!("ver NV_ENC_RC_PARAMS_VER {}", RC_PARAMS_VER));
+    v.push(format!("ver NV_ENC_RECONFIGURE_PARAMS_VER {}", RECONFIGURE_PARAMS_VER));
     v.push(format!("size GUID {}", size_of::<Guid>()));
     v.push(format!("size NV_ENCODE_API_FUNCTION_LIST {}", size_of::<FunctionList>()));
     v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.nvEncOpenEncodeSession {}", 8 + 8 * 0));
@@ -29,6 +30,7 @@ fn push_all(v: &mut Vec<String>) {
     v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.nvEncOpenEncodeSessionEx {}", 8 + 8 * slot::OPEN_ENCODE_SESSION_EX));
     v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.nvEncRegisterResource {}", 8 + 8 * slot::REGISTER_RESOURCE));
     v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.nvEncUnregisterResource {}", 8 + 8 * slot::UNREGISTER_RESOURCE));
+    v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.nvEncReconfigureEncoder {}", 8 + 8 * slot::RECONFIGURE_ENCODER));
     v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.nvEncGetLastErrorString {}", 8 + 8 * slot::GET_LAST_ERROR_STRING));
     v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.nvEncGetEncodePresetConfigEx {}", 8 + 8 * slot::GET_ENCODE_PRESET_CONFIG_EX));
     v.push(format!("off NV_ENCODE_API_FUNCTION_LIST.reserved2 {}", offset_of!(FunctionList, reserved2)));
@@ -103,6 +105,7 @@ fn push_all(v: &mut Vec<String>) {
     v.push(format!("off NV_ENC_INITIALIZE_PARAMS.privData {}", offset_of!(InitializeParams, priv_data)));
     v.push(format!("off NV_ENC_INITIALIZE_PARAMS.encodeConfig {}", offset_of!(InitializeParams, encode_config)));
     v.push(format!("off NV_ENC_INITIALIZE_PARAMS.maxEncodeWidth {}", offset_of!(InitializeParams, max_encode_width)));
+    v.push(format!("off NV_ENC_INITIALIZE_PARAMS.maxEncodeHeight {}", offset_of!(InitializeParams, max_encode_height)));
     v.push(format!("off NV_ENC_INITIALIZE_PARAMS.maxMEHintCountsPerBlock {}", offset_of!(InitializeParams, max_me_hint_counts_per_block)));
     v.push(format!("off NV_ENC_INITIALIZE_PARAMS.tuningInfo {}", offset_of!(InitializeParams, tuning_info)));
     v.push(format!("off NV_ENC_INITIALIZE_PARAMS.bufferFormat {}", offset_of!(InitializeParams, buffer_format)));
@@ -182,4 +185,9 @@ fn push_all(v: &mut Vec<String>) {
     v.push(format!("off NV_ENC_SEQUENCE_PARAM_PAYLOAD.spsId {}", offset_of!(SequenceParamPayload, sps_id)));
     v.push(format!("off NV_ENC_SEQUENCE_PARAM_PAYLOAD.spsppsBuffer {}", offset_of!(SequenceParamPayload, sps_pps_buffer)));
     v.push(format!("off NV_ENC_SEQUENCE_PARAM_PAYLOAD.outSPSPPSPayloadSize {}", offset_of!(SequenceParamPayload, out_sps_pps_payload_size)));
+    v.push(format!("size NV_ENC_RECONFIGURE_PARAMS {}", size_of::<ReconfigureParams>()));
+    v.push(format!("off NV_ENC_RECONFIGURE_PARAMS.reInitEncodeParams {}", offset_of!(ReconfigureParams, re_init)));
+    v.push(format!("bit NV_ENC_RECONFIGURE_PARAMS.resetEncoder {}", 8 * offset_of!(ReconfigureParams, flags) as u32 + RECONF_BIT_RESET_ENCODER));
+    v.push(format!("bit NV_ENC_RECONFIGURE_PARAMS.forceIDR {}", 8 * offset_of!(ReconfigureParams, flags) as u32 + RECONF_BIT_FORCE_IDR));
+    v.push(format!("off NV_ENC_RECONFIGURE_PARAMS.reserved2 {}", offset_of!(ReconfigureParams, reserved2)));
 }
